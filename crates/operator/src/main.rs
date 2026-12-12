@@ -103,7 +103,6 @@ async fn reconcile(
     let mut nodes = nodes::join(ctx, spec, &kube_nodes).await?;
     reports.refresh(ctx, &mut nodes, &pods, spec).await;
     let mut models = ctx.list("KindlingModel").await?;
-    encoder::overlay(&mut nodes);
     if portal
         .reconcile(ctx, cluster, &mut nodes, &models, &pods)
         .await?
