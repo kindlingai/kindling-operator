@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/kindlingai/kindling-operator/compare/v0.2.2...v0.3.0) (2026-12-12)
+
+
+### Features
+
+* report pinned models to the portal on request ([#11](https://github.com/kindlingai/kindling-operator/issues/11)) ([53ac243](https://github.com/kindlingai/kindling-operator/commit/53ac2433abe4f14ec776f2583ca4e7d708f77af8))
+
 ## [0.2.2](https://github.com/kindlingai/kindling-operator/compare/v0.2.1...v0.2.2) (2026-12-12)
 
 
