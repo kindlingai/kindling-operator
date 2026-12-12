@@ -1,0 +1,521 @@
+//! Pure renderers for the objects of one `KindlingModel`: recipe ConfigMap, Service and one
+//! Pod per (replica, rank). Owner references and pruning are the caller's job.
+
+use kindling::guard::{CGROUP_EXTRA_BYTES, knob_args, mentat_cluster_args};
+use kindling::proto::InstanceKnobs;
+use serde_json::{Map, Value, json};
+
+use kindling_api::{LABEL_MANAGED_BY as MANAGED_BY, MANAGED_BY_OPERATOR};
+
+use crate::infra::MENTAT_CONTROL_PORT;
+use crate::{hash, name};
+
+pub const HTTP_PORT: u16 = 8080;
+/// Peer ports of multi-box replicas; the HTTP port of a replica is its peer port plus 100.
+pub const PEER_PORT_FIRST: u16 = 29500;
+pub const PEER_PORT_COUNT: u16 = 100;
+
+pub use kindling_api::{LABEL_MODEL, LABEL_RANK, LABEL_REPLICA, LABEL_SERVING};
+/// Total rank count of the replica, as a string: the mentat rollout skips nodes hosting `> 1`.
+pub const LABEL_RANKS: &str = "kindlingai.dev/ranks";
+pub const ANN_NODE: &str = "kindlingai.dev/node";
+pub const ANN_START_SEQ: &str = "kindlingai.dev/start-seq";
+pub const ANN_ATTEMPT: &str = "kindlingai.dev/attempt";
+pub const ANN_PORT: &str = "kindlingai.dev/port";
+pub const ANN_PEER_PORT: &str = "kindlingai.dev/peer-port";
+pub const ANN_HASH: &str = "kindlingai.dev/spec-hash";
+
+pub fn pod_name(model: &str, replica: u32, rank: u32) -> String {
+    format!("{model}-{replica}-{rank}")
+}
+
+pub fn recipe_name(model: &str) -> String {
+    format!("{model}-recipe")
+}
+
+pub struct PodIn<'a> {
+    pub ns: &'a str,
+    pub model: &'a Value,
+    pub cluster: &'a Value,
+    pub class: &'a Value,
+    /// The `KindlingNode` this rank is pinned to.
+    pub node: &'a Value,
+    pub recipe_hash: &'a str,
+    pub replica: u32,
+    pub rank: u32,
+    pub ranks: u32,
+    pub start_seq: u64,
+    /// Restart attempt the mentat group name carries.
+    pub attempt: u32,
+    /// Multi-box only.
+    pub peer_port: u16,
+    /// Address of rank 0's node (`--head`), multi-box only.
+    pub head_addr: &'a str,
+}
+
+fn str_at<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
+    v.pointer(ptr)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn list_at(v: &Value, ptr: &str) -> Vec<Value> {
+    v.pointer(ptr)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn strings_at(v: &Value, ptr: &str) -> Vec<String> {
+    list_at(v, ptr)
+        .iter()
+        .filter_map(|s| s.as_str().map(String::from))
+        .collect()
+}
+
+fn u64_at(v: &Value, ptr: &str) -> Option<u64> {
+    v.pointer(ptr).and_then(Value::as_u64).filter(|n| *n > 0)
+}
+
+/// The engine image of a model: its own, else the cluster's.
+pub fn image(model: &Value, cluster: &Value) -> String {
+    str_at(model, "/spec/image")
+        .or_else(|| str_at(cluster, "/spec/engine/image"))
+        .unwrap_or("ghcr.io/kindlingai/tessera:0.7.2")
+        .to_string()
+}
+
+pub fn recipe_configmap(model: &Value, ns: &str) -> Value {
+    let m = name(model);
+    json!({
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": recipe_name(m), "namespace": ns,
+                     "labels": {LABEL_MODEL: m, MANAGED_BY: MANAGED_BY_OPERATOR}},
+        "data": {"recipe.toml": str_at(model, "/spec/recipe/toml").unwrap_or_default()},
+    })
+}
+
+pub fn service(model: &Value, ns: &str) -> Value {
+    let m = name(model);
+    json!({
+        "apiVersion": "v1", "kind": "Service",
+        "metadata": {"name": m, "namespace": ns,
+                     "labels": {LABEL_MODEL: m, MANAGED_BY: MANAGED_BY_OPERATOR}},
+        "spec": {
+            "type": "ClusterIP",
+            "selector": {LABEL_MODEL: m, LABEL_SERVING: "true"},
+            "ports": [{"name": "http", "port": HTTP_PORT, "targetPort": "http"}],
+        },
+    })
+}
+
+/// `tesserax` arguments of one rank.
+fn args(i: &PodIn, port: u16, multi: bool, keyed: bool) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "--recipe", "/recipe", "serve", "--host", "0.0.0.0", "--port",
+    ]
+    .map(String::from)
+    .into();
+    a.push(port.to_string());
+    a.extend(knob_args(&InstanceKnobs {
+        max_model_len: u64_at(i.model, "/spec/knobs/maxModelLen"),
+        slots: u64_at(i.model, "/spec/knobs/slots"),
+        kv_cache_tokens: u64_at(i.model, "/spec/knobs/kvCacheTokens"),
+        served_model_name: str_at(i.model, "/spec/servedModelName").map(String::from),
+    }));
+    if keyed {
+        a.extend(["--api-key-file".into(), "/key/api-key".into()]);
+    }
+    if multi {
+        let group = format!(
+            "{}-{}-{}-{}",
+            name(i.model),
+            i.replica,
+            i.start_seq,
+            i.attempt
+        );
+        a.extend(mentat_cluster_args(
+            &format!("$(HOST_IP):{MENTAT_CONTROL_PORT}"),
+            &group,
+            i.ranks,
+            i.head_addr,
+            str_at(i.model, "/spec/mentatShape").unwrap_or("mesh"),
+            i.peer_port,
+        ));
+        a.extend(["--join-timeout".into(), "900".into()]);
+    }
+    a.extend(strings_at(i.model, "/spec/extraArgs"));
+    a
+}
+
+pub fn pod(i: &PodIn) -> Value {
+    let model = name(i.model);
+    let multi = i.ranks > 1;
+    let head = i.rank == 0;
+    let port = if multi { i.peer_port + 100 } else { HTTP_PORT };
+    let node = name(i.node);
+    let key = i
+        .model
+        .pointer("/spec/apiKeySecretRef")
+        .filter(|r| r.is_object());
+    let gpu = i.class.get("gpu").unwrap_or(&Value::Null);
+    let runtime = str_at(gpu, "/access") == Some("Runtime");
+    let runtime_class = str_at(gpu, "/runtimeClassName");
+    let rdma = str_at(i.class, "/rdma/resourceName");
+    let state_path = str_at(i.class, "/stateHostPath").unwrap_or("/var/lib/kindling");
+    let store_path = str_at(i.class, "/storeHostPath").unwrap_or("/var/lib/model-loader");
+    let image = image(i.model, i.cluster);
+
+    let mut env = vec![
+        json!({"name": "HOME", "value": "/cache"}),
+        json!({"name": "TESSERA_RECIPES", "value": "/cache/recipes"}),
+        json!({"name": "TESSERA_KERNEL_CACHE", "value": "/cache/kernels"}),
+        json!({"name": "MODEL_LOADER_STORE", "value": "/var/lib/model-loader"}),
+    ];
+    let memory = u64_at(i.model, "/spec/memoryBytes");
+    if let Some(m) = memory {
+        env.push(json!({"name": "TESSERA_MEMORY", "value": m.to_string()}));
+    }
+    if multi {
+        env.push(
+            json!({"name": "HOST_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.hostIP"}}}),
+        );
+    }
+    if runtime {
+        env.push(json!({"name": "NVIDIA_VISIBLE_DEVICES", "value": "all"}));
+        env.push(json!({"name": "NVIDIA_DRIVER_CAPABILITIES", "value": "compute,utility"}));
+    }
+    env.extend(list_at(i.model, "/spec/env"));
+
+    let mut volumes = vec![
+        json!({"name": "recipe", "configMap": {"name": recipe_name(model)}}),
+        json!({"name": "store", "hostPath": {"path": store_path, "type": "DirectoryOrCreate"}}),
+        json!({"name": "cache", "hostPath": {"path": format!("{state_path}/cache"), "type": "DirectoryOrCreate"}}),
+    ];
+    let mut mounts = vec![
+        json!({"name": "recipe", "mountPath": "/recipe", "readOnly": true}),
+        json!({"name": "store", "mountPath": "/var/lib/model-loader"}),
+        json!({"name": "cache", "mountPath": "/cache"}),
+    ];
+    if let Some(k) = key {
+        volumes.push(json!({"name": "key", "secret": {"secretName": k["name"],
+            "items": [{"key": k["key"], "path": "api-key"}]}}));
+        mounts.push(json!({"name": "key", "mountPath": "/key", "readOnly": true}));
+    }
+
+    // Privileged covers /dev (and so /dev/infiniband); otherwise only the missing pieces are added.
+    let mut privileged = runtime && runtime_class.is_none();
+    let mut limits = Map::new();
+    if !runtime && let Some(r) = str_at(gpu, "/resourceName") {
+        limits.insert(r.into(), json!(1));
+    }
+    if multi {
+        match rdma {
+            Some(r) => {
+                limits.insert(r.into(), json!(1));
+            }
+            None => privileged = true,
+        }
+    }
+    if privileged {
+        volumes.push(json!({"name": "dev", "hostPath": {"path": "/dev"}}));
+        mounts.push(json!({"name": "dev", "mountPath": "/dev"}));
+    }
+    let mut requests = Map::new();
+    if let (Some(m), true) = (
+        memory,
+        i.node
+            .pointer("/status/inventory/sharesHostMemory")
+            .and_then(Value::as_bool)
+            == Some(true),
+    ) {
+        requests.insert("memory".into(), json!(m.to_string()));
+        limits.insert("memory".into(), json!((m + CGROUP_EXTRA_BYTES).to_string()));
+    } else {
+        requests.insert("memory".into(), json!("1Gi"));
+    }
+
+    let mut sc = Map::new();
+    if privileged {
+        sc.insert("privileged".into(), json!(true));
+    }
+    if multi {
+        sc.insert("capabilities".into(), json!({"add": ["IPC_LOCK"]}));
+    }
+    let mut container = json!({
+        "name": "tessera", "image": image,
+        "args": args(i, port, multi, key.is_some()),
+        "env": env, "volumeMounts": mounts,
+        "resources": {"requests": requests, "limits": limits},
+    });
+    if !sc.is_empty() {
+        container["securityContext"] = Value::Object(sc);
+    }
+    if head {
+        container["ports"] = json!([{"name": "http", "containerPort": port}]);
+        container["startupProbe"] = json!({"httpGet": {"path": "/health", "port": "http"},
+            "periodSeconds": 5, "failureThreshold": 4320});
+        container["readinessProbe"] =
+            json!({"httpGet": {"path": "/health", "port": "http"}, "periodSeconds": 10});
+        container["livenessProbe"] = json!({"httpGet": {"path": "/health", "port": "http"},
+            "periodSeconds": 30, "failureThreshold": 6});
+    }
+
+    let mut init = vec![];
+    if i.model
+        .pointer("/spec/compactMemory")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        init.push(json!({
+            "name": "compact-memory", "image": image,
+            "command": ["sh", "-c", "tesserax compact-memory || echo \"compact-memory failed; starting anyway\""],
+            "securityContext": {"runAsUser": 0, "privileged": true},
+        }));
+    }
+
+    let mut labels = json!({
+        LABEL_MODEL: model, LABEL_REPLICA: i.replica.to_string(),
+        LABEL_RANK: i.rank.to_string(), LABEL_RANKS: i.ranks.to_string(),
+        MANAGED_BY: MANAGED_BY_OPERATOR,
+    });
+    if head {
+        labels[LABEL_SERVING] = json!("true");
+    }
+    let mut annotations = json!({
+        ANN_NODE: node, ANN_START_SEQ: i.start_seq.to_string(), ANN_ATTEMPT: i.attempt.to_string(),
+        ANN_PORT: port.to_string(), "kindlingai.dev/recipe-hash": i.recipe_hash,
+    });
+    if multi {
+        annotations[ANN_PEER_PORT] = json!(i.peer_port.to_string());
+    }
+
+    let mut spec = Map::new();
+    spec.insert(
+        "restartPolicy".into(),
+        json!(if multi { "Never" } else { "Always" }),
+    );
+    spec.insert(
+        "terminationGracePeriodSeconds".into(),
+        json!(if multi { 15 } else { 60 }),
+    );
+    spec.insert("automountServiceAccountToken".into(), json!(false));
+    spec.insert("enableServiceLinks".into(), json!(false));
+    spec.insert(
+        "affinity".into(),
+        json!({"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
+        "nodeSelectorTerms": [{"matchExpressions": [
+            {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]}]}]}}}),
+    );
+    let tolerations = list_at(i.class, "/tolerations");
+    if !tolerations.is_empty() {
+        spec.insert("tolerations".into(), Value::Array(tolerations));
+    }
+    if let Some(r) = runtime_class {
+        spec.insert("runtimeClassName".into(), json!(r));
+    }
+    let groups = list_at(gpu, "/supplementalGroups");
+    if !groups.is_empty() {
+        spec.insert(
+            "securityContext".into(),
+            json!({"supplementalGroups": groups}),
+        );
+    }
+    let pull = list_at(i.cluster, "/spec/imagePullSecrets");
+    if !pull.is_empty() {
+        spec.insert("imagePullSecrets".into(), Value::Array(pull));
+    }
+    if multi {
+        spec.insert("hostNetwork".into(), json!(true));
+        spec.insert("dnsPolicy".into(), json!("ClusterFirstWithHostNet"));
+    }
+    if !init.is_empty() {
+        spec.insert("initContainers".into(), Value::Array(init));
+    }
+    spec.insert("containers".into(), json!([container]));
+    spec.insert("volumes".into(), Value::Array(volumes));
+
+    let mut pod = json!({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": pod_name(model, i.replica, i.rank), "namespace": i.ns,
+                     "labels": labels, "annotations": annotations},
+        "spec": spec,
+    });
+    // Pods are immutable: the hash tells the lifecycle when the desired pod no longer matches.
+    let h = hash(&pod);
+    pod["metadata"]["annotations"][ANN_HASH] = json!(h);
+    pod
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(name: &str, shares: bool) -> Value {
+        json!({"metadata": {"name": name}, "status": {"address": "10.0.0.1",
+            "inventory": {"sharesHostMemory": shares}}})
+    }
+
+    fn cluster() -> Value {
+        json!({"spec": {"engine": {"image": "tessera:1"}, "imagePullSecrets": [{"name": "pull"}]}})
+    }
+
+    fn class(gpu: Value) -> Value {
+        json!({"name": "c", "gpu": gpu, "tolerations": [{"key": "g", "operator": "Exists"}],
+               "stateHostPath": "/state", "storeHostPath": "/store", "rdma": {"resourceName": ""}})
+    }
+
+    fn input<'a>(
+        model: &'a Value,
+        cluster: &'a Value,
+        class: &'a Value,
+        node: &'a Value,
+        rank: u32,
+        ranks: u32,
+    ) -> PodIn<'a> {
+        PodIn {
+            ns: "ns",
+            model,
+            cluster,
+            class,
+            node,
+            recipe_hash: "r",
+            replica: 0,
+            rank,
+            ranks,
+            start_seq: 3,
+            attempt: 1,
+            peer_port: if ranks > 1 { 29501 } else { 0 },
+            head_addr: "10.0.0.9",
+        }
+    }
+
+    fn args_of(p: &Value) -> Vec<&str> {
+        p["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn single_box_resource_pod_matches_plan() {
+        let model = json!({"metadata": {"name": "qwen"}, "spec": {
+            "recipe": {"toml": "x"}, "memoryBytes": 1000, "servedModelName": "q",
+            "knobs": {"slots": 4}, "extraArgs": ["--guided"], "compactMemory": true,
+            "apiKeySecretRef": {"name": "k", "key": "token"}}});
+        let (cl, cluster, n) = (
+            class(
+                json!({"access": "Resource", "resourceName": "nvidia.com/gpu",
+            "supplementalGroups": [44]}),
+            ),
+            cluster(),
+            node("spark-4", true),
+        );
+        let p = pod(&input(&model, &cluster, &cl, &n, 0, 1));
+        let c = &p["spec"]["containers"][0];
+        assert_eq!(p["metadata"]["name"], "qwen-0-0");
+        assert_eq!(p["metadata"]["labels"][LABEL_SERVING], "true");
+        assert_eq!(p["metadata"]["labels"][LABEL_RANKS], "1");
+        assert_eq!(
+            args_of(&p),
+            [
+                "--recipe",
+                "/recipe",
+                "serve",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "8080",
+                "--slots",
+                "4",
+                "--served-model-name",
+                "q",
+                "--api-key-file",
+                "/key/api-key",
+                "--guided"
+            ]
+        );
+        assert_eq!(c["resources"]["limits"]["nvidia.com/gpu"], 1);
+        assert_eq!(c["resources"]["requests"]["memory"], "1000");
+        assert_eq!(
+            c["resources"]["limits"]["memory"],
+            (1000 + CGROUP_EXTRA_BYTES).to_string()
+        );
+        assert_eq!(p["spec"]["initContainers"][0]["name"], "compact-memory");
+        assert_eq!(p["spec"]["securityContext"]["supplementalGroups"][0], 44);
+        assert!(p["metadata"]["annotations"][ANN_HASH].is_string());
+        assert!(c["startupProbe"].is_object() && p["spec"].get("hostNetwork").is_none());
+    }
+
+    #[test]
+    fn discrete_gpu_node_gets_request_only() {
+        let model = json!({"metadata": {"name": "m"}, "spec": {"recipe": {"toml": "x"}, "memoryBytes": 1000}});
+        let (cl, cluster, n) = (class(json!({})), cluster(), node("n", false));
+        let p = pod(&input(&model, &cluster, &cl, &n, 0, 1));
+        let r = &p["spec"]["containers"][0]["resources"];
+        assert_eq!(r["requests"]["memory"], "1Gi");
+        assert!(r["limits"].get("memory").is_none());
+    }
+
+    #[test]
+    fn runtime_access_without_runtime_class_is_privileged() {
+        let model = json!({"metadata": {"name": "m"}, "spec": {"recipe": {"toml": "x"}}});
+        let (cl, cluster, n) = (
+            class(json!({"access": "Runtime"})),
+            cluster(),
+            node("n", true),
+        );
+        let p = pod(&input(&model, &cluster, &cl, &n, 0, 1));
+        let c = &p["spec"]["containers"][0];
+        assert_eq!(c["securityContext"]["privileged"], true);
+        assert!(c["resources"]["limits"].get("nvidia.com/gpu").is_none());
+        assert!(
+            c["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == "NVIDIA_VISIBLE_DEVICES")
+        );
+    }
+
+    #[test]
+    fn follower_rank_has_no_probes_or_serving_label() {
+        let model = json!({"metadata": {"name": "big"}, "spec": {"recipe": {"toml": "x"}, "mentatShape": "ring"}});
+        let (cl, cluster, n) = (
+            class(json!({"resourceName": "nvidia.com/gpu"})),
+            cluster(),
+            node("n", true),
+        );
+        let p = pod(&input(&model, &cluster, &cl, &n, 1, 2));
+        let c = &p["spec"]["containers"][0];
+        assert!(p["metadata"]["labels"].get(LABEL_SERVING).is_none());
+        assert!(c.get("startupProbe").is_none() && c.get("ports").is_none());
+        assert_eq!(p["spec"]["hostNetwork"], true);
+        assert_eq!(p["spec"]["restartPolicy"], "Never");
+        assert_eq!(p["metadata"]["labels"][LABEL_RANKS], "2");
+        assert_eq!(c["securityContext"]["privileged"], true); // no RDMA resource: privileged /dev
+        let a = args_of(&p);
+        assert!(a.windows(2).any(|w| w == ["--port", "29601"]));
+        assert!(a.windows(2).any(|w| w == ["--mentat", "$(HOST_IP):6379"]));
+        assert!(a.windows(2).any(|w| w == ["--group", "big-0-3-1"]));
+        assert!(a.windows(2).any(|w| w == ["--head", "10.0.0.9"]));
+        assert!(a.windows(2).any(|w| w == ["--mentat-shape", "ring"]));
+        assert!(a.windows(2).any(|w| w == ["--join-timeout", "900"]));
+    }
+
+    #[test]
+    fn hash_ignores_nothing_that_changes_the_pod() {
+        let model = json!({"metadata": {"name": "m"}, "spec": {"recipe": {"toml": "x"}}});
+        let (cl, cluster, n) = (class(json!({})), cluster(), node("n", true));
+        let a = pod(&input(&model, &cluster, &cl, &n, 0, 1));
+        let mut other = input(&model, &cluster, &cl, &n, 0, 1);
+        other.recipe_hash = "r2";
+        let b = pod(&other);
+        assert_ne!(
+            a["metadata"]["annotations"][ANN_HASH],
+            b["metadata"]["annotations"][ANN_HASH]
+        );
+    }
+}

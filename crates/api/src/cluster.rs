@@ -1,0 +1,352 @@
+use k8s_openapi::api::core::v1::{
+    Affinity, LocalObjectReference, ResourceRequirements, Toleration,
+};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
+use kube::CustomResource;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::{Condition, SecretKeyRef};
+
+/// Cluster-wide configuration. The operator reconciles only the object named `default`.
+#[derive(CustomResource, Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[kube(
+    group = "kindlingai.dev",
+    version = "v1alpha1",
+    kind = "KindlingCluster",
+    status = "ClusterStatus",
+    printcolumn = r#"{"name":"Mode","type":"string","jsonPath":".status.mode"}"#,
+    printcolumn = r#"{"name":"Joined","type":"integer","jsonPath":".status.nodes.joined"}"#,
+    printcolumn = r#"{"name":"Ready","type":"integer","jsonPath":".status.nodes.ready"}"#
+)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterSpec {
+    /// Absent means offline mode.
+    #[serde(default)]
+    pub portal: Option<PortalSpec>,
+    /// First match wins; a Node matching none does not join.
+    #[serde(default)]
+    pub node_classes: Vec<NodeClass>,
+    #[serde(default)]
+    pub model_store: ModelStoreSpec,
+    #[serde(default)]
+    pub mentat: MentatSpec,
+    #[serde(default)]
+    pub engine: EngineSpec,
+    #[serde(default)]
+    pub node_agent: ImageSpec,
+    /// Portal mode only.
+    #[serde(default)]
+    pub gateway: GatewaySpec,
+    #[serde(default)]
+    pub encoder: EncoderSpec,
+    #[serde(default)]
+    pub image_pull_secrets: Vec<LocalObjectReference>,
+    #[serde(default = "d_failover")]
+    pub failover_after_seconds: u32,
+}
+
+impl Default for ClusterSpec {
+    fn default() -> Self {
+        serde_json::from_str("{}").expect("all fields default")
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PortalSpec {
+    #[serde(default = "d_portal_url")]
+    pub url: String,
+    pub token_secret_ref: SecretKeyRef,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeClass {
+    pub name: String,
+    /// An empty selector matches every node.
+    #[serde(default)]
+    pub selector: LabelSelector,
+    #[serde(default)]
+    pub tolerations: Vec<Toleration>,
+    #[serde(default)]
+    pub gpu: GpuSpec,
+    #[serde(default)]
+    pub rdma: RdmaSpec,
+    #[serde(default = "d_store_path")]
+    pub store_host_path: String,
+    #[serde(default = "d_state_path")]
+    pub state_host_path: String,
+    /// Passed as `--disk-budget` when non-empty.
+    #[serde(default)]
+    pub disk_budget: String,
+    /// Default: `kindling::proto::default_headroom_bytes`.
+    #[serde(default)]
+    pub headroom_bytes: Option<u64>,
+    /// `MENTAT_ANNOUNCE_IFACES`.
+    #[serde(default)]
+    pub mentat_announce_ifaces: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuSpec {
+    #[serde(default)]
+    pub access: GpuAccess,
+    /// `Resource` mode: pods request one of this resource.
+    #[serde(default = "d_gpu_resource")]
+    pub resource_name: String,
+    #[serde(default)]
+    pub runtime_class_name: String,
+    /// For example `[44]` for `/dev/kfd`.
+    #[serde(default)]
+    pub supplemental_groups: Vec<i64>,
+}
+
+impl Default for GpuSpec {
+    fn default() -> Self {
+        serde_json::from_str("{}").expect("all fields default")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub enum GpuAccess {
+    #[default]
+    Resource,
+    Runtime,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RdmaSpec {
+    /// For example `rdma/spark_roce`; empty means privileged `/dev/infiniband`.
+    #[serde(default)]
+    pub resource_name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelStoreSpec {
+    #[serde(default = "d_loader_image")]
+    pub image: String,
+    #[serde(default)]
+    pub hf_token_secret_ref: Option<SecretKeyRef>,
+    #[serde(default)]
+    pub discovery: Discovery,
+    #[serde(default)]
+    pub mentat_prefer_tags: Vec<String>,
+    /// Forced on when discovery is `Mentat`.
+    #[serde(default)]
+    pub host_network: bool,
+    /// For example `["--dedup=copy"]`.
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    /// Optional shared store (NAS). Absent: every node pulls from the origin itself.
+    #[serde(default)]
+    pub seed: Option<SeedSpec>,
+}
+
+impl Default for ModelStoreSpec {
+    fn default() -> Self {
+        serde_json::from_str("{}").expect("all fields default")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub enum Discovery {
+    #[default]
+    K8s,
+    Mentat,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SeedSpec {
+    pub claim_name: String,
+    #[serde(default)]
+    pub sub_path: String,
+    #[serde(default)]
+    pub mirror: Mirror,
+    /// Affinity for the root pod.
+    #[serde(default)]
+    pub root_affinity: Option<Affinity>,
+    /// For example `["--pull-workers=16"]`.
+    #[serde(default)]
+    pub root_extra_args: Vec<String>,
+    #[serde(default)]
+    pub root_resources: Option<ResourceRequirements>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub enum Mirror {
+    #[default]
+    OnDemand,
+    All,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MentatSpec {
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    #[serde(default = "d_mentat_image")]
+    pub image: String,
+    #[serde(default = "d_universe")]
+    pub universe: String,
+    /// Generated when absent.
+    #[serde(default)]
+    pub secret_ref: Option<SecretKeyRef>,
+    /// 0 disables UDP announce.
+    #[serde(default = "d_announce_port")]
+    pub announce_port: u16,
+}
+
+impl Default for MentatSpec {
+    fn default() -> Self {
+        serde_json::from_str("{}").expect("all fields default")
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+pub struct EngineSpec {
+    #[serde(default = "d_engine_image")]
+    pub image: String,
+}
+
+impl Default for EngineSpec {
+    fn default() -> Self {
+        serde_json::from_str("{}").expect("all fields default")
+    }
+}
+
+/// Empty image means the chart's appVersion.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+pub struct ImageSpec {
+    #[serde(default)]
+    pub image: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewaySpec {
+    /// Empty means the chart's appVersion.
+    #[serde(default)]
+    pub image: String,
+    #[serde(default = "d_gateway_replicas")]
+    pub replicas: u32,
+    #[serde(default = "d_service_type")]
+    pub service_type: String,
+}
+
+impl Default for GatewaySpec {
+    fn default() -> Self {
+        serde_json::from_str("{}").expect("all fields default")
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+pub struct EncoderSpec {
+    #[serde(default = "d_encoder_repo")]
+    pub repository: String,
+}
+
+impl Default for EncoderSpec {
+    fn default() -> Self {
+        serde_json::from_str("{}").expect("all fields default")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub enum ClusterMode {
+    Portal,
+    Offline,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
+pub struct ClusterStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ClusterMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portal: Option<PortalStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<NodeCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_generation: Option<i64>,
+    /// `Ready`, `PortalLinked`, `MeshReady`, `ModelStoreReady`, `Ignored`, ...
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
+pub struct PortalStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consecutive_failures: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
+pub struct NodeCounts {
+    #[serde(default)]
+    pub joined: u32,
+    #[serde(default)]
+    pub ready: u32,
+}
+
+fn d_true() -> bool {
+    true
+}
+fn d_failover() -> u32 {
+    120
+}
+fn d_portal_url() -> String {
+    "https://app.kindlingai.dev".into()
+}
+fn d_store_path() -> String {
+    "/var/lib/model-loader".into()
+}
+fn d_state_path() -> String {
+    "/var/lib/kindling".into()
+}
+fn d_gpu_resource() -> String {
+    "nvidia.com/gpu".into()
+}
+fn d_loader_image() -> String {
+    "ghcr.io/kindlingai/model-loader:0.3.0".into()
+}
+fn d_mentat_image() -> String {
+    "ghcr.io/kindlingai/mentatd:0.29.0".into()
+}
+fn d_universe() -> String {
+    "default".into()
+}
+fn d_announce_port() -> u16 {
+    6382
+}
+fn d_engine_image() -> String {
+    "ghcr.io/kindlingai/tessera:0.7.2".into()
+}
+fn d_gateway_replicas() -> u32 {
+    2
+}
+fn d_service_type() -> String {
+    "ClusterIP".into()
+}
+fn d_encoder_repo() -> String {
+    "ghcr.io/kindlingai/exlr8enc".into()
+}

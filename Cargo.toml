@@ -1,0 +1,34 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/kindlingai/kindling-operator"
+
+[workspace.dependencies]
+kindling-api = { path = "crates/api" }
+kindling = { git = "https://github.com/kindlingai/cli", rev = "680f5991f8302fc3d30dfef5b8b957b1bdd749ca" }
+kube = { version = "5.3", features = ["derive", "runtime"] }
+k8s-openapi = { version = "0.29", features = ["v1_33", "schemars"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+anyhow = "1"
+chrono = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand = "0.9"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+toml = "0.8"
+futures = "0.3"
+
+[profile.dev]
+debug = 0

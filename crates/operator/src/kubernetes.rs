@@ -1,0 +1,175 @@
+use anyhow::{Context as _, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use chrono::Utc;
+use kindling_api::{LABEL_MANAGED_BY, MANAGER_OPERATOR};
+use kube::{
+    Api, Client,
+    api::{
+        ApiResource, DeleteParams, DynamicObject, GroupVersionKind, ListParams, Patch, PatchParams,
+        PostParams,
+    },
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+pub struct Context {
+    pub client: Client,
+    pub ns: String,
+    pub http: reqwest::Client,
+}
+
+pub fn name(obj: &Value) -> &str {
+    obj["metadata"]["name"].as_str().unwrap_or_default()
+}
+pub fn array(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+pub fn hash(v: &Value) -> String {
+    hex::encode(Sha256::digest(v.to_string()))
+}
+pub fn owned(obj: &Value, owner: &Value) -> bool {
+    let uid = &owner["metadata"]["uid"];
+    uid.is_string()
+        && array(&obj["metadata"]["ownerReferences"])
+            .iter()
+            .any(|r| r["controller"] == true && r["uid"] == *uid)
+}
+pub fn condition(old: &Value, ty: &str, ok: bool, reason: &str) -> Value {
+    let status = if ok { "True" } else { "False" };
+    let since = array(&old["conditions"])
+        .iter()
+        .find(|c| c["type"] == ty && c["status"] == status)
+        .and_then(|c| c["lastTransitionTime"].as_str());
+    json!({"type":ty,"status":status,"reason":reason,"message":"","lastTransitionTime":since.map(str::to_owned).unwrap_or_else(||Utc::now().to_rfc3339())})
+}
+pub fn ready(node: &Value) -> bool {
+    array(&node["status"]["conditions"])
+        .iter()
+        .any(|c| c["type"] == "Ready" && c["status"] == "True")
+}
+pub fn class<'a>(spec: &'a Value, node: &Value) -> &'a Value {
+    array(&spec["nodeClasses"])
+        .iter()
+        .find(|c| c["name"] == node["status"]["nodeClass"])
+        .unwrap_or(&Value::Null)
+}
+
+fn resource(kind: &str) -> ApiResource {
+    let (group, version) = match kind {
+        "Deployment" | "DaemonSet" => ("apps", "v1"),
+        "NetworkPolicy" => ("networking.k8s.io", "v1"),
+        k if k.starts_with("Kindling") => ("kindlingai.dev", "v1alpha1"),
+        _ => ("", "v1"),
+    };
+    let gvk = GroupVersionKind::gvk(group, version, kind);
+    if kind == "KindlingWeights" {
+        ApiResource::from_gvk_with_plural(&gvk, "kindlingweights")
+    } else {
+        ApiResource::from_gvk(&gvk)
+    }
+}
+fn scoped(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "Node" | "Namespace" | "KindlingNode" | "KindlingCluster"
+    )
+}
+
+impl Context {
+    pub fn api(&self, kind: &str) -> Api<DynamicObject> {
+        let ar = resource(kind);
+        if scoped(kind) {
+            Api::namespaced_with(self.client.clone(), &self.ns, &ar)
+        } else {
+            Api::all_with(self.client.clone(), &ar)
+        }
+    }
+    pub async fn list(&self, kind: &str) -> Result<Vec<Value>> {
+        Self::items(self.api(kind)).await
+    }
+    async fn items(api: Api<DynamicObject>) -> Result<Vec<Value>> {
+        let items = api.list(&ListParams::default()).await?;
+        items
+            .into_iter()
+            .map(|o| Ok(serde_json::to_value(o)?))
+            .collect()
+    }
+    pub async fn all_pods(&self) -> Result<Vec<Value>> {
+        Self::items(Api::all_with(self.client.clone(), &resource("Pod"))).await
+    }
+    pub async fn get(&self, kind: &str, id: &str) -> Result<Option<Value>> {
+        Ok(self
+            .api(kind)
+            .get_opt(id)
+            .await?
+            .map(serde_json::to_value)
+            .transpose()?)
+    }
+    pub async fn apply(&self, owner: &Value, mut obj: Value) -> Result<()> {
+        let kind = obj["kind"].as_str().context("missing kind")?.to_owned();
+        let api = self.api(&kind);
+        obj["apiVersion"] = json!(resource(&kind).api_version);
+        if scoped(&kind) {
+            obj["metadata"]["namespace"] = json!(self.ns);
+        }
+        obj["metadata"]["labels"][LABEL_MANAGED_BY] = json!(MANAGER_OPERATOR);
+        obj["metadata"]["ownerReferences"] = json!([{"controller":true,"uid":owner["metadata"]["uid"],"apiVersion":owner["apiVersion"],"kind":owner["kind"],"name":name(owner)}]);
+        let id = name(&obj);
+        let Some(prev) = self.get(&kind, id).await? else {
+            // Create atomically; SSA by name alone could adopt an unrelated object during a race.
+            let params = PostParams {
+                field_manager: Some(MANAGER_OPERATOR.into()),
+                ..Default::default()
+            };
+            api.create(&params, &serde_json::from_value(obj)?).await?;
+            return Ok(());
+        };
+        ensure!(owned(&prev, owner), "refusing to adopt {kind}/{id}");
+        obj["metadata"]["uid"] = prev["metadata"]["uid"].clone();
+        api.patch(
+            name(&obj),
+            &PatchParams::apply(MANAGER_OPERATOR).force(),
+            &Patch::Apply(&obj),
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn patch(&self, kind: &str, id: &str, patch: Value) -> Result<()> {
+        self.api(kind)
+            .patch(id, &PatchParams::default(), &Patch::Merge(patch))
+            .await?;
+        Ok(())
+    }
+    pub async fn status(&self, obj: &Value, status: Value) -> Result<()> {
+        let kind = obj["kind"].as_str().context("missing status kind")?;
+        let body = json!({"apiVersion":obj["apiVersion"],"kind":kind,"metadata":{"name":name(obj),"uid":obj["metadata"]["uid"]},"status":status});
+        self.api(kind)
+            .patch_status(
+                name(obj),
+                &PatchParams::apply(MANAGER_OPERATOR).force(),
+                &Patch::Apply(body),
+            )
+            .await?;
+        Ok(())
+    }
+    pub async fn delete(&self, kind: &str, id: &str, force: bool) -> Result<()> {
+        let params = if force {
+            DeleteParams::default().grace_period(0)
+        } else {
+            DeleteParams::default()
+        };
+        match self.api(kind).delete(id, &params).await {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(e)) if e.code == 404 => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub async fn secret(&self, id: &str, key: &str) -> Result<String> {
+        let obj = self.get("Secret", id).await?.context("missing secret")?;
+        Ok(String::from_utf8(
+            STANDARD.decode(obj["data"][key].as_str().context("missing secret key")?)?,
+        )?
+        .trim()
+        .to_owned())
+    }
+}

@@ -1,0 +1,3 @@
+/target/
+/charts/*/charts/
+*.tgz

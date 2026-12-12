@@ -1,0 +1,399 @@
+{{- if .Values.crds.install }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    helm.sh/resource-policy: keep
+  name: kindlingmodels.kindlingai.dev
+spec:
+  group: kindlingai.dev
+  names:
+    kind: KindlingModel
+    plural: kindlingmodels
+    singular: kindlingmodel
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.replicas
+      name: Replicas
+      type: integer
+    - jsonPath: .status.readyReplicas
+      name: Ready
+      type: integer
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for ModelSpec via `CustomResource`
+        properties:
+          spec:
+            description: A Tessera model served from a recipe, one pod per (replica, rank).
+            properties:
+              apiKeySecretRef:
+                description: Absent means no API key.
+                nullable: true
+                properties:
+                  key:
+                    type: string
+                  name:
+                    type: string
+                required:
+                - key
+                - name
+                type: object
+              compactMemory:
+                default: false
+                description: Run `tesserax compact-memory` before each start.
+                type: boolean
+              env:
+                default: []
+                items:
+                  description: EnvVar represents an environment variable present in a Container.
+                  properties:
+                    name:
+                      description: Name of the environment variable. Must be a C_IDENTIFIER.
+                      type: string
+                    value:
+                      description: 'Variable references $(VAR_NAME) are expanded using the previously defined environment variables in the container and any service environment variables. If a variable cannot be resolved, the reference in the input string will be unchanged. Double $$ are reduced to a single $, which allows for escaping the $(VAR_NAME) syntax: i.e. "$$(VAR_NAME)" will produce the string literal "$(VAR_NAME)". Escaped references will never be expanded, regardless of whether the variable exists or not. Defaults to "".'
+                      type: string
+                    valueFrom:
+                      description: Source for the environment variable's value. Cannot be used if value is not empty.
+                      properties:
+                        configMapKeyRef:
+                          description: Selects a key of a ConfigMap.
+                          properties:
+                            key:
+                              description: The key to select.
+                              type: string
+                            name:
+                              description: 'Name of the referent. This field is effectively required, but due to backwards compatibility is allowed to be empty. Instances of this type with an empty value here are almost certainly wrong. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names'
+                              type: string
+                            optional:
+                              description: Specify whether the ConfigMap or its key must be defined
+                              type: boolean
+                          required:
+                          - key
+                          - name
+                          type: object
+                        fieldRef:
+                          description: 'Selects a field of the pod: supports metadata.name, metadata.namespace, `metadata.labels[''<KEY>'']`, `metadata.annotations[''<KEY>'']`, spec.nodeName, spec.serviceAccountName, status.hostIP, status.podIP, status.podIPs.'
+                          properties:
+                            apiVersion:
+                              description: Version of the schema the FieldPath is written in terms of, defaults to "v1".
+                              type: string
+                            fieldPath:
+                              description: Path of the field to select in the specified API version.
+                              type: string
+                          required:
+                          - fieldPath
+                          type: object
+                        resourceFieldRef:
+                          description: 'Selects a resource of the container: only resources limits and requests (limits.cpu, limits.memory, limits.ephemeral-storage, requests.cpu, requests.memory and requests.ephemeral-storage) are currently supported.'
+                          properties:
+                            containerName:
+                              description: 'Container name: required for volumes, optional for env vars'
+                              type: string
+                            divisor:
+                              description: Specifies the output format of the exposed resources, defaults to "1"
+                              nullable: true
+                              x-kubernetes-int-or-string: true
+                            resource:
+                              description: 'Required: resource to select'
+                              type: string
+                          required:
+                          - resource
+                          type: object
+                        secretKeyRef:
+                          description: Selects a key of a secret in the pod's namespace
+                          properties:
+                            key:
+                              description: The key of the secret to select from.  Must be a valid secret key.
+                              type: string
+                            name:
+                              description: 'Name of the referent. This field is effectively required, but due to backwards compatibility is allowed to be empty. Instances of this type with an empty value here are almost certainly wrong. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names'
+                              type: string
+                            optional:
+                              description: Specify whether the Secret or its key must be defined
+                              type: boolean
+                          required:
+                          - key
+                          - name
+                          type: object
+                      type: object
+                  required:
+                  - name
+                  type: object
+                type: array
+              extraArgs:
+                default: []
+                items:
+                  type: string
+                type: array
+              image:
+                default: ''
+                description: 'Default: the cluster engine image.'
+                type: string
+              knobs:
+                default:
+                  kvCacheTokens: null
+                  maxModelLen: null
+                  slots: null
+                properties:
+                  kvCacheTokens:
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  maxModelLen:
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  slots:
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                type: object
+              memoryBytes:
+                description: 'Memory budget; required for `placement.mode: Auto`.'
+                format: uint64
+                minimum: 0.0
+                nullable: true
+                type: integer
+              mentatShape:
+                default: mesh
+                enum:
+                - mesh
+                - ring
+                type: string
+              placement:
+                default:
+                  mode: Manual
+                  nodes: []
+                properties:
+                  mode:
+                    default: Manual
+                    enum:
+                    - Manual
+                    - Auto
+                    type: string
+                  nodes:
+                    default: []
+                    description: '`Manual`: one list per replica, `ranks` node names each, the first is the head.'
+                    items:
+                      items:
+                        type: string
+                      type: array
+                    type: array
+                type: object
+              ranks:
+                default: 1
+                description: 'Greater than 1: each replica spans this many nodes.'
+                format: uint32
+                minimum: 0.0
+                type: integer
+              recipe:
+                properties:
+                  toml:
+                    type: string
+                required:
+                - toml
+                type: object
+              replicas:
+                default: 1
+                format: uint32
+                minimum: 0.0
+                type: integer
+              servedModelName:
+                default: ''
+                description: 'Default: `kindling::recipe::effective_model_name`.'
+                type: string
+              startSeq:
+                default: 1
+                description: Raise to restart every replica.
+                format: uint64
+                minimum: 0.0
+                type: integer
+              workload:
+                default: llm
+                enum:
+                - llm
+                - embed
+                - image
+                - transcribe
+                - diarize
+                - speech
+                type: string
+            required:
+            - recipe
+            type: object
+          status:
+            nullable: true
+            properties:
+              conditions:
+                default: []
+                description: '`Ready`, `Placed`, `NotInPortal`, ...'
+                items:
+                  description: |-
+                    Free-form condition: `type`, `reason` and `message` are plain strings so the operator
+                    can report any condition. `lastTransitionTime` is RFC 3339.
+                  properties:
+                    lastTransitionTime:
+                      nullable: true
+                      type: string
+                    message:
+                      nullable: true
+                      type: string
+                    observedGeneration:
+                      format: int64
+                      nullable: true
+                      type: integer
+                    reason:
+                      nullable: true
+                      type: string
+                    status:
+                      description: '`True`, `False` or `Unknown`.'
+                      type: string
+                    type:
+                      type: string
+                  required:
+                  - status
+                  - type
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                type: array
+              observedGeneration:
+                format: int64
+                nullable: true
+                type: integer
+              readyReplicas:
+                default: 0
+                format: uint32
+                minimum: 0.0
+                type: integer
+              replicas:
+                default: []
+                items:
+                  description: '`state` and `reason` hold `kindling::proto::InstanceState` and `InstanceReason` strings.'
+                  properties:
+                    attempts:
+                      default: 0
+                      description: Restart attempts of a multi-box replica.
+                      format: uint32
+                      minimum: 0.0
+                      type: integer
+                    endpoint:
+                      description: '`ip:port` of the serving pod.'
+                      nullable: true
+                      type: string
+                    failedNodes:
+                      description: Nodes where this replica already failed at `startSeq`.
+                      items:
+                        type: string
+                      type: array
+                    healthySince:
+                      description: RFC 3339; since when the head has been Ready (resets `attempts` after 600 s).
+                      nullable: true
+                      type: string
+                    index:
+                      default: 0
+                      format: uint32
+                      minimum: 0.0
+                      type: integer
+                    message:
+                      nullable: true
+                      type: string
+                    peerPort:
+                      description: Peer port of a multi-box replica (HTTP is this plus 100).
+                      format: uint16
+                      maximum: 65535.0
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    placedAt:
+                      description: RFC 3339.
+                      nullable: true
+                      type: string
+                    ranks:
+                      default: []
+                      items:
+                        properties:
+                          instanceId:
+                            description: 12 random chars from `[a-z0-9]`, kept until the replica is removed.
+                            nullable: true
+                            type: string
+                          loadSeconds:
+                            format: double
+                            nullable: true
+                            type: number
+                          node:
+                            nullable: true
+                            type: string
+                          nodeNotReadySince:
+                            description: RFC 3339; since when the rank's node has not been Ready.
+                            nullable: true
+                            type: string
+                          pod:
+                            nullable: true
+                            type: string
+                          progress:
+                            description: Byte progress of a transfer or load.
+                            nullable: true
+                            properties:
+                              done:
+                                default: 0
+                                format: uint64
+                                minimum: 0.0
+                                type: integer
+                              total:
+                                default: 0
+                                format: uint64
+                                minimum: 0.0
+                                type: integer
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                          rank:
+                            default: 0
+                            format: uint32
+                            minimum: 0.0
+                            type: integer
+                          residentBytes:
+                            format: uint64
+                            minimum: 0.0
+                            nullable: true
+                            type: integer
+                          state:
+                            nullable: true
+                            type: string
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                      type: array
+                    reason:
+                      nullable: true
+                      type: string
+                    retryAt:
+                      description: RFC 3339; earliest time to recreate the rank pods after a restart.
+                      nullable: true
+                      type: string
+                    startSeq:
+                      default: 0
+                      format: uint64
+                      minimum: 0.0
+                      type: integer
+                    state:
+                      nullable: true
+                      type: string
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                type: array
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+        required:
+        - spec
+        title: KindlingModel
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+{{- end }}

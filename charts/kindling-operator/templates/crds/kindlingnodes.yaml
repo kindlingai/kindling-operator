@@ -1,0 +1,251 @@
+{{- if .Values.crds.install }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    helm.sh/resource-policy: keep
+  name: kindlingnodes.kindlingai.dev
+spec:
+  group: kindlingai.dev
+  names:
+    kind: KindlingNode
+    plural: kindlingnodes
+    singular: kindlingnode
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.nodeClass
+      name: Class
+      type: string
+    - jsonPath: .status.address
+      name: Address
+      type: string
+    - jsonPath: .status.inventory.device
+      name: Device
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for NodeSpec via `CustomResource`
+        properties:
+          spec:
+            description: One per joined Node, same name, created by the operator.
+            properties:
+              schedulable:
+                default: true
+                description: '`false`: no new replicas, existing ones are re-placed.'
+                type: boolean
+            type: object
+          status:
+            description: |-
+              Written by the operator and, for `inventory`, `live`, `net` and `encoder`, by the node
+              agent (server-side apply, field managers `kindling-operator` and `kindling-node-agent`).
+            nullable: true
+            properties:
+              address:
+                description: Node InternalIP.
+                nullable: true
+                type: string
+              allocatedBytes:
+                description: Sum of the budgets of replica ranks placed here.
+                format: uint64
+                minimum: 0.0
+                nullable: true
+                type: integer
+              components:
+                nullable: true
+                properties:
+                  mentat:
+                    nullable: true
+                    properties:
+                      headNodeId:
+                        nullable: true
+                        type: string
+                      peersSeen:
+                        format: uint32
+                        minimum: 0.0
+                        nullable: true
+                        type: integer
+                      state:
+                        nullable: true
+                        type: string
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                  modelLoader:
+                    nullable: true
+                    properties:
+                      state:
+                        nullable: true
+                        type: string
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+              conditions:
+                default: []
+                items:
+                  description: |-
+                    Free-form condition: `type`, `reason` and `message` are plain strings so the operator
+                    can report any condition. `lastTransitionTime` is RFC 3339.
+                  properties:
+                    lastTransitionTime:
+                      nullable: true
+                      type: string
+                    message:
+                      nullable: true
+                      type: string
+                    observedGeneration:
+                      format: int64
+                      nullable: true
+                      type: integer
+                    reason:
+                      nullable: true
+                      type: string
+                    status:
+                      description: '`True`, `False` or `Unknown`.'
+                      type: string
+                    type:
+                      type: string
+                  required:
+                  - status
+                  - type
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                type: array
+              encoder:
+                nullable: true
+                properties:
+                  activeSecondsTotal:
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  state:
+                    nullable: true
+                    type: string
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+              inventory:
+                nullable: true
+                properties:
+                  arch:
+                    nullable: true
+                    type: string
+                  backend:
+                    nullable: true
+                    type: string
+                  device:
+                    nullable: true
+                    type: string
+                  deviceArch:
+                    nullable: true
+                    type: string
+                  deviceMemoryBytes:
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  driver:
+                    nullable: true
+                    type: string
+                  hostMemoryBytes:
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  hostname:
+                    nullable: true
+                    type: string
+                  os:
+                    nullable: true
+                    type: string
+                  sharesHostMemory:
+                    nullable: true
+                    type: boolean
+                  tesseraxVersion:
+                    nullable: true
+                    type: string
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+              live:
+                nullable: true
+                properties:
+                  deviceFreeBytes:
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  diskFreeBytes:
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  hostAvailableBytes:
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  observedAt:
+                    description: RFC 3339.
+                    nullable: true
+                    type: string
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+              machineId:
+                description: From the portal.
+                nullable: true
+                type: string
+              net:
+                nullable: true
+                properties:
+                  interfaces:
+                    default: []
+                    items:
+                      properties:
+                        addrs:
+                          default: []
+                          items:
+                            type: string
+                          type: array
+                        defaultRoute:
+                          default: false
+                          type: boolean
+                        name:
+                          default: ''
+                          type: string
+                        rdma:
+                          default: []
+                          description: RDMA device names on this interface.
+                          items:
+                            type: string
+                          type: array
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                    type: array
+                  memlockUnlimited:
+                    default: false
+                    type: boolean
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+              nodeClass:
+                nullable: true
+                type: string
+              notReadySince:
+                description: RFC 3339; since when the Node has not been Ready (failover timing).
+                nullable: true
+                type: string
+              reservedFor:
+                description: For example `contribution/<id>`; placement skips the node.
+                nullable: true
+                type: string
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+        required:
+        - spec
+        title: KindlingNode
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+{{- end }}

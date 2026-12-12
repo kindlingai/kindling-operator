@@ -1,0 +1,85 @@
+# ServiceAccounts for pods the operator renders. The operator never creates RBAC.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kindling-node-agent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-node-agent" "ctx" .) | nindent 4 }}
+{{- with .Values.imagePullSecrets }}
+imagePullSecrets:
+{{- toYaml . | nindent 2 }}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Namespace }}-kindling-node-agent
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-node-agent" "ctx" .) | nindent 4 }}
+rules:
+  - apiGroups: [kindlingai.dev]
+    resources: [kindlingnodes]
+    verbs: [get, list, watch]
+  - apiGroups: [kindlingai.dev]
+    resources: [kindlingnodes/status]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-kindling-node-agent
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-node-agent" "ctx" .) | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Namespace }}-kindling-node-agent
+subjects:
+  - kind: ServiceAccount
+    name: kindling-node-agent
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kindling-gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-gateway" "ctx" .) | nindent 4 }}
+{{- with .Values.imagePullSecrets }}
+imagePullSecrets:
+{{- toYaml . | nindent 2 }}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kindling-gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-gateway" "ctx" .) | nindent 4 }}
+rules:
+  - apiGroups: [kindlingai.dev]
+    resources: [kindlingmodels]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [kindling-gateway-keys, kindling-internal-key]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kindling-gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-gateway" "ctx" .) | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kindling-gateway
+subjects:
+  - kind: ServiceAccount
+    name: kindling-gateway
+    namespace: {{ .Release.Namespace }}

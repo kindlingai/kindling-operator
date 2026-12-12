@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Phase 1 e2e: kind cluster, chart install, model-loader seed store, mentat mesh.
+#
+#   infra.sh up     create the cluster (idempotent), build/load images, install the chart
+#   infra.sh test   run the Phase 1 checks against it (calls `up` first)
+#   infra.sh all    up, test, down (on failure the cluster is kept for debugging)
+#   infra.sh down   delete the cluster and its state
+#   infra.sh env    print `export KUBECONFIG=...` for the isolated cluster
+# See lib.sh for the environment variables.
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+ready_nodes() {
+  kc get kindlingnodes -o json | jq '[.items[] | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))] | length'
+}
+
+cmd_up() {
+  need kind kubectl helm docker jq
+  mkdir -p "$RUN" "$NAS_DIR"
+  if ! load_state; then
+    CLUSTER=${E2E_CLUSTER:-kindling-e2e-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')}
+    kind get clusters 2>/dev/null | grep -qx "$CLUSTER" && die "kind cluster $CLUSTER already exists and is not ours"
+    echo "CLUSTER=$CLUSTER" >"$RUN/cluster.env"
+  fi
+  if ! kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
+    log "creating kind cluster $CLUSTER"
+    render "$E2E_DIR/kind.yaml" >"$RUN/kind.yaml"
+    kind create cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" --config "$RUN/kind.yaml" --wait 180s
+  fi
+  require_cluster
+  kind export kubeconfig --name "$CLUSTER" --kubeconfig "$KUBECONFIG" >/dev/null
+
+  # The e2e node class (values below) selects exactly the workers.
+  for n in "${NODES[@]}"; do kc label node "$n" kindlingai.dev/e2e=true --overwrite >/dev/null; done
+
+  build_images
+  load_images
+
+  kc create namespace "$NS" --dry-run=client -o yaml | kc apply -f - >/dev/null
+  render "$E2E_DIR/fixtures.yaml" | kc apply -f - >/dev/null
+  k rollout status deploy/e2e-fixture --timeout=180s
+
+  write_values
+  # Work on a copy so `helm dependency build` never changes the checked-in chart.
+  rm -rf "$RUN/chart" && cp -R "$CHART_SRC" "$RUN/chart"
+  if grep -q '^dependencies:' "$RUN/chart/Chart.yaml"; then
+    helm dependency build "$RUN/chart" >/dev/null
+  fi
+  log "helm install"
+  helm --kubeconfig "$KUBECONFIG" upgrade --install kindling-operator "$RUN/chart" \
+    --namespace "$NS" --create-namespace -f "$RUN/values.yaml" --wait --timeout 5m
+
+  wait_for 300 "3 KindlingNodes Ready" "[[ \$(ready_nodes) == 3 ]]"
+  log "cluster $CLUSTER is up; export KUBECONFIG=$KUBECONFIG"
+}
+
+# Mirrors the home-ops layout: one GPU-less node class, runtime GPU access (no device
+# plugin), a NAS seed whose root only listens on loopback (so peers can only get bytes
+# from the seed mount or each other), mentat on every node.
+write_values() {
+  cat >"$RUN/values.yaml" <<YAML
+operator:
+  image: $OPERATOR_IMAGE
+crds: {install: true}
+applyJob: {image: $KUBECTL_IMAGE}
+cluster:
+  create: true
+  failoverAfterSeconds: 20
+  nodeClasses:
+    - name: e2e
+      selector: {matchLabels: {kindlingai.dev/e2e: "true"}}
+      gpu: {access: Runtime}
+      storeHostPath: /var/lib/model-loader
+      stateHostPath: /var/lib/kindling
+  modelStore:
+    image: $MODEL_LOADER_IMAGE
+    seed:
+      claimName: models-nas
+      mirror: All
+      rootExtraArgs: ["--listen=127.0.0.1:7762"]
+  mentat: {enabled: true, image: $MENTAT_IMAGE}
+  engine: {image: $FAKE_ENGINE_IMAGE}
+  nodeAgent: {image: $NODE_AGENT_IMAGE}
+YAML
+}
+
+weights() { # <name> <fixture dir> <revision> <node>...
+  local name=$1 dir=$2 rev=$3; shift 3
+  local nodes; nodes=$(printf '"%s",' "$@"); nodes=${nodes%,}
+  kc apply -f - <<YAML
+apiVersion: kindlingai.dev/v1alpha1
+kind: KindlingWeights
+metadata: {name: $name, namespace: $NS}
+spec:
+  name: $name
+  source: {http: {url: $FIXTURE_URL/$dir}}
+  revision: $rev
+  nodes: {names: [$nodes]}
+YAML
+}
+
+loader_pods() { # name, uid, restartCount of node loaders (not the seed root)
+  k get pods -o json | jq -c '[.items[] | select(.metadata.name | test("^kindling-model-loader-") and (test("-root-")|not))
+    | {n: .metadata.name, uid: .metadata.uid, r: ([.status.containerStatuses[]?.restartCount] | add)}] | sort_by(.n)'
+}
+
+cmd_test() {
+  cmd_up
+  local w1=${NODES[0]} w2=${NODES[1]} w3=${NODES[2]}
+
+  log "1. KindlingNodes carry inventory"
+  for n in "${NODES[@]}"; do
+    kc get kindlingnode "$n" -o json | jq -e '.status.nodeClass == "e2e" and (.status.inventory.backend | length > 0)' >/dev/null \
+      || die "KindlingNode $n has no class/inventory"
+  done
+
+  log "2. seed proof precondition: root never Ready, so it serves no peer"
+  [[ $(k get deploy kindling-model-loader-root -o jsonpath='{.status.readyReplicas}') =~ ^(0)?$ ]] \
+    || die "root loader is Ready; --listen=127.0.0.1:7762 should keep it unreachable"
+
+  log "3. weights on two workers become Ready from the seed/peers"
+  weights e2e-a a e2e1 "$w1" "$w2"
+  wait_for 300 "KindlingWeights e2e-a Ready" "k wait kindlingweights/e2e-a --for=condition=Ready --timeout=1s"
+  local path; path=$(k get kindlingweights e2e-a -o jsonpath='{.status.path}')
+  [[ -n $path ]] || die "e2e-a has no status.path"
+  for n in "$w1" "$w2"; do
+    for f in one two three; do
+      docker exec "$n" test -s "/var/lib/model-loader/$path/$f.bin" || die "$f.bin missing on $n"
+    done
+  done
+  docker exec "$w3" test -e "/var/lib/model-loader/$path" && die "$w3 holds e2e-a but was not targeted"
+  [[ -s $NAS_DIR/$path/one.bin ]] || die "root did not mirror e2e-a to the seed ($NAS_DIR/$path)"
+
+  log "4. mentat: every node sees two live peers"
+  for n in "${NODES[@]}"; do
+    wait_for 180 "mentat on $n sees 2 alive peers" \
+      "[[ \$(docker exec $n curl -fsS http://$(node_ip "$n"):6380/status | jq '[.. | objects | select(.alive == true)] | length') -ge 2 ]]"
+  done
+
+  log "5. a second KindlingWeights restarts nothing"
+  local before; before=$(loader_pods)
+  weights e2e-b b e2e2 "$w3"
+  wait_for 300 "KindlingWeights e2e-b Ready" "k wait kindlingweights/e2e-b --for=condition=Ready --timeout=1s"
+  path=$(k get kindlingweights e2e-b -o jsonpath='{.status.path}')
+  docker exec "$w3" test -s "/var/lib/model-loader/$path/one.bin" || die "e2e-b missing on $w3"
+  [[ $(loader_pods) == "$before" ]] || die "loader pods restarted or changed: before=$before after=$(loader_pods)"
+
+  log "Phase 1 e2e passed"
+}
+
+cmd_down() {
+  load_state || { log "nothing to delete"; return 0; }
+  kind delete cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" || true
+  rm -rf "$NAS_DIR" || log "could not remove $NAS_DIR (root-owned files?); delete it manually"
+  rm -f "$RUN/cluster.env" "$KUBECONFIG"
+}
+
+case ${1:-} in
+  up) cmd_up ;;
+  test) cmd_test ;;
+  all) cmd_test && cmd_down ;;
+  down) cmd_down ;;
+  env) echo "export KUBECONFIG=$KUBECONFIG" ;;
+  *) sed -n '2,9p' "${BASH_SOURCE[0]}"; exit 2 ;;
+esac

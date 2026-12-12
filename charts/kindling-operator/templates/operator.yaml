@@ -1,0 +1,159 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kindling-operator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-operator" "ctx" .) | nindent 4 }}
+{{- with .Values.imagePullSecrets }}
+imagePullSecrets:
+{{- toYaml . | nindent 2 }}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Namespace }}-kindling-operator
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-operator" "ctx" .) | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list, watch, patch]
+  # blockOwnerDeletion on KindlingNode -> Node ownerReferences
+  - apiGroups: [""]
+    resources: [nodes/finalizers]
+    verbs: [update]
+  # slot counting for device-plugin resources
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+  # events about cluster-scoped objects land in `default`
+  - apiGroups: ["", events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
+  - apiGroups: [""]
+    resources: [namespaces]
+    resourceNames: [{{ .Release.Namespace | quote }}]
+    verbs: [get, patch]
+  - apiGroups: [kindlingai.dev]
+    resources: ["*"]
+    verbs: ["*"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-kindling-operator
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-operator" "ctx" .) | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Namespace }}-kindling-operator
+subjects:
+  - kind: ServiceAccount
+    name: kindling-operator
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kindling-operator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-operator" "ctx" .) | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [pods, services, configmaps, secrets]
+    verbs: ["*"]
+  - apiGroups: [apps]
+    resources: [daemonsets, deployments]
+    verbs: ["*"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kindling-operator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-operator" "ctx" .) | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kindling-operator
+subjects:
+  - kind: ServiceAccount
+    name: kindling-operator
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kindling-operator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-operator" "ctx" .) | nindent 4 }}
+spec:
+  # shortcut: single replica, no leader election; add a Lease when the operator must survive node loss faster than a reschedule
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kindling-operator
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        {{- include "kindling.objectLabels" (dict "name" "kindling-operator" "ctx" .) | nindent 8 }}
+      {{- with .Values.operator.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: kindling-operator
+      {{- include "kindling.pullSecrets" . | nindent 6 }}
+      {{- with .Values.operator.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: operator
+          image: {{ include "kindling.operatorImage" . | quote }}
+          imagePullPolicy: {{ .Values.operator.imagePullPolicy }}
+          env:
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: CLUSTER_DOMAIN
+              value: {{ .Values.clusterDomain | quote }}
+            - name: APP_VERSION
+              value: {{ .Chart.AppVersion | quote }}
+            - name: RUST_LOG
+              value: {{ .Values.operator.logLevel | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          {{- with .Values.operator.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- with .Values.operator.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.operator.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.operator.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

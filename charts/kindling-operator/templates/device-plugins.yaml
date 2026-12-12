@@ -1,0 +1,167 @@
+{{- if .Values.amdDevicePlugin.enabled }}
+# ROCm k8s-device-plugin: advertises AMD GPUs as amd.com/gpu.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kindling-amd-gpu-device-plugin
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-amd-gpu-device-plugin" "ctx" .) | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kindling-amd-gpu-device-plugin
+  template:
+    metadata:
+      labels:
+        {{- include "kindling.objectLabels" (dict "name" "kindling-amd-gpu-device-plugin" "ctx" .) | nindent 8 }}
+    spec:
+      priorityClassName: system-node-critical
+      {{- include "kindling.pullSecrets" . | nindent 6 }}
+      {{- with .Values.amdDevicePlugin.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.amdDevicePlugin.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: device-plugin
+          image: {{ .Values.amdDevicePlugin.image | quote }}
+          securityContext:
+            privileged: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          volumeMounts:
+            - {name: device-plugin, mountPath: /var/lib/kubelet/device-plugins}
+            - {name: sys, mountPath: /sys}
+      volumes:
+        - name: device-plugin
+          hostPath: {path: /var/lib/kubelet/device-plugins}
+        - name: sys
+          hostPath: {path: /sys}
+{{- end }}
+{{- if .Values.sharedAmdGpu.enabled }}
+---
+# Shares one AMD iGPU as <count> x <resourceDomain>/amdgpu (the AMD counterpart of NVIDIA
+# time-slicing): each pod gets /dev/kfd and /dev/dri/renderD128 and shares the GPU's memory.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kindling-shared-amd-gpu
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-shared-amd-gpu" "ctx" .) | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kindling-shared-amd-gpu
+  template:
+    metadata:
+      labels:
+        {{- include "kindling.objectLabels" (dict "name" "kindling-shared-amd-gpu" "ctx" .) | nindent 8 }}
+    spec:
+      priorityClassName: system-node-critical
+      {{- include "kindling.pullSecrets" . | nindent 6 }}
+      {{- with .Values.sharedAmdGpu.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.sharedAmdGpu.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: generic-device-plugin
+          image: {{ .Values.sharedAmdGpu.image | quote }}
+          args:
+            - --domain={{ .Values.sharedAmdGpu.resourceDomain }}
+            - --device
+            - |
+              name: amdgpu
+              groups:
+                - count: {{ .Values.sharedAmdGpu.count }}
+                  paths:
+                    - path: /dev/kfd
+                    - path: /dev/dri/renderD128
+          securityContext:
+            privileged: true
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - {name: device-plugin, mountPath: /var/lib/kubelet/device-plugins}
+            - {name: dev, mountPath: /dev}
+      volumes:
+        - name: device-plugin
+          hostPath: {path: /var/lib/kubelet/device-plugins}
+        - name: dev
+          hostPath: {path: /dev}
+{{- end }}
+{{- if .Values.rdmaSharedDevicePlugin.enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kindling-rdma-devices
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-rdma-shared-device-plugin" "ctx" .) | nindent 4 }}
+data:
+  config.json: |
+    {{- .Values.rdmaSharedDevicePlugin.config | toPrettyJson | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kindling-rdma-shared-device-plugin
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-rdma-shared-device-plugin" "ctx" .) | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kindling-rdma-shared-device-plugin
+  template:
+    metadata:
+      labels:
+        {{- include "kindling.objectLabels" (dict "name" "kindling-rdma-shared-device-plugin" "ctx" .) | nindent 8 }}
+      annotations:
+        checksum/config: {{ .Values.rdmaSharedDevicePlugin.config | toJson | sha256sum }}
+    spec:
+      hostNetwork: true
+      priorityClassName: system-node-critical
+      {{- include "kindling.pullSecrets" . | nindent 6 }}
+      {{- with .Values.rdmaSharedDevicePlugin.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.rdmaSharedDevicePlugin.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: rdma-shared-device-plugin
+          image: {{ .Values.rdmaSharedDevicePlugin.image | quote }}
+          args: ["-config-file=/k8s-rdma-shared-dev-plugin/config/config.json"]
+          securityContext:
+            privileged: true
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          volumeMounts:
+            - {name: device-plugin, mountPath: /var/lib/kubelet/device-plugins}
+            - {name: config, mountPath: /k8s-rdma-shared-dev-plugin/config, readOnly: true}
+            - {name: dev, mountPath: /dev}
+      volumes:
+        - name: device-plugin
+          hostPath: {path: /var/lib/kubelet/device-plugins}
+        - name: config
+          configMap: {name: kindling-rdma-devices}
+        - name: dev
+          hostPath: {path: /dev}
+{{- end }}

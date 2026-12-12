@@ -1,0 +1,13 @@
+# kind cluster for the e2e suites. lib.sh fills @NAS_DIR@ (a host directory shared
+# by every node as /nas: the "NAS" behind the seed PersistentVolume) and gives the
+# cluster a unique name; --name and --kubeconfig are always passed on the command line.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
+    extraMounts: [{hostPath: "@NAS_DIR@", containerPath: /nas}]
+  - role: worker
+    extraMounts: [{hostPath: "@NAS_DIR@", containerPath: /nas}]
+  - role: worker
+    extraMounts: [{hostPath: "@NAS_DIR@", containerPath: /nas}]

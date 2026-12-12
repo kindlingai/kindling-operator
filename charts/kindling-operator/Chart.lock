@@ -1,0 +1,9 @@
+dependencies:
+- name: gpu-operator
+  repository: https://helm.ngc.nvidia.com/nvidia
+  version: v26.7.3
+- name: csi-driver-nfs
+  repository: https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/master/charts
+  version: 4.13.6
+digest: sha256:595d334079f4aaee4f83ad9f60df02190edf40bb25d001f07ae6cce88c6cc7bd
+generated: "2026-12-12T11:21:09.097463-05:00"

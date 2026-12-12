@@ -1,0 +1,126 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "operator": {
+      "type": "object",
+      "properties": {
+        "image": {"type": "string"},
+        "imagePullPolicy": {"enum": ["Always", "IfNotPresent", "Never"]},
+        "logLevel": {"type": "string"}
+      }
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "items": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string", "minLength": 1}}}
+    },
+    "clusterDomain": {"type": "string", "minLength": 1},
+    "crds": {"type": "object", "properties": {"install": {"type": "boolean"}}},
+    "applyJob": {"type": "object", "required": ["image"], "properties": {"image": {"type": "string", "minLength": 1}}},
+    "cluster": {
+      "type": "object",
+      "properties": {
+        "create": {"type": "boolean"},
+        "portal": {
+          "type": ["object", "null"],
+          "required": ["url", "tokenSecretRef"],
+          "properties": {
+            "url": {"type": "string", "pattern": "^https?://"},
+            "tokenSecretRef": {"$ref": "#/definitions/secretRef"}
+          }
+        },
+        "nodeClasses": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "selector"],
+            "properties": {
+              "name": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", "maxLength": 40},
+              "selector": {"type": "object"},
+              "tolerations": {"type": "array"},
+              "gpu": {
+                "type": "object",
+                "properties": {
+                  "access": {"enum": ["Resource", "Runtime"]},
+                  "resourceName": {"type": "string"},
+                  "runtimeClassName": {"type": "string"},
+                  "supplementalGroups": {"type": "array", "items": {"type": "integer"}}
+                }
+              },
+              "rdma": {"type": "object", "properties": {"resourceName": {"type": "string"}}},
+              "storeHostPath": {"type": "string"},
+              "stateHostPath": {"type": "string"},
+              "diskBudget": {"type": "string"},
+              "headroomBytes": {"type": ["integer", "null"], "minimum": 0},
+              "mentatAnnounceIfaces": {"type": "string"}
+            }
+          }
+        },
+        "modelStore": {
+          "type": "object",
+          "properties": {
+            "image": {"type": "string"},
+            "hfTokenSecretRef": {"anyOf": [{"type": "null"}, {"$ref": "#/definitions/secretRef"}]},
+            "discovery": {"enum": ["K8s", "Mentat"]},
+            "mentatPreferTags": {"type": "array", "items": {"type": "string"}},
+            "hostNetwork": {"type": "boolean"},
+            "extraArgs": {"type": "array", "items": {"type": "string"}},
+            "seed": {
+              "type": ["object", "null"],
+              "properties": {
+                "claimName": {"type": "string"},
+                "subPath": {"type": "string"},
+                "mirror": {"enum": ["OnDemand", "All"]},
+                "rootAffinity": {"type": "object"},
+                "rootExtraArgs": {"type": "array", "items": {"type": "string"}},
+                "rootResources": {"type": "object"}
+              }
+            }
+          }
+        },
+        "mentat": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "image": {"type": "string"},
+            "universe": {"type": "string"},
+            "secretRef": {"anyOf": [{"type": "null"}, {"$ref": "#/definitions/secretRef"}]},
+            "announcePort": {"type": "integer", "minimum": 0, "maximum": 65535}
+          }
+        },
+        "engine": {"type": "object", "properties": {"image": {"type": "string"}}},
+        "failoverAfterSeconds": {"type": "integer", "minimum": 0}
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "modelLoader": {"type": "object", "properties": {"extraFrom": {"type": "array", "items": {"type": "object"}}}},
+        "model": {"type": "object", "properties": {"extraFrom": {"type": "array", "items": {"type": "object"}}}},
+        "gateway": {"type": "object", "properties": {"clientsFrom": {"type": "array", "items": {"type": "object"}}}}
+      }
+    },
+    "amdDevicePlugin": {"type": "object", "properties": {"enabled": {"type": "boolean"}, "image": {"type": "string", "minLength": 1}}},
+    "sharedAmdGpu": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "count": {"type": "integer", "minimum": 1},
+        "resourceDomain": {"type": "string", "minLength": 1},
+        "image": {"type": "string", "minLength": 1}
+      }
+    },
+    "rdmaSharedDevicePlugin": {
+      "type": "object",
+      "properties": {"enabled": {"type": "boolean"}, "image": {"type": "string", "minLength": 1}, "config": {"type": "object"}}
+    }
+  },
+  "definitions": {
+    "secretRef": {
+      "type": "object",
+      "required": ["name", "key"],
+      "properties": {"name": {"type": "string", "minLength": 1}, "key": {"type": "string", "minLength": 1}}
+    }
+  }
+}

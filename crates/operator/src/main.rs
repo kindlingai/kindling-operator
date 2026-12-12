@@ -1,0 +1,204 @@
+mod catalog;
+mod infra;
+mod kubernetes;
+mod model_pod;
+mod models;
+mod nodes;
+mod placement;
+
+use anyhow::Result;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::{StreamExt, TryStreamExt};
+use kindling_api::{ClusterSpec, ModelSpec};
+use kube::runtime::{WatchStreamExt, watcher};
+use kubernetes::*;
+use serde_json::{Value, json};
+use std::{collections::HashSet, time::Duration};
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+async fn infrastructure(
+    ctx: &Context,
+    cluster: &Value,
+    nodes: &mut [Value],
+    pods: &[Value],
+) -> Result<()> {
+    let spec = &cluster["spec"];
+    let mut peers: Vec<_> = nodes
+        .iter()
+        .filter_map(|n| {
+            n["status"]["address"]
+                .as_str()
+                .filter(|a| !a.is_empty())
+                .map(str::to_owned)
+        })
+        .collect();
+    peers.sort_unstable();
+    if spec["mentat"]["enabled"] != false
+        && spec["mentat"]["secretRef"].is_null()
+        && ctx.get("Secret", infra::MENTAT_SECRET).await?.is_none()
+    {
+        let secret = hex::encode(rand::random::<[u8; 32]>());
+        ctx.apply(cluster,json!({"kind":"Secret","metadata":{"name":infra::MENTAT_SECRET},"data":{"secret":STANDARD.encode(secret)}})).await?;
+    }
+    let rendered = infra::render(spec, &ctx.ns, &peers);
+    let mut keep = HashSet::new();
+    for obj in &rendered {
+        keep.insert(name(obj));
+        ctx.apply(cluster, obj.clone()).await?;
+    }
+    for kind in ["DaemonSet", "Deployment", "ConfigMap"] {
+        for obj in ctx.list(kind).await? {
+            let id = name(&obj);
+            if owned(&obj, cluster)
+                && !keep.contains(id)
+                && (kind == "DaemonSet" || id == infra::ROOT_NAME || id == infra::ROOT_SELECTION)
+            {
+                ctx.delete(kind, id, false).await?;
+            }
+        }
+    }
+    nodes::roll(ctx, &rendered, pods, nodes).await
+}
+
+async fn reconcile(ctx: &Context, reports: &mut nodes::Reports) -> Result<()> {
+    let mut clusters = ctx.list("KindlingCluster").await?;
+    for obj in clusters.iter().filter(|o| name(o) != "default") {
+        ctx.status(
+            obj,
+            json!({"conditions":[condition(&obj["status"],"Ignored",true,"NotDefault")]}),
+        )
+        .await?;
+    }
+    let Some(cluster) = clusters.iter_mut().find(|o| name(o) == "default") else {
+        return Ok(());
+    };
+    let mut spec = serde_json::to_value(serde_json::from_value::<ClusterSpec>(
+        cluster["spec"].take(),
+    )?)?;
+    spec["clusterDomain"] =
+        json!(std::env::var("CLUSTER_DOMAIN").unwrap_or_else(|_| "cluster.local".into()));
+    cluster["spec"] = spec;
+    let spec = &cluster["spec"];
+    let (kube_nodes, pods) = tokio::try_join!(ctx.list("Node"), ctx.list("Pod"))?;
+    let mut nodes = nodes::join(ctx, spec, &kube_nodes).await?;
+    reports.refresh(ctx, &mut nodes, &pods, spec).await;
+    let desired = Value::Null;
+    let mut models = ctx.list("KindlingModel").await?;
+    for m in &mut models {
+        m["spec"] = serde_json::to_value(serde_json::from_value::<ModelSpec>(m["spec"].take())?)?;
+    }
+    catalog::sync(
+        ctx,
+        cluster,
+        &nodes,
+        &kube_nodes,
+        &mut models,
+        &desired,
+        &reports.loaders,
+    )
+    .await?;
+    infrastructure(ctx, cluster, &mut nodes, &pods).await?;
+    models.sort_by_key(|m| {
+        models::validate(m, cluster, &nodes, &desired).is_err() || m["catalogConflict"] == true
+    });
+    let valid = models.partition_point(|m| {
+        models::validate(m, cluster, &nodes, &desired).is_ok() && m["catalogConflict"] != true
+    });
+    let slots = if models[..valid]
+        .iter()
+        .any(|m| m["spec"]["placement"]["mode"] == "Auto")
+    {
+        ctx.all_pods().await?
+    } else {
+        vec![]
+    };
+    placement::place(
+        cluster,
+        &mut nodes,
+        &mut models[..valid],
+        &kube_nodes,
+        &slots,
+        chrono::Utc::now().timestamp(),
+    );
+    models::reconcile(ctx, cluster, &nodes, &mut models, &desired).await?;
+    nodes::save(ctx, &nodes).await?;
+    let count = nodes.iter().filter(|n| ready(n)).count();
+    let store = nodes
+        .iter()
+        .all(|n| n["status"]["components"]["modelLoader"]["state"] == "ready");
+    let mesh = spec["mentat"]["enabled"] == false
+        || nodes.iter().all(|n| {
+            let m = &n["status"]["components"]["mentat"];
+            m["state"] == "ready"
+                && m["peersSeen"].as_u64().unwrap_or_default() + 1 >= nodes.len() as u64
+        });
+    let ok = store && mesh && count == nodes.len() && count > 0;
+    let status = &cluster["status"];
+    ctx.status(cluster,json!({"mode":"Offline","observedGeneration":cluster["metadata"]["generation"],"nodes":{"joined":nodes.len(),"ready":count},"conditions":[
+        condition(status,"Ready",ok,if ok{"Available"}else{"Progressing"}),condition(status,"MeshReady",mesh,"PeerDiscovery"),condition(status,"ModelStoreReady",store,"LoaderStatus"),condition(status,"PortalLinked",false,"Offline")
+    ]})).await
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let ctx = Context {
+        client: kube::Client::try_default().await?,
+        ns: std::env::var("NAMESPACE")?,
+        http: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()?,
+    };
+    ctx.patch(
+        "Namespace",
+        &ctx.ns,
+        json!({"metadata":{"labels":{"pod-security.kubernetes.io/enforce":"privileged"}}}),
+    )
+    .await?;
+    let (tx, mut rx) = mpsc::channel(1);
+    for kind in [
+        "KindlingCluster",
+        "Node",
+        "KindlingNode",
+        "KindlingWeights",
+        "KindlingModel",
+        "Pod",
+        "DaemonSet",
+        "Deployment",
+        "ConfigMap",
+        "Service",
+        "Secret",
+    ] {
+        let api = ctx.api(kind);
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let stream = watcher(api, watcher::Config::default())
+                .default_backoff()
+                .touched_objects()
+                .map_ok(|_| ());
+            tokio::pin!(stream);
+            while let Some(event) = stream.next().await {
+                match event {
+                    Ok(()) => {
+                        let _ = tx.try_send(());
+                    }
+                    Err(e) => warn!(kind, "watch: {e}"),
+                }
+            }
+        });
+    }
+    let mut reports = nodes::Reports::default();
+    info!(namespace = ctx.ns, "starting reconciliation");
+    loop {
+        if let Err(e) = reconcile(&ctx, &mut reports).await {
+            warn!("reconcile: {e:#}");
+        }
+        tokio::select! {_=rx.recv()=>tokio::time::sleep(Duration::from_secs(1)).await,_=tokio::time::sleep(Duration::from_secs(5))=>()}
+    }
+}
