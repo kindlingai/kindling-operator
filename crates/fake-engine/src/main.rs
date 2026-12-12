@@ -3,6 +3,15 @@
 //! Env: FAKE_FETCH_MS (port closed, like weight fetch; default 0), FAKE_LOAD_MS
 //! (`/health` 503 with progress; default 3000), FAKE_BYTES (default 1 GiB),
 //! FAKE_MACHINE (`machine` output override), FAKE_DEVICE_GB, FAKE_HOST_AVAILABLE_GB.
+//!
+//! Chat latency: FAKE_REQUEST_MS (default 50) unless a request carries `X-Fake-Delay-Ms: <ms>` or a
+//! JSON body field `fake_delay_ms` (capped at 10 min). FAKE_SLOTS (default 0 = unlimited) bounds
+//! concurrent chats; the rest count in `tessera:requests_waiting`.
+//!
+//! `site ...` runs a fake `exlr8enc site --watch` (see `encoder.rs`) so the same image serves e2e
+//! encoders.
+
+mod encoder;
 
 use std::{
     path::{Path, PathBuf},
@@ -38,11 +47,15 @@ fn main() {
     }
     match args.get(i).map(String::as_str) {
         Some("machine") => machine(),
+        Some("--version") => println!("tesserax 0.7.2"),
         // The compactMemory init container runs this; nothing to compact here.
         Some("compact-memory") => {}
         Some("serve") => tokio::runtime::Runtime::new()
             .unwrap()
             .block_on(serve(&recipe, &args[i + 1..])),
+        Some("site") => tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(encoder::site(&args[i + 1..])),
         other => {
             eprintln!("fake-tesserax: unsupported command {other:?}");
             std::process::exit(2);
@@ -62,7 +75,7 @@ fn machine() {
         json!({
             "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             "device": "Fake GPU 128GB", "backend": "cuda", "device_arch": "sm_121",
-            "driver": "580.95", "shares_host_memory": true,
+            "driver": "580.95", "shares_host_memory": false,
             "device_memory_gb": gb("FAKE_DEVICE_GB"), "device_free_gb": gb("FAKE_DEVICE_GB"),
             "host_memory_gb": 128.0, "host_available_gb": gb("FAKE_HOST_AVAILABLE_GB"),
         })
@@ -79,6 +92,21 @@ struct State {
     prompt: AtomicU64,
     generation: AtomicU64,
     chats: AtomicU64,
+    waiting: AtomicUsize,
+    slots: Option<tokio::sync::Semaphore>,
+}
+
+/// Exit 0 on SIGTERM/SIGINT, like the real binaries' clean shutdown.
+fn exit_on_signal() {
+    tokio::spawn(async {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (mut term, mut int) = (
+            signal(SignalKind::terminate()).unwrap(),
+            signal(SignalKind::interrupt()).unwrap(),
+        );
+        tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+        std::process::exit(0);
+    });
 }
 
 /// `--served-model-name`, else recipe `[serve].served_model_name`, else recipe `name`.
@@ -120,15 +148,7 @@ async fn serve(recipe: &Path, args: &[String]) {
             _ => {}
         }
     }
-    tokio::spawn(async {
-        use tokio::signal::unix::{SignalKind, signal};
-        let (mut term, mut int) = (
-            signal(SignalKind::terminate()).unwrap(),
-            signal(SignalKind::interrupt()).unwrap(),
-        );
-        tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
-        std::process::exit(0);
-    });
+    exit_on_signal();
 
     // A rank that is not the head holds the GPU but serves nothing, like a real follower.
     let host_of = |a: &str| {
@@ -159,6 +179,11 @@ async fn serve(recipe: &Path, args: &[String]) {
         prompt: AtomicU64::new(0),
         generation: AtomicU64::new(0),
         chats: AtomicU64::new(0),
+        waiting: AtomicUsize::new(0),
+        slots: match env_u64("FAKE_SLOTS", 0) {
+            0 => None,
+            n => Some(tokio::sync::Semaphore::new(n as usize)),
+        },
     });
     eprintln!("fake-tesserax serving {} on {host}:{port}", state.name);
     loop {
@@ -264,16 +289,36 @@ async fn handle(mut sock: TcpStream, st: Arc<State>) {
                  # TYPE tessera:generation_tokens_total counter\ntessera:generation_tokens_total {}\n\
                  # TYPE tessera:chat_requests_total counter\ntessera:chat_requests_total {}\n\
                  # TYPE tessera:requests_running gauge\ntessera:requests_running {}\n\
-                 # TYPE tessera:requests_waiting gauge\ntessera:requests_waiting 0\n",
+                 # TYPE tessera:requests_waiting gauge\ntessera:requests_waiting {}\n",
                 g(&st.prompt),
                 g(&st.generation),
                 g(&st.chats),
-                st.running.load(Relaxed)
+                st.running.load(Relaxed),
+                st.waiting.load(Relaxed)
             ),
         )
     } else if method == "POST" && path == "/v1/chat/completions" {
+        let ms = header("x-fake-delay-ms")
+            .and_then(|v| v.parse().ok())
+            .or_else(|| {
+                serde_json::from_slice::<Value>(&buf[head_end..])
+                    .ok()?
+                    .get("fake_delay_ms")?
+                    .as_u64()
+            })
+            .unwrap_or_else(|| env_u64("FAKE_REQUEST_MS", 50))
+            .min(600_000);
+        let _slot = match &st.slots {
+            Some(s) => {
+                st.waiting.fetch_add(1, Relaxed);
+                let p = s.acquire().await.ok();
+                st.waiting.fetch_sub(1, Relaxed);
+                p
+            }
+            None => None,
+        };
         st.running.fetch_add(1, Relaxed);
-        tokio::time::sleep(Duration::from_millis(env_u64("FAKE_REQUEST_MS", 50))).await;
+        tokio::time::sleep(Duration::from_millis(ms)).await;
         st.running.fetch_sub(1, Relaxed);
         st.chats.fetch_add(1, Relaxed);
         st.prompt.fetch_add(4, Relaxed);

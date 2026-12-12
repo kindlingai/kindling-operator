@@ -181,11 +181,7 @@ impl Usage {
             .collect();
         for (id, base) in &running {
             match (self.targets.get_mut(id), &key) {
-                (Some(t), k) if t.base == *base => {
-                    if let Some(k) = k {
-                        t.key.clone_from(k);
-                    }
-                }
+                (Some(t), Some(k)) if t.base == *base => t.key.clone_from(k),
                 (_, Some(k)) => {
                     // New replica, or the same instance on a new pod with fresh counters.
                     self.targets.insert(
