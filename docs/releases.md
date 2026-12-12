@@ -9,6 +9,8 @@ One version covers the workspace, the container images and the chart: chart `ver
 | Gateway (0.2.0 and later) | `ghcr.io/kindlingai/kindling-gateway:<version>` |
 | Chart | `oci://ghcr.io/kindlingai/charts/kindling-operator`, version `<version>` |
 
+Before 1.0, `feat:` and `fix:` commits bump the patch version. Breaking changes (`feat!:` or a `BREAKING CHANGE:` footer) bump the minor version.
+
 ## Artifact Hub
 
 Register the chart once in the [Artifact Hub control panel](https://artifacthub.io/control-panel/repositories) under the Kindling AI organization. Choose **Helm charts** and use `oci://ghcr.io/kindlingai/charts/kindling-operator` without a version. Artifact Hub indexes new releases from the public OCI tags. Publish a new chart version to update the listing rather than replacing an existing tag.
