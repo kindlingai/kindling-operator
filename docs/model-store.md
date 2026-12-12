@@ -2,7 +2,7 @@
 
 model-loader keeps verified model segments on every node (`storeHostPath`) and serves them to Tessera over a unix socket in that directory and to other nodes over HTTP on port 7762. The operator runs it as the DaemonSet `kindling-model-loader-<class>` and gives it two ConfigMaps in the release namespace:
 
-- `kindling-model-catalog` (`catalog.toml`): every known (name, revision) and where it comes from. Built from every `KindlingWeights` and every `KindlingModel` recipe (`[weights] hf` and extra repos pinned as `owner/name@<commit>`).
+- `kindling-model-catalog` (`catalog.toml`): every known (name, revision) and where it comes from. Built from every `KindlingWeights` and every `KindlingModel` recipe (`[weights] hf` and extra repos pinned as `owner/name@<commit>`). A model with `spec.profile` adds only the weights that profile resolves to; without one, the weights of every `[profile.*]` are added.
 - `kindling-model-selection` (`<node>.toml`, one key per joined node): what each node must hold. Built from the `nodes` of each `KindlingWeights`.
 
 Loaders re-read both files every pass, so adding or editing a model never restarts a loader pod. Tessera pods need no selection entry: they ask the node's loader for exactly the files and ranges their recipe needs.

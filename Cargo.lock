@@ -1464,8 +1464,8 @@ dependencies = [
 
 [[package]]
 name = "kindling"
-version = "0.4.0"
-source = "git+https://github.com/kindlingai/cli?tag=v0.4.0#f71dbc0138460874cf7ec35077baad6609417dab"
+version = "0.4.1"
+source = "git+https://github.com/kindlingai/cli?tag=v0.4.1#a6f1bfba0b8db48f96e053758943ca2da17738b3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

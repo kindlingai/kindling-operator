@@ -134,10 +134,15 @@ spec:
                 type: string
               knobs:
                 default:
+                  defaultReasoningEffort: null
                   kvCacheTokens: null
                   maxModelLen: null
                   slots: null
                 properties:
+                  defaultReasoningEffort:
+                    description: Passed as `tesserax --default-reasoning-effort`; tesserax checks it against the chat template.
+                    nullable: true
+                    type: string
                   kvCacheTokens:
                     format: uint64
                     minimum: 0.0
@@ -186,6 +191,10 @@ spec:
                       type: array
                     type: array
                 type: object
+              profile:
+                description: Recipe `[profile.<name>]` passed as `tesserax --profile`. Absent lets tesserax pick.
+                nullable: true
+                type: string
               ranks:
                 default: 1
                 description: 'Greater than 1: each replica spans this many nodes.'

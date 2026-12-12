@@ -773,7 +773,16 @@ fn render(d: &Value) -> Result<Value, String> {
             knobs.insert(to.into(), json!(v));
         }
     }
+    if let Some(e) = k["default_reasoning_effort"]
+        .as_str()
+        .filter(|e| !e.is_empty())
+    {
+        knobs.insert("defaultReasoningEffort".into(), json!(e));
+    }
     spec["knobs"] = Value::Object(knobs);
+    if let Some(p) = d["profile"].as_str().filter(|p| !p.is_empty()) {
+        spec["profile"] = json!(p);
+    }
     if let Some(n) = k["served_model_name"].as_str().filter(|n| !n.is_empty()) {
         spec["servedModelName"] = json!(n);
     }
@@ -824,6 +833,7 @@ fn differs(live: &Value, want: &Value) -> bool {
         "recipe",
         "workload",
         "servedModelName",
+        "profile",
         "memoryBytes",
         "replicas",
         "ranks",
@@ -1065,6 +1075,44 @@ mod tests {
         let mut rdma = live.clone();
         rdma["metadata"]["annotations"][REQUIRES_RDMA] = json!("true");
         assert!(differs(&rdma, &want));
+    }
+
+    #[test]
+    fn profile_and_effort_are_rendered_and_cleared_on_drift() {
+        let mut d = deployment("d1", "qwen");
+        d["profile"] = json!("ctx-128k");
+        d["knobs"]["default_reasoning_effort"] = json!("high");
+        let with = render(&d).unwrap();
+        assert_eq!(with["spec"]["profile"], "ctx-128k");
+        assert_eq!(with["spec"]["knobs"]["defaultReasoningEffort"], "high");
+        // Empty strings and nulls mean unset.
+        d["profile"] = json!("");
+        d["knobs"]["default_reasoning_effort"] = json!(null);
+        let plain = render(&d).unwrap();
+        assert!(plain["spec"].get("profile").is_none());
+        assert!(
+            plain["spec"]["knobs"]
+                .get("defaultReasoningEffort")
+                .is_none()
+        );
+
+        // The operator reads defaults back as nulls.
+        let mut live = plain.clone();
+        live["spec"]["profile"] = json!(null);
+        live["spec"]["knobs"] = json!({"maxModelLen": 4096, "slots": null, "kvCacheTokens": null,
+            "defaultReasoningEffort": null});
+        assert!(!differs(&live, &plain));
+        // The portal pins a profile or effort: applied.
+        assert!(differs(&live, &with));
+        // The portal drops them again: a stale choice on the live object is cleared.
+        assert!(differs(&with, &plain));
+        let mut moved = with.clone();
+        moved["spec"]["profile"] = json!("ctx-32k");
+        assert!(differs(&moved, &with));
+        moved = with.clone();
+        moved["spec"]["knobs"]["defaultReasoningEffort"] = json!("low");
+        assert!(differs(&moved, &with));
+        assert!(!differs(&with, &with.clone()));
     }
 
     #[test]

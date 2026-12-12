@@ -26,6 +26,9 @@ pub struct ModelSpec {
     pub served_model_name: String,
     #[serde(default)]
     pub knobs: Knobs,
+    /// Recipe `[profile.<name>]` passed as `tesserax --profile`. Absent lets tesserax pick.
+    #[serde(default)]
+    pub profile: Option<String>,
     /// Memory budget; required for `placement.mode: Auto`.
     #[serde(default)]
     pub memory_bytes: Option<u64>,
@@ -90,6 +93,9 @@ pub struct Knobs {
     pub slots: Option<u64>,
     #[serde(default)]
     pub kv_cache_tokens: Option<u64>,
+    /// Passed as `tesserax --default-reasoning-effort`; tesserax checks it against the chat template.
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]

@@ -111,11 +111,12 @@ pub fn service(model: &Value, ns: &str) -> Value {
 
 /// `tesserax` arguments of one rank.
 fn args(i: &PodIn, port: u16, multi: bool, key_args: &[&str]) -> Vec<String> {
-    let mut a: Vec<String> = [
-        "--recipe", "/recipe", "serve", "--host", "0.0.0.0", "--port",
-    ]
-    .map(String::from)
-    .into();
+    let mut a: Vec<String> = vec!["--recipe".into(), "/recipe".into()];
+    // Like the daemon, the profile leads the verb.
+    if let Some(p) = str_at(i.model, "/spec/profile") {
+        a.extend(["--profile".into(), p.into()]);
+    }
+    a.extend(["serve", "--host", "0.0.0.0", "--port"].map(String::from));
     a.push(port.to_string());
     a.extend(knob_args(&InstanceKnobs {
         max_model_len: u64_at(i.model, "/spec/knobs/maxModelLen"),
@@ -123,6 +124,9 @@ fn args(i: &PodIn, port: u16, multi: bool, key_args: &[&str]) -> Vec<String> {
         kv_cache_tokens: u64_at(i.model, "/spec/knobs/kvCacheTokens"),
         served_model_name: str_at(i.model, "/spec/servedModelName").map(String::from),
     }));
+    if let Some(e) = str_at(i.model, "/spec/knobs/defaultReasoningEffort") {
+        a.extend(["--default-reasoning-effort".into(), e.into()]);
+    }
     a.extend(key_args.iter().copied().map(String::from));
     if multi {
         let group = format!(
@@ -460,6 +464,38 @@ mod tests {
         assert_eq!(p["spec"]["securityContext"]["supplementalGroups"][0], 44);
         assert!(p["metadata"]["annotations"][ANN_HASH].is_string());
         assert!(c["startupProbe"].is_object() && p["spec"].get("hostNetwork").is_none());
+    }
+
+    #[test]
+    fn profile_leads_the_verb_and_effort_follows_the_knobs() {
+        let model = json!({"metadata": {"name": "m"}, "spec": {"recipe": {"toml": "x"},
+            "profile": "ctx-128k", "knobs": {"slots": 2, "defaultReasoningEffort": "high"}}});
+        let (cl, cluster, n) = (class(json!({})), cluster(), node("n", false));
+        let p = pod(&input(&model, &cluster, &cl, &n, 0, 1));
+        let a = args_of(&p);
+        assert_eq!(
+            &a[..5],
+            ["--recipe", "/recipe", "--profile", "ctx-128k", "serve"]
+        );
+        assert!(
+            a.windows(2)
+                .any(|w| w == ["--default-reasoning-effort", "high"])
+        );
+        let plain = json!({"metadata": {"name": "m"}, "spec": {"recipe": {"toml": "x"},
+            "profile": "", "knobs": {"defaultReasoningEffort": null}}});
+        let p = pod(&input(&plain, &cluster, &cl, &n, 0, 1));
+        let a = args_of(&p);
+        assert_eq!(&a[..3], ["--recipe", "/recipe", "serve"]);
+        assert!(
+            !a.iter()
+                .any(|x| x.contains("reasoning") || *x == "--profile")
+        );
+        let mut other = input(&model, &cluster, &cl, &n, 0, 1);
+        let before = pod(&other)["metadata"]["annotations"][ANN_HASH].clone();
+        let changed = json!({"metadata": {"name": "m"}, "spec": {"recipe": {"toml": "x"},
+            "profile": "ctx-32k", "knobs": {"slots": 2, "defaultReasoningEffort": "high"}}});
+        other.model = &changed;
+        assert_ne!(pod(&other)["metadata"]["annotations"][ANN_HASH], before);
     }
 
     #[test]
