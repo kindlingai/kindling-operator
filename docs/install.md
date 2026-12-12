@@ -39,7 +39,7 @@ cluster:
 
 ```sh
 helm install kindling-operator oci://ghcr.io/kindlingai/charts/kindling-operator \
-  --version 0.1.0 --namespace kindling-system --create-namespace -f values.yaml
+  --namespace kindling-system --create-namespace -f values.yaml
 kubectl get kindlingcluster default
 kubectl get kindlingnodes
 ```
@@ -69,9 +69,9 @@ The operator creates Service `embeddings` on port 8080. `kubectl get kindlingmod
 
 ## Portal
 
-1. In the portal, open Kubernetes, create a cluster and copy the token (`kdk_...`, shown once).
-2. Store it in the release namespace: `kubectl -n kindling-system create secret generic kindling-portal --from-literal=token=kdk_...`.
-3. Add to `values.yaml` and `helm upgrade`:
+1. Open [Kubernetes](https://app.kindlingai.dev/kubernetes), choose **Connect a cluster**, name it and select **Get setup token**. Copy the token now. You won't see it again.
+2. Follow the portal instructions to store the token in the `kindling-portal` Secret in the release namespace. Keep it out of `values.yaml` and shell history.
+3. Add `portal` under the existing `cluster` key in `values.yaml` and run `helm upgrade`:
 
 ```yaml
 cluster:

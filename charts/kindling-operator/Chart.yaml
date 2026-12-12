@@ -1,11 +1,56 @@
 apiVersion: v2
 name: kindling-operator
-description: Kubernetes operator that runs Kindling (model-loader, mentat, Tessera models, encoders) on a cluster.
+description: Run AI models on Kubernetes GPU nodes, cache weights across nodes, and serve replicas behind one API.
 type: application
 version: 0.2.1 # x-release-please-version
 appVersion: 0.2.1 # x-release-please-version
 kubeVersion: ">=1.29.0-0"
 home: https://github.com/kindlingai/kindling-operator
+icon: https://kindlingai.dev/assets/favicon.svg
+keywords:
+  - inference
+  - llm
+  - gpu
+  - nvidia
+  - amd
+  - model-serving
+maintainers:
+  - name: Kindling AI
+    url: https://github.com/kindlingai
+annotations:
+  artifacthub.io/alternativeName: kindling
+  artifacthub.io/category: ai-machine-learning
+  artifacthub.io/license: AGPL-3.0-only
+  artifacthub.io/operator: "true"
+  artifacthub.io/operatorCapabilities: Basic Install
+  artifacthub.io/links: |
+    - name: Installation
+      url: https://github.com/kindlingai/kindling-operator/blob/main/docs/install.md
+    - name: GPU configuration
+      url: https://github.com/kindlingai/kindling-operator/blob/main/docs/node-classes.md
+    - name: Security
+      url: https://github.com/kindlingai/kindling-operator/blob/main/docs/security.md
+    - name: Release notes
+      url: https://github.com/kindlingai/kindling-operator/releases
+    - name: support
+      url: https://github.com/kindlingai/kindling-operator/issues
+  artifacthub.io/crds: |
+    - kind: KindlingCluster
+      name: kindlingclusters.kindlingai.dev
+      version: v1alpha1
+      description: Select GPU nodes, configure storage and optionally connect the cluster to Kindling.
+    - kind: KindlingNode
+      name: kindlingnodes.kindlingai.dev
+      version: v1alpha1
+      description: Inspect the GPU, available memory and workload status of a participating node.
+    - kind: KindlingWeights
+      name: kindlingweights.kindlingai.dev
+      version: v1alpha1
+      description: Download model weights to selected nodes before starting a workload.
+    - kind: KindlingModel
+      name: kindlingmodels.kindlingai.dev
+      version: v1alpha1
+      description: Run a model on one or more nodes and track each replica.
 sources:
   - https://github.com/kindlingai/kindling-operator
 dependencies:

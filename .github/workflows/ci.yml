@@ -65,6 +65,19 @@ jobs:
       - name: helm package
         run: helm package charts/kindling-operator --destination "$RUNNER_TEMP/chart"
 
+      - name: Lint Artifact Hub metadata
+        env:
+          AH_VERSION: 1.25.0
+          AH_SHA256: ed111d5ba60d1312a054f88660d7abd446e98e5c5c94c9e4f84c316220fb5c50
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o ah.tgz "https://github.com/artifacthub/hub/releases/download/v${AH_VERSION}/ah_${AH_VERSION}_linux_amd64.tar.gz"
+          echo "$AH_SHA256  ah.tgz" | sha256sum -c -
+          tar -xzf ah.tgz ah
+          tar -xzf chart/kindling-operator-*.tgz
+          ./ah lint --kind helm --path kindling-operator
+
   plan:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5

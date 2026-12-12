@@ -9,11 +9,15 @@ One version covers the workspace, the container images and the chart: chart `ver
 | Gateway (0.2.0 and later) | `ghcr.io/kindlingai/kindling-gateway:<version>` |
 | Chart | `oci://ghcr.io/kindlingai/charts/kindling-operator`, version `<version>` |
 
+## Artifact Hub
+
+Register the chart once in the [Artifact Hub control panel](https://artifacthub.io/control-panel/repositories) under the Kindling AI organization. Choose **Helm charts** and use `oci://ghcr.io/kindlingai/charts/kindling-operator` without a version. Artifact Hub indexes new releases from the public OCI tags. Publish a new chart version to update the listing rather than replacing an existing tag.
+
+For [verified publisher status](https://artifacthub.io/docs/topics/repositories/#verified-publisher), copy the repository ID from its card. Run [Verify Artifact Hub publisher](https://github.com/kindlingai/kindling-operator/actions/workflows/artifacthub.yml) on `main` with that ID. The workflow publishes `artifacthub-repo.yml` to the separate `artifacthub.io` tag. Check the badge after the next indexing pass.
+
 ## Stages
 
-The operator ships in two releases, because the gateway depends on a portal protocol that does not exist when the infrastructure half is ready.
-
-| | 0.1.0 | 0.2.0 |
+| | 0.1.0 | 0.2.0 and later |
 |---|---|---|
 | Operator, node agent, chart | yes | yes |
 | Node classes, model-loader, NAS seed store, mentat | yes | yes |
@@ -21,7 +25,7 @@ The operator ships in two releases, because the gateway depends on a portal prot
 | Offline mode | yes | yes |
 | Gateway (`kindling-gateway` image, Deployment, Service) | no | yes |
 | Portal link, sync, `Auto` placement, failover re-placement, usage, API keys | no | yes |
-| Encoder donate and contributions | no | after the portal protocol, as a minor release |
+| Encoder donate and contributions | no | yes |
 
 What that means in 0.1.0:
 
@@ -38,7 +42,7 @@ Upgrading 0.1.0 to 0.2.0 is a `helm upgrade`; nothing in a 0.1.0 install has to 
 | model-loader | `0.3.0` | Needs `--seed-store`, per-pass availability refresh and catalog hot reload, all in 0.3.0. |
 | mentatd | `0.29.0` | |
 | Tessera (engine) | `0.7.2` | Uses the legacy `--api-key` flag. Newer and unversioned images must support `--api-key-file` when `apiKeySecretRef` is set. |
-| exlr8enc | `<commit>` from the portal | Encoder images ship in a later stage; the ROCm image is tagged `-rocm`. |
+| exlr8enc | `<commit>` from the portal | The ROCm image uses the `-rocm` suffix. Private images require an image pull secret. |
 | `kindling` crate | `kindlingai/cli` revision in `Cargo.toml` | Development builds can pin a commit. Releases require a published tag. |
 
 Change a pin deliberately, one box at a time for mentat (see the rollout rule in [install.md](install.md)).
