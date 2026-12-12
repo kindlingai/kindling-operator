@@ -1,0 +1,78 @@
+{{- if .Values.cluster.create }}
+# The KindlingCluster is applied by a post-install/post-upgrade Job, not rendered directly:
+# on first install Helm resolves every manifest kind against the API server before it creates
+# the CRDs of the same release ("no matches for kind KindlingCluster"). Hooks run afterwards.
+# Server-side apply keeps upgrades non-destructive: deleting and re-creating the cluster
+# object would garbage-collect everything the operator owns.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-cluster
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-operator" "ctx" .) | nindent 4 }}
+data:
+  cluster.yaml: |
+    apiVersion: kindlingai.dev/v1alpha1
+    kind: KindlingCluster
+    metadata:
+      name: default
+      labels:
+        {{- include "kindling.objectLabels" (dict "name" "kindling-operator" "ctx" .) | nindent 8 }}
+    spec:
+      {{- include "kindling.clusterSpec" . | nindent 6 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-apply-cluster
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-operator" "ctx" .) | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  # CRDs may not be Established when the hook starts; kubectl fails until discovery catches up.
+  backoffLimit: 10
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        {{- include "kindling.objectLabels" (dict "name" "kindling-apply-cluster" "ctx" .) | nindent 8 }}
+      annotations:
+        checksum/cluster: {{ include "kindling.clusterSpec" . | sha256sum }}
+    spec:
+      serviceAccountName: kindling-operator
+      restartPolicy: OnFailure
+      {{- include "kindling.pullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kubectl
+          image: {{ .Values.applyJob.image | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - apply
+            - --server-side
+            - --force-conflicts
+            - --field-manager=helm-kindling-operator
+            - -f
+            - /cluster/cluster.yaml
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: cluster
+              mountPath: /cluster
+              readOnly: true
+      volumes:
+        - name: cluster
+          configMap:
+            name: {{ .Release.Name }}-cluster
+{{- end }}

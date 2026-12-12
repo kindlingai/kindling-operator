@@ -1,0 +1,212 @@
+{{- if .Values.crds.install }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    helm.sh/resource-policy: keep
+  name: kindlingweights.kindlingai.dev
+spec:
+  group: kindlingai.dev
+  names:
+    kind: KindlingWeights
+    plural: kindlingweights
+    singular: kindlingweights
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.revision
+      name: Revision
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for WeightsSpec via `CustomResource`
+        properties:
+          spec:
+            description: Weights for workloads the operator does not run, pre-seeded on chosen nodes.
+            properties:
+              exclude:
+                default: []
+                items:
+                  type: string
+                type: array
+              include:
+                default: []
+                description: Globs; both lists empty means the whole revision.
+                items:
+                  type: string
+                type: array
+              name:
+                default: ''
+                description: Catalog name; default is the repo with `/` replaced by `--`.
+                type: string
+              nodes:
+                default:
+                  names: []
+                  selector: null
+                description: Empty targets no node (catalog only).
+                properties:
+                  names:
+                    default: []
+                    items:
+                      type: string
+                    type: array
+                  selector:
+                    description: A label selector is a label query over a set of resources. The result of matchLabels and matchExpressions are ANDed. An empty label selector matches all objects. A null label selector matches no objects.
+                    nullable: true
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector requirements. The requirements are ANDed.
+                        items:
+                          description: A label selector requirement is a selector that contains values, a key, and an operator that relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector applies to.
+                              type: string
+                            operator:
+                              description: operator represents a key's relationship to a set of values. Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: values is an array of string values. If the operator is In or NotIn, the values array must be non-empty. If the operator is Exists or DoesNotExist, the values array must be empty. This array is replaced during a strategic merge patch.
+                              items:
+                                type: string
+                              type: array
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels map is equivalent to an element of matchExpressions, whose key field is "key", the operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                type: object
+              revision:
+                description: Pinned revision.
+                type: string
+              segmentSizes:
+                default: []
+                items:
+                  properties:
+                    path:
+                      type: string
+                    size:
+                      format: uint64
+                      minimum: 0.0
+                      type: integer
+                  required:
+                  - path
+                  - size
+                  type: object
+                type: array
+              source:
+                description: Exactly one of `huggingFace` or `http`.
+                properties:
+                  http:
+                    nullable: true
+                    properties:
+                      url:
+                        type: string
+                    required:
+                    - url
+                    type: object
+                  huggingFace:
+                    nullable: true
+                    properties:
+                      repo:
+                        description: '`org/name`.'
+                        type: string
+                    required:
+                    - repo
+                    type: object
+                type: object
+            required:
+            - revision
+            - source
+            type: object
+          status:
+            nullable: true
+            properties:
+              conditions:
+                default: []
+                description: '`Ready`, `Conflict`, ...'
+                items:
+                  description: |-
+                    Free-form condition: `type`, `reason` and `message` are plain strings so the operator
+                    can report any condition. `lastTransitionTime` is RFC 3339.
+                  properties:
+                    lastTransitionTime:
+                      nullable: true
+                      type: string
+                    message:
+                      nullable: true
+                      type: string
+                    observedGeneration:
+                      format: int64
+                      nullable: true
+                      type: integer
+                    reason:
+                      nullable: true
+                      type: string
+                    status:
+                      description: '`True`, `False` or `Unknown`.'
+                      type: string
+                    type:
+                      type: string
+                  required:
+                  - status
+                  - type
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                type: array
+              nodes:
+                default: []
+                items:
+                  properties:
+                    bytesDone:
+                      format: uint64
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    bytesTotal:
+                      format: uint64
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    error:
+                      nullable: true
+                      type: string
+                    name:
+                      default: ''
+                      type: string
+                    state:
+                      description: Model-loader state, passed through.
+                      nullable: true
+                      type: string
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                type: array
+              observedGeneration:
+                format: int64
+                nullable: true
+                type: integer
+              path:
+                description: 'Relative to the node''s store path: `models/<name>/<revision>`.'
+                nullable: true
+                type: string
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+        required:
+        - spec
+        title: KindlingWeights
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+{{- end }}

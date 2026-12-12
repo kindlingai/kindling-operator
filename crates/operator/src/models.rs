@@ -1,0 +1,1593 @@
+//! `KindlingModel` validation and pod lifecycle.
+//!
+//! `reconcile` runs after placement: it validates every model, renders the recipe ConfigMap and
+//! Service, advances each replica (create, restart, crash handling, state mapping from pods and
+//! the head's `/health`) and persists `status`. The lifecycle itself is the pure `advance`, so
+//! it is unit-tested without a cluster. Placement owns `ranks[].{rank,node}` of `Auto` models;
+//! everything else in a replica status is written here.
+
+use std::collections::{BTreeSet, HashMap};
+use std::time::Duration;
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use kindling::proto::InstanceKnobs;
+use kindling::recipe::{ValidatedRecipe, validate_knobs, validate_recipe};
+use kindling_api::{LABEL_DEPLOYMENT_ID, LABEL_OWNER, OWNER_PORTAL};
+use rand::Rng;
+use serde_json::{Value, json};
+
+use crate::model_pod::{self as mp, PodIn};
+use crate::{Context, array, class, condition, hash, name, owned, ready};
+
+const MAX_RANKS: u64 = 16;
+/// Retry delay after the n-th restart of a multi-box replica (same constants as the portal).
+const BACKOFF: [i64; 6] = [0, 2, 4, 8, 16, 32];
+const MAX_ATTEMPTS: u32 = 5;
+const HEALTHY_RESET_SECS: i64 = 600;
+const CRASH_RESTARTS: i64 = 6;
+const CRASH_WINDOW_SECS: i64 = 600;
+/// Allow this long for a newly created rank to appear for the first time.
+const SETTLE_SECS: i64 = 15;
+const WORKLOADS: [&str; 6] = ["llm", "embed", "image", "transcribe", "diarize", "speech"];
+const BUSY: [&str; 3] = ["fetching", "armed", "loading"];
+
+fn s<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
+    v.pointer(ptr)
+        .and_then(Value::as_str)
+        .filter(|x| !x.is_empty())
+}
+
+fn n(v: &Value, ptr: &str) -> Option<u64> {
+    v.pointer(ptr).and_then(Value::as_u64)
+}
+
+fn spec_u32(model: &Value, key: &str, default: u32) -> u32 {
+    n(model, &format!("/spec/{key}")).map_or(default, |v| v as u32)
+}
+
+fn auto(model: &Value) -> bool {
+    s(model, "/spec/placement/mode") == Some("Auto")
+}
+
+fn ts(secs: i64) -> String {
+    DateTime::<Utc>::from_timestamp(secs, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn parse_ts(v: &Value, ptr: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(s(v, ptr)?)
+        .ok()
+        .map(|d| d.timestamp())
+}
+
+/// Effective served name: spec, else the recipe's `served_model_name`, else its `name`, else the object name.
+pub fn served_name(model: &Value, recipe: &ValidatedRecipe) -> String {
+    s(model, "/spec/servedModelName")
+        .map(String::from)
+        .or_else(|| recipe.served_model_name.clone())
+        .or_else(|| recipe.name.clone())
+        .unwrap_or_else(|| name(model).to_string())
+}
+
+/// A rejection: `(status reason, human message)`.
+type Reject = (&'static str, String);
+
+fn invalid(msg: impl Into<String>) -> Reject {
+    ("invalid_recipe", msg.into())
+}
+
+/// Auto placement needs a portal-managed model whose deployment the portal still wants.
+fn authorize(model: &Value, desired: &Value) -> Result<(), Reject> {
+    if label(model, LABEL_OWNER) != Some(OWNER_PORTAL) {
+        return match auto(model) {
+            true => Err((
+                "placement_requires_portal",
+                "placement.mode Auto needs a portal-managed object".into(),
+            )),
+            false => Ok(()),
+        };
+    }
+    let known = label(model, LABEL_DEPLOYMENT_ID).is_some_and(|id| {
+        array(&desired["deployments"])
+            .iter()
+            .any(|d| s(d, "/deployment_id") == Some(id))
+    });
+    if known {
+        Ok(())
+    } else {
+        Err((
+            "not_in_portal",
+            "the portal no longer lists this deployment".into(),
+        ))
+    }
+}
+
+fn check(
+    model: &Value,
+    cluster: &Value,
+    nodes: &[Value],
+    desired: &Value,
+) -> Result<ValidatedRecipe, Reject> {
+    authorize(model, desired)?;
+    let recipe = validate_recipe(s(model, "/spec/recipe/toml").unwrap_or_default())
+        .map_err(|e| invalid(e.message))?;
+    validate_knobs(&InstanceKnobs {
+        max_model_len: n(model, "/spec/knobs/maxModelLen"),
+        slots: n(model, "/spec/knobs/slots"),
+        kv_cache_tokens: n(model, "/spec/knobs/kvCacheTokens"),
+        served_model_name: s(model, "/spec/servedModelName").map(String::from),
+    })
+    .map_err(|e| invalid(e.message))?;
+    if let Some(w) = s(model, "/spec/workload")
+        && !WORKLOADS.contains(&w)
+    {
+        return Err(invalid(format!("unknown workload `{w}`")));
+    }
+    let (replicas, ranks) = (
+        spec_u32(model, "replicas", 1) as usize,
+        spec_u32(model, "ranks", 1) as u64,
+    );
+    if !(1..=MAX_RANKS).contains(&ranks) {
+        return Err(invalid(format!("ranks must be 1..={MAX_RANKS}")));
+    }
+    if ranks > 1 {
+        if cluster
+            .pointer("/spec/mentat/enabled")
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            return Err(invalid("ranks > 1 needs mentat"));
+        }
+        if s(model, "/spec/mentatShape") == Some("ring") && !(2..=4).contains(&ranks) {
+            return Err(invalid("ring shape needs 2..=4 ranks"));
+        }
+    }
+    if auto(model) {
+        if n(model, "/spec/memoryBytes").unwrap_or(0) == 0 {
+            return Err(invalid("placement.mode Auto needs memoryBytes"));
+        }
+        return Ok(recipe);
+    }
+    let placed = array(&model["spec"]["placement"]["nodes"]);
+    if placed.len() != replicas {
+        return Err(invalid(format!(
+            "placement.nodes needs {replicas} lists, one per replica"
+        )));
+    }
+    for (i, list) in placed.iter().enumerate() {
+        let names: Vec<&str> = array(list).iter().filter_map(Value::as_str).collect();
+        if names.len() as u64 != ranks || names.len() != array(list).len() {
+            return Err(invalid(format!(
+                "placement.nodes[{i}] needs {ranks} node names"
+            )));
+        }
+        if names.iter().collect::<BTreeSet<_>>().len() != names.len() {
+            return Err(invalid(format!("placement.nodes[{i}] repeats a node")));
+        }
+        if let Some(missing) = names.iter().find(|x| !nodes.iter().any(|k| name(k) == **x)) {
+            return Err(invalid(format!(
+                "node `{missing}` is not a joined KindlingNode"
+            )));
+        }
+    }
+    Ok(recipe)
+}
+
+/// Validation of one model. Reasons: `invalid_recipe`, `placement_requires_portal`, `not_in_portal`.
+/// Cross-model `name_conflict` is decided by `reconcile`.
+pub fn validate(
+    model: &Value,
+    cluster: &Value,
+    nodes: &[Value],
+    desired: &Value,
+) -> std::result::Result<ValidatedRecipe, &'static str> {
+    check(model, cluster, nodes, desired).map_err(|(reason, _)| reason)
+}
+
+// ---- pod observation -------------------------------------------------------------------
+
+struct Progress(u64, u64);
+
+enum Health {
+    Ok,
+    Loading(Option<Progress>),
+    Down,
+}
+
+struct Obs {
+    health: Health,
+    /// `(load_seconds, bytes)` from `GET /v1/models`.
+    card: Option<(Option<f64>, u64)>,
+}
+
+fn phase(p: &Value) -> &str {
+    s(p, "/status/phase").unwrap_or("Pending")
+}
+
+fn pod_ready(p: &Value) -> bool {
+    array(&p["status"]["conditions"])
+        .iter()
+        .any(|c| c["type"] == "Ready" && c["status"] == "True")
+}
+
+fn deleting(p: &Value) -> bool {
+    p.pointer("/metadata/deletionTimestamp")
+        .is_some_and(|t| !t.is_null())
+}
+
+fn label<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
+    p.pointer("/metadata/labels")?.get(key)?.as_str()
+}
+
+fn ann<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
+    p.pointer("/metadata/annotations")?.get(key)?.as_str()
+}
+
+fn pod_ip(p: &Value) -> Option<&str> {
+    s(p, "/status/podIP")
+}
+
+fn crashed(p: &Value, now: i64) -> bool {
+    let st = p.pointer("/status/containerStatuses/0");
+    let restarts = st.and_then(|c| c["restartCount"].as_i64()).unwrap_or(0);
+    let last = st.and_then(|c| parse_ts(c, "/lastState/terminated/finishedAt"));
+    restarts >= CRASH_RESTARTS && last.is_some_and(|t| now - t < CRASH_WINDOW_SECS)
+}
+
+fn parse_progress(body: &Value) -> Option<Progress> {
+    let steps: Vec<&Value> = array(&body["progress"])
+        .iter()
+        .filter(|st| st["unit"] == "bytes" && st["parent"].is_null())
+        .collect();
+    (!steps.is_empty()).then(|| {
+        Progress(
+            steps.iter().filter_map(|st| st["done"].as_u64()).sum(),
+            steps.iter().filter_map(|st| st["total"].as_u64()).sum(),
+        )
+    })
+}
+
+/// Probes the head pods that need it: `/health` while starting, the model card once running.
+async fn observe(ctx: &Context, model: &Value, pods: &[Value]) -> HashMap<String, Obs> {
+    let key = match model
+        .pointer("/spec/apiKeySecretRef")
+        .filter(|r| r.is_object())
+    {
+        Some(r) => ctx
+            .secret(
+                s(r, "/name").unwrap_or_default(),
+                s(r, "/key").unwrap_or_default(),
+            )
+            .await
+            .ok(),
+        None => None,
+    };
+    // The model card is read once: skip heads whose load figures are already recorded.
+    let recorded = |p: &Value| {
+        let i = label(p, mp::LABEL_REPLICA).and_then(|v| v.parse::<u64>().ok());
+        array(&model["status"]["replicas"]).iter().any(|r| {
+            Some(r["index"].as_u64()).flatten() == i && !r["ranks"][0]["loadSeconds"].is_null()
+        })
+    };
+    let probes = pods
+        .iter()
+        .filter(|p| {
+            label(p, mp::LABEL_RANK) == Some("0")
+                && phase(p) == "Running"
+                && !deleting(p)
+                && !(pod_ready(p) && recorded(p))
+        })
+        .map(|p| {
+            let key = key.clone();
+            async move {
+                let ip = pod_ip(p)?;
+                let base = format!("http://{ip}:{}", ann(p, mp::ANN_PORT)?);
+                let get = |path: &str| {
+                    let req = ctx
+                        .http
+                        .get(format!("{base}{path}"))
+                        .timeout(Duration::from_secs(3));
+                    match &key {
+                        Some(k) if path != "/health" => req.bearer_auth(k),
+                        _ => req,
+                    }
+                };
+                let obs = if pod_ready(p) {
+                    let card = match get("/v1/models").send().await {
+                        Ok(r) => r.json::<Value>().await.ok(),
+                        Err(_) => None,
+                    }
+                    .and_then(|b| b["data"][0].as_object().cloned())
+                    .map(|c| {
+                        (
+                            c.get("load_seconds").and_then(Value::as_f64),
+                            c.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+                        )
+                    });
+                    Obs {
+                        health: Health::Ok,
+                        card,
+                    }
+                } else {
+                    let health = match get("/health").send().await {
+                        Ok(r) if r.status() == 200 => Health::Ok,
+                        Ok(r) if r.status() == 503 => Health::Loading(
+                            r.json::<Value>()
+                                .await
+                                .ok()
+                                .as_ref()
+                                .and_then(parse_progress),
+                        ),
+                        _ => Health::Down,
+                    };
+                    Obs { health, card: None }
+                };
+                Some((name(p).to_string(), obs))
+            }
+        });
+    futures::future::join_all(probes)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+// ---- lifecycle -------------------------------------------------------------------------
+
+struct Run<'a> {
+    ns: &'a str,
+    cluster: &'a Value,
+    nodes: &'a [Value],
+    model: &'a Value,
+    recipe_hash: String,
+    now: i64,
+}
+
+#[derive(Default)]
+struct Out {
+    replicas: Vec<Value>,
+    create: Vec<Value>,
+    /// `(pod, force)`; force when the pod's node is gone or not Ready.
+    delete: Vec<(String, bool)>,
+}
+
+/// Verdict of one replica before it is folded into its status.
+struct Verdict {
+    state: &'static str,
+    reason: Option<&'static str>,
+    message: Option<String>,
+    endpoint: Option<String>,
+    progress: Option<Progress>,
+}
+
+fn verdict(state: &'static str) -> Verdict {
+    Verdict {
+        state,
+        reason: None,
+        message: None,
+        endpoint: None,
+        progress: None,
+    }
+}
+
+impl Run<'_> {
+    fn node(&self, node: &str) -> Option<&Value> {
+        self.nodes.iter().find(|k| name(k) == node)
+    }
+
+    fn node_ok(&self, node: &str) -> bool {
+        self.node(node).is_some_and(ready)
+    }
+
+    fn failover(&self) -> i64 {
+        n(self.cluster, "/spec/failoverAfterSeconds").unwrap_or(120) as i64
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn input<'a>(
+        &'a self,
+        node: &'a Value,
+        replica: u32,
+        rank: u32,
+        ranks: u32,
+        attempt: u32,
+        peer: u16,
+        head: &'a str,
+    ) -> PodIn<'a> {
+        PodIn {
+            ns: self.ns,
+            model: self.model,
+            cluster: self.cluster,
+            class: class(&self.cluster["spec"], node),
+            node,
+            recipe_hash: &self.recipe_hash,
+            replica,
+            rank,
+            ranks,
+            start_seq: n(self.model, "/spec/startSeq").unwrap_or(1),
+            attempt,
+            peer_port: peer,
+            head_addr: head,
+        }
+    }
+}
+
+/// Mutable view of the restart budget: hash-driven restarts roll one replica at a time.
+struct Roll {
+    busy_elsewhere: bool,
+    rolled: bool,
+}
+
+impl Roll {
+    fn allow(&mut self) -> bool {
+        let ok = !self.busy_elsewhere && !self.rolled;
+        self.rolled |= ok;
+        ok
+    }
+}
+
+fn mint_instance_id() -> String {
+    let mut rng = rand::rng();
+    (0..12)
+        .map(|_| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[rng.random_range(0..36)]))
+        .collect()
+}
+
+fn put(v: &mut Value, k: &str, x: Value) {
+    v[k] = x;
+}
+
+fn del(v: &mut Value, keys: &[&str]) {
+    if let Some(m) = v.as_object_mut() {
+        keys.iter().for_each(|k| drop(m.remove(*k)));
+    }
+}
+
+fn failed_nodes(r: &Value) -> Vec<&str> {
+    array(&r["failedNodes"])
+        .iter()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+fn mark_failed(r: &mut Value, nodes: &[String]) {
+    let mut all: Vec<String> = failed_nodes(r).iter().map(|x| x.to_string()).collect();
+    for node in nodes {
+        if !all.contains(node) {
+            all.push(node.clone());
+        }
+    }
+    put(r, "failedNodes", json!(all));
+}
+
+fn advance(
+    run: &Run,
+    pods: &[Value],
+    obs: &HashMap<String, Obs>,
+    ports: &mut BTreeSet<u16>,
+) -> Out {
+    let model = run.model;
+    let (replicas, ranks) = (spec_u32(model, "replicas", 1), spec_u32(model, "ranks", 1));
+    let start_seq = n(model, "/spec/startSeq").unwrap_or(1);
+    let prev = array(&model["status"]["replicas"]);
+    let prev_of = |i: u32| prev.iter().find(|r| r["index"] == i);
+    let mut out = Out::default();
+    let mut rolled = false;
+    for i in 0..replicas {
+        let mut r = prev_of(i).cloned().unwrap_or_else(|| json!({}));
+        if r["startSeq"].as_u64().is_some_and(|q| q != start_seq) {
+            del(
+                &mut r,
+                &[
+                    "state",
+                    "reason",
+                    "message",
+                    "attempts",
+                    "endpoint",
+                    "peerPort",
+                    "failedNodes",
+                    "retryAt",
+                    "healthySince",
+                ],
+            );
+        }
+        put(&mut r, "index", json!(i));
+        put(&mut r, "startSeq", json!(start_seq));
+        let busy_elsewhere = prev
+            .iter()
+            .any(|o| o["index"] != i && BUSY.contains(&o["state"].as_str().unwrap_or_default()));
+        let mut roll = Roll {
+            busy_elsewhere,
+            rolled,
+        };
+        let mine: Vec<&Value> = pods
+            .iter()
+            .filter(|p| label(p, mp::LABEL_REPLICA) == Some(&i.to_string()))
+            .collect();
+        let r = replica(
+            run, i, r, &mine, obs, ports, &mut roll, &mut out, ranks, start_seq,
+        );
+        rolled = roll.rolled;
+        out.replicas.push(r);
+    }
+    // Replicas that no longer exist: remove their pods.
+    for p in pods {
+        if label(p, mp::LABEL_REPLICA)
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|i| i >= replicas)
+        {
+            out.delete.push((
+                name(p).to_string(),
+                !run.node_ok(ann(p, mp::ANN_NODE).unwrap_or_default()),
+            ));
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replica(
+    run: &Run,
+    i: u32,
+    mut r: Value,
+    mine: &[&Value],
+    obs: &HashMap<String, Obs>,
+    ports: &mut BTreeSet<u16>,
+    roll: &mut Roll,
+    out: &mut Out,
+    ranks: u32,
+    start_seq: u64,
+) -> Value {
+    let model = run.model;
+    let now = run.now;
+    let prev_ranks = array(&r["ranks"]).to_vec();
+    let assigned: Vec<String> = if auto(model) {
+        prev_ranks
+            .iter()
+            .filter_map(|k| s(k, "/node").map(String::from))
+            .collect()
+    } else {
+        array(&model["spec"]["placement"]["nodes"][i as usize])
+            .iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect()
+    };
+    let kill = |out: &mut Out, p: &Value| {
+        if !deleting(p) {
+            out.delete.push((
+                name(p).to_string(),
+                !run.node_ok(ann(p, mp::ANN_NODE).unwrap_or_default()),
+            ));
+        }
+    };
+    let kill_all = |out: &mut Out, ps: &[&Value]| ps.iter().for_each(|p| kill(out, p));
+
+    if assigned.len() != ranks as usize {
+        kill_all(out, mine);
+        // Placement owns state and reason of an unplaced replica (`pending`/`no_fit`, or the old failure).
+        del(&mut r, &["endpoint", "healthySince", "retryAt"]);
+        put(&mut r, "ranks", json!([]));
+        if r["state"].is_null() {
+            put(&mut r, "state", json!("pending"));
+        }
+        return r;
+    }
+
+    // Rank statuses: keep what we know, mint the instance id once.
+    let mut rank_vals: Vec<Value> = (0..ranks)
+        .map(|k| {
+            let mut v = prev_ranks
+                .iter()
+                .find(|p| p["rank"] == k)
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            put(&mut v, "rank", json!(k));
+            put(&mut v, "node", json!(assigned[k as usize]));
+            if s(&v, "/instanceId").is_none() {
+                put(&mut v, "instanceId", json!(mint_instance_id()));
+            }
+            let dead = !run.node_ok(&assigned[k as usize]);
+            match (dead, s(&v, "/nodeNotReadySince").is_some()) {
+                (true, false) => put(&mut v, "nodeNotReadySince", json!(ts(now))),
+                (false, true) => del(&mut v, &["nodeNotReadySince"]),
+                _ => {}
+            }
+            v
+        })
+        .collect();
+
+    // Pods that are not part of this replica as assigned.
+    let mut keep: Vec<&Value> = vec![];
+    for p in mine {
+        let k = label(p, mp::LABEL_RANK).and_then(|v| v.parse::<usize>().ok());
+        let fits = k.is_some_and(|k| {
+            k < assigned.len() && ann(p, mp::ANN_NODE) == Some(assigned[k].as_str())
+        }) && label(p, mp::LABEL_RANKS) == Some(&ranks.to_string());
+        if fits { keep.push(p) } else { kill(out, p) }
+    }
+
+    // A failed replica stays failed until its nodes change or `startSeq` is raised.
+    let sticky = r["state"] == "failed"
+        && assigned
+            .iter()
+            .all(|a| failed_nodes(&r).contains(&a.as_str()));
+    if sticky {
+        kill_all(out, &keep);
+        rank_vals.iter_mut().for_each(|v| {
+            put(v, "state", json!("failed"));
+            del(v, &["pod", "progress"]);
+        });
+        del(&mut r, &["endpoint"]);
+        put(&mut r, "ranks", Value::Array(rank_vals));
+        return r;
+    }
+    if r["state"] == "failed" {
+        del(
+            &mut r,
+            &["state", "reason", "message", "attempts", "retryAt"],
+        );
+    }
+
+    let v = if ranks == 1 {
+        single(run, i, &mut r, &assigned, &keep, obs, roll, out, start_seq)
+    } else {
+        multi(
+            run, i, &mut r, &assigned, &keep, obs, ports, roll, out, start_seq,
+        )
+    };
+
+    // Fold the head's observation into the rank statuses.
+    for (k, rv) in rank_vals.iter_mut().enumerate() {
+        let pod = keep
+            .iter()
+            .find(|p| label(p, mp::LABEL_RANK) == Some(&k.to_string()));
+        match pod {
+            Some(p) => put(rv, "pod", json!(name(p))),
+            None => del(rv, &["pod"]),
+        }
+        let state = if k == 0 {
+            v.state
+        } else {
+            follower_state(v.state, pod.copied())
+        };
+        put(rv, "state", json!(state));
+        match (&v.progress, k) {
+            (Some(Progress(done, total)), 0) => {
+                put(rv, "progress", json!({"done": done, "total": total}))
+            }
+            _ => del(rv, &["progress"]),
+        }
+        if k == 0 {
+            match (
+                v.state,
+                pod.and_then(|p| obs.get(name(p))).and_then(|o| o.card),
+            ) {
+                ("running", Some((secs, bytes))) if rv["loadSeconds"].is_null() => {
+                    put(rv, "residentBytes", json!(bytes));
+                    if let Some(secs) = secs {
+                        put(rv, "loadSeconds", json!(secs));
+                    }
+                }
+                ("running", _) => {}
+                _ => del(rv, &["residentBytes", "loadSeconds"]),
+            }
+        }
+    }
+    put(&mut r, "ranks", Value::Array(rank_vals));
+    put(&mut r, "state", json!(v.state));
+    for (k, x) in [
+        ("reason", v.reason.map(String::from)),
+        ("message", v.message),
+        ("endpoint", v.endpoint),
+    ] {
+        match x {
+            Some(x) => put(&mut r, k, json!(x)),
+            None => del(&mut r, &[k]),
+        }
+    }
+    r
+}
+
+fn follower_state(head: &str, pod: Option<&Value>) -> &'static str {
+    match (head, pod) {
+        ("running", _) => "running",
+        ("failed", _) => "failed",
+        (_, Some(p)) if phase(p) == "Running" => "loading",
+        _ => "fetching",
+    }
+}
+
+/// State of a head pod from its phase, readiness and `/health`.
+fn head_verdict(p: &Value, obs: &HashMap<String, Obs>) -> Verdict {
+    let port = ann(p, mp::ANN_PORT).unwrap_or("8080");
+    let endpoint = pod_ip(p).map(|ip| format!("{ip}:{port}"));
+    if pod_ready(p) {
+        return Verdict {
+            endpoint,
+            ..verdict("running")
+        };
+    }
+    if phase(p) != "Running" {
+        return verdict("fetching");
+    }
+    match obs.get(name(p)).map(|o| &o.health) {
+        Some(Health::Ok) => Verdict {
+            endpoint,
+            ..verdict("running")
+        },
+        Some(Health::Loading(pr)) => Verdict {
+            progress: pr.as_ref().map(|Progress(a, b)| Progress(*a, *b)),
+            ..verdict("loading")
+        },
+        _ => verdict("fetching"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn single(
+    run: &Run,
+    i: u32,
+    r: &mut Value,
+    assigned: &[String],
+    keep: &[&Value],
+    obs: &HashMap<String, Obs>,
+    roll: &mut Roll,
+    out: &mut Out,
+    start_seq: u64,
+) -> Verdict {
+    let Some(node) = run.node(&assigned[0]) else {
+        keep.iter()
+            .for_each(|p| out.delete.push((name(p).to_string(), true)));
+        return Verdict {
+            message: Some(format!("node {} is not joined", assigned[0])),
+            ..verdict("pending")
+        };
+    };
+    let want = mp::pod(&run.input(node, i, 0, 1, 0, 0, ""));
+    let Some(p) = keep.first() else {
+        out.create.push(want);
+        return verdict("fetching");
+    };
+    if deleting(p) {
+        return verdict("pending");
+    }
+    let outdated = ann(p, mp::ANN_START_SEQ) != Some(&start_seq.to_string())
+        || (ann(p, mp::ANN_HASH) != ann(&want, mp::ANN_HASH) && roll.allow());
+    if outdated || matches!(phase(p), "Failed" | "Succeeded") {
+        out.delete
+            .push((name(p).to_string(), !run.node_ok(&assigned[0])));
+        return verdict("pending");
+    }
+    if crashed(p, run.now) {
+        out.delete.push((name(p).to_string(), false));
+        mark_failed(r, assigned);
+        return Verdict {
+            reason: Some("crashed"),
+            message: Some("the engine keeps crashing".into()),
+            ..verdict("failed")
+        };
+    }
+    let mut v = head_verdict(p, obs);
+    if !run.node_ok(&assigned[0]) && v.state != "running" {
+        v.message = Some(format!("node {} is not ready", assigned[0]));
+    }
+    v
+}
+
+#[allow(clippy::too_many_arguments)]
+fn multi(
+    run: &Run,
+    i: u32,
+    r: &mut Value,
+    assigned: &[String],
+    keep: &[&Value],
+    obs: &HashMap<String, Obs>,
+    ports: &mut BTreeSet<u16>,
+    roll: &mut Roll,
+    out: &mut Out,
+    start_seq: u64,
+) -> Verdict {
+    let now = run.now;
+    let ranks = assigned.len();
+    let by_rank: Vec<Option<&Value>> = (0..ranks)
+        .map(|k| {
+            keep.iter()
+                .find(|p| label(p, mp::LABEL_RANK) == Some(&k.to_string()))
+                .copied()
+        })
+        .collect();
+    let kill_all = |out: &mut Out| {
+        keep.iter().filter(|p| !deleting(p)).for_each(|p| {
+            out.delete.push((
+                name(p).to_string(),
+                !run.node_ok(ann(p, mp::ANN_NODE).unwrap_or_default()),
+            ));
+        })
+    };
+    let failed_all =
+        |r: &mut Value, out: &mut Out, reason: &'static str, msg: &str, sticky: bool| {
+            kill_all(out);
+            if sticky {
+                mark_failed(r, assigned);
+            }
+            Verdict {
+                reason: Some(reason),
+                message: Some(msg.into()),
+                ..verdict("failed")
+            }
+        };
+
+    let mut attempts = n(r, "/attempts").unwrap_or(0) as u32;
+    let peer = n(r, "/peerPort")
+        .map(|p| p as u16)
+        .or_else(|| {
+            keep.iter()
+                .find_map(|p| ann(p, mp::ANN_PEER_PORT)?.parse().ok())
+        })
+        .or_else(|| {
+            let free = (mp::PEER_PORT_FIRST..mp::PEER_PORT_FIRST + mp::PEER_PORT_COUNT)
+                .find(|p| !ports.contains(p))?;
+            ports.insert(free);
+            Some(free)
+        });
+    let Some(peer) = peer else {
+        return failed_all(
+            r,
+            out,
+            "no_free_port",
+            "no free peer port in 29500..29599",
+            false,
+        );
+    };
+    put(r, "peerPort", json!(peer));
+    put(r, "attempts", json!(attempts));
+
+    let Some(head_addr) = run
+        .node(&assigned[0])
+        .and_then(|k| s(k, "/status/address"))
+        .map(String::from)
+    else {
+        kill_all(out);
+        return Verdict {
+            message: Some(format!("node {} has no address", assigned[0])),
+            ..verdict("pending")
+        };
+    };
+    let nodes: Vec<&Value> = assigned.iter().filter_map(|a| run.node(a)).collect();
+    if nodes.len() != ranks {
+        kill_all(out);
+        return Verdict {
+            message: Some("a rank node is not joined".into()),
+            ..verdict("pending")
+        };
+    }
+
+    // Pods are immutable: compare each against the pod it would be rendered as today.
+    let render = |k: usize, attempt: u32| {
+        mp::pod(&run.input(
+            nodes[k],
+            i,
+            k as u32,
+            ranks as u32,
+            attempt,
+            peer,
+            &head_addr,
+        ))
+    };
+    let stale = |k: usize, p: &Value| {
+        let attempt = ann(p, mp::ANN_ATTEMPT)
+            .and_then(|a| a.parse().ok())
+            .unwrap_or(attempts);
+        ann(p, mp::ANN_HASH) != ann(&render(k, attempt), mp::ANN_HASH)
+    };
+    let seq_changed = keep
+        .iter()
+        .any(|p| ann(p, mp::ANN_START_SEQ) != Some(&start_seq.to_string()));
+    let hash_changed = by_rank
+        .iter()
+        .enumerate()
+        .any(|(k, p)| p.is_some_and(|p| stale(k, p)));
+    if seq_changed || (hash_changed && roll.allow()) {
+        kill_all(out);
+        return verdict("pending");
+    }
+    if keep.iter().any(|p| deleting(p)) {
+        return verdict("pending");
+    }
+
+    // Any rank lost takes the whole replica down: restart as a unit.
+    let oldest = keep
+        .iter()
+        .filter_map(|p| parse_ts(p, "/metadata/creationTimestamp"))
+        .min();
+    let settled = oldest.is_some_and(|t| now - t >= SETTLE_SECS);
+    let missing = by_rank
+        .iter()
+        .enumerate()
+        .any(|(k, pod)| pod.is_none() && (settled || r["ranks"][k]["pod"].is_string()));
+    let lost = keep
+        .iter()
+        .any(|p| matches!(phase(p), "Failed" | "Succeeded"))
+        || missing
+        || array(&r["ranks"])
+            .iter()
+            .any(|k| parse_ts(k, "/nodeNotReadySince").is_some_and(|t| now - t >= run.failover()));
+    if lost && !keep.is_empty() {
+        if attempts >= MAX_ATTEMPTS {
+            return failed_all(r, out, "rank_exit", "a rank kept exiting", true);
+        }
+        attempts += 1;
+        put(r, "attempts", json!(attempts));
+        put(r, "retryAt", json!(ts(now + BACKOFF[attempts as usize])));
+        del(r, &["healthySince"]);
+        kill_all(out);
+        return Verdict {
+            message: Some("restarting after a lost rank".into()),
+            ..verdict("pending")
+        };
+    }
+
+    if keep.is_empty() {
+        if parse_ts(r, "/retryAt").is_some_and(|t| t > now) {
+            return verdict("pending");
+        }
+        del(r, &["retryAt"]);
+    }
+    for k in (0..ranks).filter(|k| by_rank[*k].is_none()) {
+        out.create.push(render(k, attempts));
+    }
+    let head = by_rank[0];
+    let v = match head {
+        Some(p) => head_verdict(p, obs),
+        None => verdict("fetching"),
+    };
+    if v.state == "running" {
+        let since = parse_ts(r, "/healthySince").unwrap_or_else(|| {
+            put(r, "healthySince", json!(ts(now)));
+            now
+        });
+        if attempts > 0 && now - since >= HEALTHY_RESET_SECS {
+            put(r, "attempts", json!(0));
+        }
+    } else {
+        del(r, &["healthySince"]);
+    }
+    v
+}
+
+// ---- reconcile -------------------------------------------------------------------------
+
+/// Conditions written by others, kept as they are.
+fn foreign(status: &Value) -> Vec<Value> {
+    array(&status["conditions"])
+        .iter()
+        .filter(|c| {
+            !matches!(
+                c["type"].as_str(),
+                Some("Ready" | "Placed" | "NotInPortal" | "Conflict")
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+fn with_message(mut c: Value, msg: &str) -> Value {
+    if !msg.is_empty() {
+        put(&mut c, "message", json!(msg));
+    }
+    c
+}
+
+/// Status of a model that is not reconciled.
+fn rejected(model: &Value, (reason, msg): &Reject, generation: Option<i64>) -> Value {
+    let status = &model["status"];
+    let mut conds = foreign(status);
+    conds.push(with_message(condition(status, "Ready", false, reason), msg));
+    if *reason == "not_in_portal" {
+        conds.push(with_message(
+            condition(status, "NotInPortal", true, reason),
+            msg,
+        ));
+    }
+    if matches!(*reason, "catalog_conflict" | "name_conflict") {
+        conds.push(with_message(
+            condition(status, "Conflict", true, reason),
+            msg,
+        ));
+    }
+    let mut st = status.clone();
+    put(&mut st, "conditions", Value::Array(conds));
+    put(&mut st, "readyReplicas", json!(0));
+    if let Some(g) = generation {
+        put(&mut st, "observedGeneration", json!(g));
+    }
+    st
+}
+
+fn finished(model: &Value, replicas: Vec<Value>, ranks: u32, generation: Option<i64>) -> Value {
+    let status = &model["status"];
+    let want = spec_u32(model, "replicas", 1) as usize;
+    let running = replicas.iter().filter(|r| r["state"] == "running").count();
+    let placed = replicas
+        .iter()
+        .all(|r| array(&r["ranks"]).len() == ranks as usize);
+    let lagging = replicas.iter().find(|r| r["state"] != "running");
+    let reason = lagging.map_or("ready", |r| {
+        r["reason"]
+            .as_str()
+            .or(r["state"].as_str())
+            .unwrap_or("pending")
+    });
+    let msg = format!("{running}/{want} replicas running");
+    let mut st = status.clone();
+    let mut conds = foreign(status);
+    conds.push(with_message(
+        condition(status, "Ready", running >= want, reason),
+        &msg,
+    ));
+    conds.push(condition(
+        status,
+        "Placed",
+        placed,
+        if placed { "placed" } else { "unplaced" },
+    ));
+    put(&mut st, "replicas", Value::Array(replicas));
+    put(&mut st, "readyReplicas", json!(running));
+    put(&mut st, "conditions", Value::Array(conds));
+    if let Some(g) = generation {
+        put(&mut st, "observedGeneration", json!(g));
+    }
+    st
+}
+
+/// Every node a model is (or will be) on.
+fn model_nodes(model: &Value) -> Vec<String> {
+    let from = |v: Vec<&Value>| {
+        v.into_iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect::<Vec<_>>()
+    };
+    if auto(model) {
+        array(&model["status"]["replicas"])
+            .iter()
+            .flat_map(|r| array(&r["ranks"]))
+            .filter_map(|k| s(k, "/node").map(String::from))
+            .collect()
+    } else {
+        from(
+            array(&model["spec"]["placement"]["nodes"])
+                .iter()
+                .flat_map(array)
+                .collect(),
+        )
+    }
+}
+
+pub async fn reconcile(
+    ctx: &Context,
+    cluster: &Value,
+    nodes: &[Value],
+    models: &mut [Value],
+    desired: &Value,
+) -> anyhow::Result<()> {
+    let now = Utc::now().timestamp();
+    let pods: Vec<Value> = ctx
+        .list("Pod")
+        .await?
+        .into_iter()
+        .filter(|p| label(p, mp::LABEL_MODEL).is_some())
+        .collect();
+
+    let checks: Vec<Result<ValidatedRecipe, Reject>> = models
+        .iter()
+        .map(|m| check(m, cluster, nodes, desired))
+        .collect();
+
+    // The earliest-created model keeps a (node, served name); later ones are rejected.
+    let mut claims: HashMap<(String, String), String> = HashMap::new();
+    let mut order: Vec<usize> = (0..models.len()).filter(|k| checks[*k].is_ok()).collect();
+    order.sort_by_key(|k| {
+        (
+            s(&models[*k], "/metadata/creationTimestamp").map(String::from),
+            name(&models[*k]).to_string(),
+        )
+    });
+    let mut conflicted = BTreeSet::new();
+    for k in order {
+        let served = served_name(&models[k], checks[k].as_ref().expect("filtered valid"));
+        for node in model_nodes(&models[k]) {
+            let owner = claims
+                .entry((node, served.clone()))
+                .or_insert_with(|| name(&models[k]).to_string());
+            if owner != name(&models[k]) {
+                conflicted.insert(k);
+            }
+        }
+    }
+
+    let mut ports: BTreeSet<u16> = pods
+        .iter()
+        .filter_map(|p| ann(p, mp::ANN_PEER_PORT)?.parse().ok())
+        .collect();
+    ports.extend(
+        models
+            .iter()
+            .flat_map(|m| array(&m["status"]["replicas"]))
+            .filter_map(|r| r["peerPort"].as_u64().map(|p| p as u16)),
+    );
+
+    let mut first_err = None;
+    for (k, model) in models.iter_mut().enumerate() {
+        let generation = model
+            .pointer("/metadata/generation")
+            .and_then(Value::as_i64);
+        let status = match (&checks[k], conflicted.contains(&k)) {
+            _ if model["catalogConflict"] == true => rejected(
+                model,
+                &(
+                    "catalog_conflict",
+                    "another object defines the same catalog entry differently".into(),
+                ),
+                generation,
+            ),
+            (Err(rej), _) => rejected(model, rej, generation),
+            (Ok(_), true) => rejected(
+                model,
+                &(
+                    "name_conflict",
+                    "another model serves this name on the same node".into(),
+                ),
+                generation,
+            ),
+            (Ok(_), false) => {
+                // Only pods this model controls are ever deleted.
+                let mine: Vec<Value> = pods
+                    .iter()
+                    .filter(|p| label(p, mp::LABEL_MODEL) == Some(name(model)) && owned(p, model))
+                    .cloned()
+                    .collect();
+                let run = Run {
+                    ns: &ctx.ns,
+                    cluster,
+                    nodes,
+                    model,
+                    recipe_hash: hash(&model["spec"]["recipe"]["toml"]),
+                    now,
+                };
+                match apply_model(ctx, &run, &mine, &mut ports).await {
+                    Ok((replicas, out)) => {
+                        // Deletions first: a pod being replaced must be gone before its successor is applied.
+                        let status =
+                            finished(model, replicas, spec_u32(model, "ranks", 1), generation);
+                        if let Err(e) = execute(ctx, model, out).await {
+                            first_err.get_or_insert(e);
+                        }
+                        status
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                        continue;
+                    }
+                }
+            }
+        };
+        if let Err(e) = ctx.status(model, status.clone()).await {
+            first_err.get_or_insert(e);
+        }
+        model["status"] = status;
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+async fn apply_model(
+    ctx: &Context,
+    run: &Run<'_>,
+    pods: &[Value],
+    ports: &mut BTreeSet<u16>,
+) -> anyhow::Result<(Vec<Value>, Out)> {
+    ctx.apply(run.model, mp::recipe_configmap(run.model, run.ns))
+        .await?;
+    ctx.apply(run.model, mp::service(run.model, run.ns)).await?;
+    let obs = observe(ctx, run.model, pods).await;
+    let mut out = advance(run, pods, &obs, ports);
+    let (replicas, create) = (std::mem::take(&mut out.replicas), &mut out.create);
+    // Creating a pod whose predecessor still exists would be an immutable change.
+    create.retain(|p| !pods.iter().any(|e| name(e) == name(p)));
+    Ok((replicas, out))
+}
+
+async fn execute(ctx: &Context, model: &Value, out: Out) -> anyhow::Result<()> {
+    for (pod, force) in out.delete {
+        ctx.delete("Pod", &pod, force).await?;
+    }
+    for pod in out.create {
+        ctx.apply(model, pod).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RECIPE: &str = "name = \"demo\"\n[weights]\nhf = \"kindlingai/demo@0123456789abcdef0123456789abcdef01234567\"\n";
+    const NOW: i64 = 1_800_000_000;
+
+    fn cluster() -> Value {
+        json!({"spec": {"failoverAfterSeconds": 120, "engine": {"image": "tessera:1"},
+            "nodeClasses": [{"name": "c", "gpu": {"resourceName": "nvidia.com/gpu"}}]}})
+    }
+
+    fn knode(name: &str, ip: &str, ok: bool) -> Value {
+        json!({"metadata": {"name": name}, "status": {"nodeClass": "c", "address": ip,
+            "conditions": [{"type": "Ready", "status": if ok {"True"} else {"False"}}]}})
+    }
+
+    fn nodes() -> Vec<Value> {
+        vec![
+            knode("a", "10.0.0.1", true),
+            knode("b", "10.0.0.2", true),
+            knode("c", "10.0.0.3", true),
+        ]
+    }
+
+    fn model(spec: Value) -> Value {
+        let mut m = json!({"metadata": {"name": "demo", "namespace": "ns", "labels": {}},
+            "spec": {"recipe": {"toml": RECIPE}, "placement": {"nodes": [["a"]]}}, "status": {}});
+        for (k, v) in spec.as_object().unwrap() {
+            m["spec"][k] = v.clone();
+        }
+        m
+    }
+
+    fn run<'a>(m: &'a Value, c: &'a Value, ns: &'a [Value], now: i64) -> Run<'a> {
+        Run {
+            ns: "ns",
+            cluster: c,
+            nodes: ns,
+            model: m,
+            recipe_hash: hash(&m["spec"]["recipe"]["toml"]),
+            now,
+        }
+    }
+
+    /// A pod as the operator would render it, plus the status the kubelet would report.
+    #[allow(clippy::too_many_arguments)]
+    fn live(
+        r: &Run,
+        replica: u32,
+        rank: u32,
+        ranks: u32,
+        attempt: u32,
+        peer: u16,
+        phase: &str,
+        ok: bool,
+        age: i64,
+    ) -> Value {
+        let nodes_of = array(&r.model["spec"]["placement"]["nodes"][replica as usize]);
+        let node = r.node(nodes_of[rank as usize].as_str().unwrap()).unwrap();
+        let head = r.node(nodes_of[0].as_str().unwrap()).unwrap()["status"]["address"]
+            .as_str()
+            .unwrap();
+        let mut p = mp::pod(&r.input(node, replica, rank, ranks, attempt, peer, head));
+        p["metadata"]["creationTimestamp"] = json!(ts(r.now - age));
+        p["status"] = json!({"phase": phase, "podIP": "10.1.1.1",
+            "conditions": [{"type": "Ready", "status": if ok {"True"} else {"False"}}]});
+        p
+    }
+
+    fn adv(r: &Run, pods: &[Value], obs: &HashMap<String, Obs>) -> Out {
+        advance(r, pods, obs, &mut BTreeSet::new())
+    }
+
+    #[test]
+    fn validation_reasons() {
+        let (c, ns) = (cluster(), nodes());
+        let v = |m: &Value, d: &Value| validate(m, &c, &ns, d).err();
+        assert_eq!(v(&model(json!({})), &Value::Null), None);
+        assert_eq!(
+            v(
+                &model(json!({"recipe": {"toml": "nope = ["}})),
+                &Value::Null
+            ),
+            Some("invalid_recipe")
+        );
+        assert_eq!(
+            v(&model(json!({"replicas": 2})), &Value::Null),
+            Some("invalid_recipe")
+        );
+        assert_eq!(
+            v(
+                &model(json!({"placement": {"nodes": [["zzz"]]}})),
+                &Value::Null
+            ),
+            Some("invalid_recipe")
+        );
+        assert_eq!(
+            v(&model(json!({"ranks": 17, "replicas": 1})), &Value::Null),
+            Some("invalid_recipe")
+        );
+        let ring = model(
+            json!({"ranks": 5, "mentatShape": "ring", "placement": {"nodes": [["a", "b", "c", "a", "b"]]}}),
+        );
+        assert_eq!(v(&ring, &Value::Null), Some("invalid_recipe"));
+        let auto = model(json!({"placement": {"mode": "Auto"}, "memoryBytes": 10}));
+        assert_eq!(v(&auto, &Value::Null), Some("placement_requires_portal"));
+        let mut portal = auto.clone();
+        portal["metadata"]["labels"] = json!({LABEL_OWNER: "portal", LABEL_DEPLOYMENT_ID: "d1"});
+        assert_eq!(v(&portal, &Value::Null), Some("not_in_portal"));
+        assert_eq!(
+            v(&portal, &json!({"deployments": [{"deployment_id": "d2"}]})),
+            Some("not_in_portal")
+        );
+        assert_eq!(
+            v(&portal, &json!({"deployments": [{"deployment_id": "d1"}]})),
+            None
+        );
+        let mut no_mentat = cluster();
+        no_mentat["spec"]["mentat"] = json!({"enabled": false});
+        let two = model(json!({"ranks": 2, "placement": {"nodes": [["a", "b"]]}}));
+        assert_eq!(
+            validate(&two, &no_mentat, &ns, &Value::Null).err(),
+            Some("invalid_recipe")
+        );
+        assert_eq!(validate(&two, &c, &ns, &Value::Null).err(), None);
+    }
+
+    #[test]
+    fn single_box_lifecycle() {
+        let (c, ns, m) = (cluster(), nodes(), model(json!({})));
+        let r = run(&m, &c, &ns, NOW);
+        let out = adv(&r, &[], &HashMap::new());
+        assert_eq!(out.create.len(), 1);
+        let rep = &out.replicas[0];
+        assert_eq!(
+            (rep["state"].as_str(), rep["startSeq"].as_u64()),
+            (Some("fetching"), Some(1))
+        );
+        let id = rep["ranks"][0]["instanceId"].as_str().unwrap();
+        assert!(
+            id.len() == 12
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        );
+
+        let pod = live(&r, 0, 0, 1, 0, 0, "Running", true, 100);
+        let out = adv(&r, std::slice::from_ref(&pod), &HashMap::new());
+        assert!(out.create.is_empty() && out.delete.is_empty());
+        assert_eq!(out.replicas[0]["state"], "running");
+        assert_eq!(out.replicas[0]["endpoint"], "10.1.1.1:8080");
+
+        let mut loading = pod.clone();
+        loading["status"]["conditions"][0]["status"] = json!("False");
+        let obs = HashMap::from([(
+            "demo-0-0".into(),
+            Obs {
+                health: Health::Loading(Some(Progress(5, 10))),
+                card: None,
+            },
+        )]);
+        let rep = &adv(&r, &[loading], &obs).replicas[0];
+        assert_eq!(rep["state"], "loading");
+        assert_eq!(rep["ranks"][0]["progress"], json!({"done": 5, "total": 10}));
+        assert!(rep.get("endpoint").is_none());
+    }
+
+    #[test]
+    fn crash_loop_fails_stickily_until_start_seq_changes() {
+        let (c, ns, mut m) = (cluster(), nodes(), model(json!({})));
+        let r = run(&m, &c, &ns, NOW);
+        let mut pod = live(&r, 0, 0, 1, 0, 0, "Running", false, 900);
+        pod["status"]["containerStatuses"] = json!([{"restartCount": 6,
+            "lastState": {"terminated": {"finishedAt": ts(NOW - 30)}}}]);
+        let out = adv(&r, std::slice::from_ref(&pod), &HashMap::new());
+        let rep = out.replicas[0].clone();
+        assert_eq!(
+            (rep["state"].as_str(), rep["reason"].as_str()),
+            (Some("failed"), Some("crashed"))
+        );
+        assert_eq!(rep["failedNodes"], json!(["a"]));
+        assert_eq!(out.delete, [("demo-0-0".to_string(), false)]);
+
+        m["status"] = json!({"replicas": [rep]});
+        let r = run(&m, &c, &ns, NOW + 10);
+        let out = adv(&r, &[], &HashMap::new());
+        assert!(out.create.is_empty());
+        assert_eq!(out.replicas[0]["state"], "failed");
+
+        m["spec"]["startSeq"] = json!(2);
+        let r = run(&m, &c, &ns, NOW + 10);
+        let out = adv(&r, &[], &HashMap::new());
+        assert_eq!(out.create.len(), 1);
+        assert_eq!(out.replicas[0]["failedNodes"], Value::Null);
+        assert_eq!(out.replicas[0]["startSeq"], 2);
+    }
+
+    #[test]
+    fn stray_pods_are_removed_and_forced_when_the_node_is_gone() {
+        let (c, mut ns, m) = (cluster(), nodes(), model(json!({})));
+        let r = run(&m, &c, &ns, NOW);
+        let mut other = live(&r, 0, 0, 1, 0, 0, "Running", true, 100);
+        other["metadata"]["annotations"][mp::ANN_NODE] = json!("gone");
+        let extra = {
+            let mut p = other.clone();
+            p["metadata"]["name"] = json!("demo-3-0");
+            p["metadata"]["labels"][mp::LABEL_REPLICA] = json!("3");
+            p["metadata"]["annotations"][mp::ANN_NODE] = json!("b");
+            p
+        };
+        let out = adv(&r, &[other, extra], &HashMap::new());
+        assert!(out.delete.contains(&("demo-0-0".to_string(), true)));
+        assert!(out.delete.contains(&("demo-3-0".to_string(), false)));
+        ns[1] = knode("b", "10.0.0.2", false);
+        let r = run(&m, &c, &ns, NOW);
+        let mut p = live(&r, 0, 0, 1, 0, 0, "Running", true, 100);
+        p["metadata"]["name"] = json!("demo-4-0");
+        p["metadata"]["labels"][mp::LABEL_REPLICA] = json!("4");
+        p["metadata"]["annotations"][mp::ANN_NODE] = json!("b");
+        assert_eq!(
+            adv(&r, &[p], &HashMap::new()).delete,
+            [("demo-4-0".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn auto_replica_without_ranks_is_unplaced_and_keeps_placement_state() {
+        let (c, ns) = (cluster(), nodes());
+        let mut m = model(json!({"placement": {"mode": "Auto"}, "memoryBytes": 10}));
+        m["status"] = json!({"replicas": [{"index": 0, "startSeq": 1, "state": "pending", "reason": "no_fit", "ranks": []}]});
+        let out = adv(&run(&m, &c, &ns, NOW), &[], &HashMap::new());
+        assert!(out.create.is_empty());
+        assert_eq!(out.replicas[0]["reason"], "no_fit");
+        assert_eq!(out.replicas[0]["ranks"], json!([]));
+    }
+
+    fn multi_model() -> Value {
+        model(json!({"ranks": 2, "placement": {"nodes": [["a", "b"]]}}))
+    }
+
+    #[test]
+    fn multi_box_restarts_as_a_unit_when_a_rank_pod_is_missing() {
+        let (c, ns, mut m) = (cluster(), nodes(), multi_model());
+        m["status"] =
+            json!({"replicas": [{"index": 0, "startSeq": 1, "peerPort": 29500, "attempts": 0}]});
+        let r = run(&m, &c, &ns, NOW);
+
+        // Fresh start: both pods, one peer port.
+        let out = advance(&r, &[], &HashMap::new(), &mut BTreeSet::new());
+        assert_eq!(out.create.len(), 2);
+        assert_eq!(
+            out.create[0]["metadata"]["labels"][mp::LABEL_SERVING],
+            "true"
+        );
+        assert_eq!(out.replicas[0]["peerPort"], 29500);
+
+        // The follower vanished while the head has been up for a while.
+        let head = live(&r, 0, 0, 2, 0, 29500, "Running", true, 100);
+        let out = adv(&r, std::slice::from_ref(&head), &HashMap::new());
+        assert_eq!(out.delete, [("demo-0-0".to_string(), false)]);
+        assert!(out.create.is_empty());
+        let rep = out.replicas[0].clone();
+        assert_eq!(rep["attempts"], 1);
+        assert_eq!(rep["retryAt"], ts(NOW + 2));
+        assert_eq!(rep["state"], "pending");
+
+        // A freshly created head with a follower not listed yet is not a loss.
+        let young = live(&r, 0, 0, 2, 0, 29500, "Pending", false, 3);
+        let out = adv(&r, &[young], &HashMap::new());
+        assert_eq!((out.create.len(), out.delete.len()), (1, 0));
+
+        // A follower that was already observed can disappear inside the settle window.
+        m["status"]["replicas"][0]["ranks"] = json!([
+            {"rank": 0, "pod": "demo-0-0"}, {"rank": 1, "pod": "demo-0-1"}
+        ]);
+        let r = run(&m, &c, &ns, NOW);
+        let young = live(&r, 0, 0, 2, 0, 29500, "Running", true, 3);
+        let out = adv(&r, &[young], &HashMap::new());
+        assert_eq!(out.delete, [("demo-0-0".to_string(), false)]);
+        assert!(out.create.is_empty());
+        assert_eq!(out.replicas[0]["attempts"], 1);
+
+        // After the restart: wait for retryAt, then recreate with the next attempt.
+        m["status"] = json!({"replicas": [rep]});
+        let early = run(&m, &c, &ns, NOW + 1);
+        assert!(adv(&early, &[], &HashMap::new()).create.is_empty());
+        let late = run(&m, &c, &ns, NOW + 2);
+        let out = adv(&late, &[], &HashMap::new());
+        assert_eq!(out.create.len(), 2);
+        assert_eq!(
+            out.create[0]["metadata"]["annotations"][mp::ANN_ATTEMPT],
+            "1"
+        );
+        assert!(out.replicas[0].get("retryAt").is_none());
+    }
+
+    #[test]
+    fn multi_box_gives_up_after_five_attempts_and_resets_when_healthy() {
+        let (c, ns, mut m) = (cluster(), nodes(), multi_model());
+        m["status"] =
+            json!({"replicas": [{"index": 0, "startSeq": 1, "peerPort": 29500, "attempts": 5}]});
+        let r = run(&m, &c, &ns, NOW);
+        let head = live(&r, 0, 0, 2, 5, 29500, "Running", true, 100);
+        let follower = live(&r, 0, 1, 2, 5, 29500, "Failed", false, 100);
+        let out = adv(&r, &[head.clone(), follower.clone()], &HashMap::new());
+        let rep = &out.replicas[0];
+        assert_eq!(
+            (rep["state"].as_str(), rep["reason"].as_str()),
+            (Some("failed"), Some("rank_exit"))
+        );
+        assert_eq!(out.delete.len(), 2);
+        assert_eq!(rep["failedNodes"], json!(["a", "b"]));
+
+        // Healthy for 10 minutes: attempts go back to 0 without recreating the pods.
+        m["status"] = json!({"replicas": [{"index": 0, "startSeq": 1, "peerPort": 29500, "attempts": 2,
+            "healthySince": ts(NOW - 601)}]});
+        let r = run(&m, &c, &ns, NOW);
+        let pods = [
+            live(&r, 0, 0, 2, 2, 29500, "Running", true, 700),
+            live(&r, 0, 1, 2, 2, 29500, "Running", true, 700),
+        ];
+        let out = adv(&r, &pods, &HashMap::new());
+        assert!(out.delete.is_empty() && out.create.is_empty());
+        assert_eq!(out.replicas[0]["attempts"], 0);
+        assert_eq!(out.replicas[0]["state"], "running");
+        assert_eq!(out.replicas[0]["endpoint"], "10.1.1.1:29600");
+    }
+
+    #[test]
+    fn multi_box_lost_node_restarts_after_failover_window() {
+        let (c, mut ns, mut m) = (cluster(), nodes(), multi_model());
+        ns[1] = knode("b", "10.0.0.2", false);
+        m["status"] = json!({"replicas": [{"index": 0, "startSeq": 1, "peerPort": 29500,
+            "ranks": [{"rank": 0, "node": "a"}, {"rank": 1, "node": "b", "nodeNotReadySince": ts(NOW - 121)}]}]});
+        let r = run(&m, &c, &ns, NOW);
+        let pods = [
+            live(&r, 0, 0, 2, 0, 29500, "Running", true, 700),
+            live(&r, 0, 1, 2, 0, 29500, "Running", true, 700),
+        ];
+        let out = adv(&r, &pods, &HashMap::new());
+        assert_eq!(out.replicas[0]["attempts"], 1);
+        assert!(out.delete.contains(&("demo-0-1".to_string(), true)));
+    }
+
+    #[test]
+    fn peer_ports_are_unique_and_exhaustion_fails_the_replica() {
+        let (c, ns, m) = (cluster(), nodes(), multi_model());
+        let r = run(&m, &c, &ns, NOW);
+        let mut used: BTreeSet<u16> = (29500..29502).collect();
+        assert_eq!(
+            advance(&r, &[], &HashMap::new(), &mut used).replicas[0]["peerPort"],
+            29502
+        );
+        let mut full: BTreeSet<u16> = (29500..29600).collect();
+        let rep = &advance(&r, &[], &HashMap::new(), &mut full).replicas[0];
+        assert_eq!(rep["reason"], "no_free_port");
+    }
+
+    #[test]
+    fn edited_spec_rolls_one_replica_at_a_time() {
+        let (c, ns) = (cluster(), nodes());
+        let m0 = model(json!({"replicas": 2, "placement": {"nodes": [["a"], ["b"]]}}));
+        let old = run(&m0, &c, &ns, NOW);
+        let pods = [
+            live(&old, 0, 0, 1, 0, 0, "Running", true, 700),
+            live(&old, 1, 0, 1, 0, 0, "Running", true, 700),
+        ];
+        let m1 = model(
+            json!({"replicas": 2, "placement": {"nodes": [["a"], ["b"]]}, "extraArgs": ["--x"]}),
+        );
+        let out = adv(&run(&m1, &c, &ns, NOW), &pods, &HashMap::new());
+        assert_eq!(out.delete.len(), 1);
+        assert_eq!(out.delete[0].0, "demo-0-0");
+        let mut busy = m1.clone();
+        busy["status"] = json!({"replicas": [{"index": 1, "startSeq": 1, "state": "loading"}]});
+        assert!(
+            adv(&run(&busy, &c, &ns, NOW), &pods, &HashMap::new())
+                .delete
+                .iter()
+                .all(|(p, _)| p != "demo-0-0")
+        );
+    }
+}

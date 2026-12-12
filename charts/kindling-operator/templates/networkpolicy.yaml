@@ -1,0 +1,126 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $ns := .Release.Namespace }}
+{{- $ctx := . }}
+# hostNetwork pods (mentat, multi-box ranks, node agent, loaders with discovery: Mentat) are
+# outside NetworkPolicy on most CNIs; restrict their ports at the node level.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kindling-operator
+  namespace: {{ $ns }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-operator" "ctx" $ctx) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kindling-operator
+  policyTypes: [Ingress]
+  ingress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kindling-node-agent
+  namespace: {{ $ns }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-node-agent" "ctx" $ctx) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kindling-node-agent
+  policyTypes: [Ingress]
+  ingress: []
+---
+# model-loader (node DaemonSets and the root) serves peers and the operator on 7762 and
+# node-local clients through kindling-model-loader-local.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kindling-model-loader
+  namespace: {{ $ns }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-model-loader" "ctx" $ctx) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kindling-model-loader
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        # every pod of this namespace: peers, the operator, hand-written Tessera pods
+        - podSelector: {}
+        {{- with .Values.networkPolicy.modelLoader.extraFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: 7762}
+---
+# Tessera model pods (single-box; hostNetwork rank pods are not covered).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kindling-model
+  namespace: {{ $ns }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-model" "ctx" $ctx) | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: kindlingai.dev/model, operator: Exists}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        {{- include "kindling.peer" "kindling-gateway" | nindent 8 }}
+        {{- include "kindling.peer" "kindling-operator" | nindent 8 }}
+        {{- include "kindling.peer" "kindling-encoder" | nindent 8 }}
+        {{- with .Values.networkPolicy.model.extraFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: 8080}
+---
+# Gateway: clients on 8080, usage collection on 9090 from the operator only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kindling-gateway
+  namespace: {{ $ns }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-gateway" "ctx" $ctx) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kindling-gateway
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        {{- include "kindling.peer" "kindling-operator" | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: 9090}
+    # empty clientsFrom = reachable from anywhere (a rule without `from`)
+    - {{- with .Values.networkPolicy.gateway.clientsFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      ports:
+        - {protocol: TCP, port: 8080}
+---
+# Encoder: the operator reads its status on 9090.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kindling-encoder
+  namespace: {{ $ns }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-encoder" "ctx" $ctx) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kindling-encoder
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        {{- include "kindling.peer" "kindling-operator" | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: 9090}
+{{- end }}

@@ -1,0 +1,66 @@
+# Applied by `infra.sh up` before the chart. @NS@ is the release namespace.
+# The seed "NAS": a hostPath volume backed by the directory kind.yaml mounts on every node.
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: e2e-models-nas}
+spec:
+  capacity: {storage: 10Gi}
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  hostPath: {path: /nas, type: Directory}
+  claimRef: {namespace: "@NS@", name: models-nas}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: models-nas, namespace: "@NS@"}
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: ""
+  volumeName: e2e-models-nas
+  resources: {requests: {storage: 10Gi}}
+---
+# HTTP origin for model-loader: /a and /b are two models of three random files plus manifest.json.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: e2e-fixture, namespace: "@NS@"}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: e2e-fixture}}
+  template:
+    metadata: {labels: {app: e2e-fixture}}
+    spec:
+      initContainers:
+        - name: generate
+          image: "@FIXTURE_IMAGE@"
+          command:
+            - sh
+            - -ec
+            - |
+              for m in a b; do
+                d=/www/$m; mkdir -p $d
+                for f in one two three; do head -c 3145728 /dev/urandom > $d/$f.bin; done
+                {
+                  printf '{"files":['; sep=
+                  for f in $d/*.bin; do
+                    printf '%s{"path":"%s","size":%s,"sha256":"%s"}' "$sep" "$(basename $f)" "$(wc -c < $f)" "$(sha256sum $f | cut -d' ' -f1)"
+                    sep=,
+                  done
+                  printf ']}'
+                } > $d/manifest.json
+              done
+          volumeMounts: [{name: www, mountPath: /www}]
+      containers:
+        - name: nginx
+          image: "@FIXTURE_IMAGE@"
+          ports: [{containerPort: 80}]
+          readinessProbe: {httpGet: {path: /a/manifest.json, port: 80}}
+          volumeMounts: [{name: www, mountPath: /usr/share/nginx/html}]
+      volumes: [{name: www, emptyDir: {}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: e2e-fixture, namespace: "@NS@"}
+spec:
+  selector: {app: e2e-fixture}
+  ports: [{port: 80, targetPort: 80}]

@@ -1,0 +1,110 @@
+# Install
+
+The chart is `oci://ghcr.io/kindlingai/charts/kindling-operator`. It installs the operator, the four CRDs and a `KindlingCluster` named `default`; the operator renders everything else (node agents, model-loader, mentat, models) into the release namespace. Requires Kubernetes 1.29 or newer.
+
+Pick the release namespace once: every object the operator creates lives there (these docs use `kindling-system`). The operator labels it `pod-security.kubernetes.io/enforce: privileged` itself, because node agents, model-loader and mentat use `hostPath`, `hostNetwork` and privileged containers. When a GitOps tool owns the namespace, set that label there too.
+
+## Two modes
+
+| | Offline | Portal |
+|---|---|---|
+| `cluster.portal` | absent | `url` and `tokenSecretRef` |
+| Node classes, node agents, model-loader, NAS seed store, mentat | yes | yes |
+| `KindlingWeights` (pre-seed weights on chosen nodes) | yes | yes |
+| `KindlingModel` with `placement.mode: Manual` (pinned by hand) | yes | yes |
+| Multi-box models (`ranks > 1`) | yes | yes |
+| Automatic placement, replica balancing, failover re-placement | no | yes |
+| Gateway, API keys, usage, catalog, donate, contributions | no | yes |
+
+Offline mode needs no account and makes no outbound calls beyond what model-loader does to fetch weights. Portal mode is described in [portal-protocol.md](portal-protocol.md); which release ships which part is in [releases.md](releases.md). A cluster can start offline and be linked later by setting `cluster.portal`; hand-written models keep working with the offline limits (pinned by hand, own Service, not routed by the gateway, not metered, not reported).
+
+## Offline
+
+Write a `values.yaml` with at least one node class (see [node-classes.md](node-classes.md)). A Node that matches no class does not join.
+
+```yaml
+cluster:
+  nodeClasses:
+    - name: dgx-spark
+      selector: {matchLabels: {node.kubernetes.io/instance-type: dgx-spark}}
+      tolerations: [{key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}]
+      gpu: {access: Resource, resourceName: nvidia.com/gpu}
+      rdma: {resourceName: rdma/spark_roce}        # optional, multi-box runs
+      storeHostPath: /var/mnt/models/model-loader
+  modelStore:
+    hfTokenSecretRef: {name: model-loader-hf-token, key: token}   # gated Hugging Face repos
+  mentat:
+    secretRef: {name: mentatd, key: MENTAT_SECRET}                 # optional, else generated
+```
+
+```sh
+helm install kindling-operator oci://ghcr.io/kindlingai/charts/kindling-operator \
+  --version 0.1.0 --namespace kindling-system --create-namespace -f values.yaml
+kubectl get kindlingcluster default
+kubectl get kindlingnodes
+```
+
+Every key under `cluster` except `create` is a field of the `KindlingCluster` spec ([crds.md](crds.md)). Because the CRDs and their custom resource cannot be created in one Helm manifest on first install, the chart applies the `KindlingCluster` with a post-install/post-upgrade Job (`applyJob.image`, default `registry.k8s.io/kubectl`). The object is not part of the release.
+
+Next steps: declare weights ([model-store.md](model-store.md)), then models:
+
+```yaml
+apiVersion: kindlingai.dev/v1alpha1
+kind: KindlingModel
+metadata: {name: embeddings, namespace: kindling-system}
+spec:
+  recipe:
+    toml: |
+      name = "my-embedder"
+      [weights]
+      hf = "org/model@<40-hex commit>"
+      [serve]
+      task = "embed"
+  workload: embed
+  replicas: 1
+  placement: {mode: Manual, nodes: [[spark-4]]}
+```
+
+The operator creates Service `embeddings` on port 8080. `kubectl get kindlingmodel embeddings -o yaml` shows each replica's state (`fetching`, `loading`, `running`, ...).
+
+## Portal
+
+1. In the portal, open Kubernetes, create a cluster and copy the token (`kdk_...`, shown once).
+2. Store it in the release namespace: `kubectl -n kindling-system create secret generic kindling-portal --from-literal=token=kdk_...`.
+3. Add to `values.yaml` and `helm upgrade`:
+
+```yaml
+cluster:
+  portal:
+    url: https://app.kindlingai.dev
+    tokenSecretRef: {name: kindling-portal, key: token}
+```
+
+Deployments are then created in the portal; the operator receives them as portal-managed `KindlingModel` objects (label `kindlingai.dev/managed-by: portal`) with `placement.mode: Auto`. Do not edit those objects; the portal owns them.
+
+## Image pull secrets
+
+Set `imagePullSecrets: [{name: regcred}]`. It applies to the operator and every pod the chart and operator create, unless `cluster.imagePullSecrets` is set.
+
+## Upgrade
+
+`helm upgrade` with the new `--version`. CRDs carry `helm.sh/resource-policy: keep` and are upgraded by the chart (`crds.install: true`). Set `crds.install: false` when you manage CRDs yourself and apply `charts/kindling-operator/templates/crds/*.yaml` first (strip the Helm `if` wrapper). The operator runs as one replica with `Recreate`; a restart pauses reconciliation, not the pods it created.
+
+Changing `modelStore.image`, `mentat.image` or node class fields rolls the matching DaemonSets. Mentat is the exception: its DaemonSet uses `OnDelete`, and the operator replaces mentat pods one at a time, only on nodes that host no multi-box rank, so a running multi-box model is never cut. Nodes that wait carry the condition `MentatUpdatePending`.
+
+## Uninstall
+
+```sh
+helm uninstall kindling-operator -n kindling-system
+```
+
+This leaves the CRDs, the `KindlingCluster` and everything the operator runs, so a failed upgrade never takes models down. To remove the workloads, delete the cluster object first, then the release:
+
+```sh
+kubectl delete kindlingcluster default
+helm uninstall kindling-operator -n kindling-system
+kubectl delete crd kindlingclusters.kindlingai.dev kindlingnodes.kindlingai.dev \
+  kindlingweights.kindlingai.dev kindlingmodels.kindlingai.dev   # deletes every custom resource
+```
+
+Model files stay on each node at `storeHostPath` and on the seed volume; delete them by hand when you no longer need them.

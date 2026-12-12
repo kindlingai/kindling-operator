@@ -1,0 +1,179 @@
+# Kindling operator chart. The operator renders everything else (model-loader, mentat,
+# node agents, models, gateway, encoders) from the KindlingCluster below.
+
+operator:
+  # Full image reference. Empty: ghcr.io/kindlingai/kindling-operator:<chart appVersion>.
+  image: ""
+  imagePullPolicy: IfNotPresent
+  logLevel: info
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 256Mi}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  priorityClassName: ""
+  podAnnotations: {}
+
+# Applied to every pod and ServiceAccount the chart creates and, unless cluster.imagePullSecrets
+# is set, to every pod the operator creates. Entries are {name: <secret>}.
+imagePullSecrets: []
+
+# DNS suffix of the cluster; the operator builds the model-loader peer Service name with it.
+clusterDomain: cluster.local
+
+crds:
+  # Install the CRDs (kept on `helm uninstall`). Turn off when CRDs are managed separately.
+  install: true
+
+# Kubernetes Job that creates the KindlingCluster after the CRDs exist (post-install/upgrade
+# hook). It runs `kubectl apply` as the operator ServiceAccount; the image's entrypoint must
+# be kubectl.
+applyJob:
+  image: registry.k8s.io/kubectl:v1.34.9
+
+# The KindlingCluster named `default`: every key except `create` is a spec field.
+cluster:
+  create: true
+  # Absent `portal` = offline mode: infra, hand-written models and multi-box runs only.
+  # portal:
+  #   url: https://app.kindlingai.dev
+  #   tokenSecretRef: {name: kindling-portal, key: token}
+
+  # First matching class wins; a Node matching none does not join.
+  nodeClasses: []
+  # - name: dgx-spark
+  #   selector: {matchLabels: {node.kubernetes.io/instance-type: dgx-spark}}
+  #   tolerations: [{key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}]
+  #   gpu:
+  #     access: Resource              # Resource | Runtime
+  #     resourceName: nvidia.com/gpu
+  #     runtimeClassName: ""
+  #     supplementalGroups: []        # e.g. [44] for /dev/kfd
+  #   rdma: {resourceName: ""}        # e.g. rdma/spark_roce
+  #   storeHostPath: /var/lib/model-loader
+  #   stateHostPath: /var/lib/kindling
+  #   diskBudget: ""
+  #   headroomBytes: null
+  #   mentatAnnounceIfaces: ""
+
+  modelStore:
+    image: ghcr.io/kindlingai/model-loader:0.3.0
+    discovery: K8s                    # K8s | Mentat
+    # hfTokenSecretRef: {name: model-loader-hf-token, key: token}
+    # extraArgs: ["--dedup=copy"]
+    # Shared read-only store (NAS) every node reads; the root mirrors origin -> NAS.
+    # seed:
+    #   claimName: models-nas
+    #   subPath: model-loader
+    #   mirror: OnDemand              # OnDemand | All
+    #   rootAffinity: {}
+    #   rootExtraArgs: []
+    #   rootResources: {}
+  mentat:
+    enabled: true
+    image: ghcr.io/kindlingai/mentatd:0.29.0
+    # secretRef: {name: mentatd, key: MENTAT_SECRET}
+  engine:
+    image: ghcr.io/kindlingai/tessera:0.7.2
+  failoverAfterSeconds: 120
+
+# Ingress NetworkPolicies for the pods the operator renders (the pods stay open to egress).
+# Needs a CNI that enforces NetworkPolicy. hostNetwork pods (mentat 6379/6380, multi-box ranks,
+# loaders with discovery: Mentat) are not covered: firewall those ports on the nodes.
+networkPolicy:
+  enabled: true
+  modelLoader:
+    # Extra NetworkPolicyPeer entries allowed to reach model-loader :7762 beyond this namespace,
+    # e.g. clients that wait for models in other namespaces:
+    # - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: models}}
+    extraFrom: []
+  model:
+    # Extra peers allowed to reach model pods :8080 beyond gateway, operator and encoders,
+    # e.g. an LLM router in another namespace.
+    extraFrom: []
+  gateway:
+    # Peers allowed to call the gateway :8080. Empty = everyone.
+    clientsFrom: []
+
+# Optional GPU dependencies, all off. Existing installs of these keep working as they are.
+gpu-operator:
+  enabled: false
+  # Time-slicing preset (nvidia.com/gpu x4, opt-in x8 via node label
+  # nvidia.com/device-plugin.config=time-slicing-8):
+  # nfd: {enabled: true}
+  # driver: {enabled: false}
+  # toolkit: {enabled: false}
+  # mig: {strategy: none}
+  # migManager: {enabled: false}
+  # devicePlugin:
+  #   config:
+  #     create: true
+  #     name: gpu-sharing-config
+  #     default: time-slicing
+  #     data:
+  #       time-slicing: |-
+  #         version: v1
+  #         flags:
+  #           migStrategy: none
+  #         sharing:
+  #           timeSlicing:
+  #             renameByDefault: false
+  #             failRequestsGreaterThanOne: true
+  #             resources:
+  #               - name: nvidia.com/gpu
+  #                 replicas: 4
+  #       time-slicing-8: |-
+  #         version: v1
+  #         flags:
+  #           migStrategy: none
+  #         sharing:
+  #           timeSlicing:
+  #             renameByDefault: false
+  #             failRequestsGreaterThanOne: true
+  #             resources:
+  #               - name: nvidia.com/gpu
+  #                 replicas: 8
+  # The AMD GPU Operator is not bundled (it needs cert-manager and targets Instinct cards);
+  # install it separately if you want it.
+
+csi-driver-nfs:
+  enabled: false
+
+# ROCm device plugin: amd.com/gpu. Node selectors assume Node Feature Discovery labels.
+amdDevicePlugin:
+  enabled: false
+  image: rocm/k8s-device-plugin:1.31.0.12@sha256:6437c74f6566e5d11c20c42369fca7194315943aea91f7bd6c98de1b19caf117
+  nodeSelector:
+    feature.node.kubernetes.io/pci-0300_1002.present: "true"
+  tolerations:
+    - {key: amd.com/gpu, operator: Exists, effect: NoSchedule}
+
+# One AMD iGPU shared as <count> x <resourceDomain>/amdgpu.
+sharedAmdGpu:
+  enabled: false
+  count: 4
+  resourceDomain: squat.ai
+  image: ghcr.io/squat/generic-device-plugin@sha256:6fd8023741b24c0302a97153605ff77f4d55535a4b5a8b0c8502b208e8310525
+  nodeSelector:
+    feature.node.kubernetes.io/pci-0300_1002.present: "true"
+  tolerations:
+    - {key: amd.com/gpu, operator: Exists, effect: NoSchedule}
+
+# Shared RDMA devices as rdma/<resourceName> (config as in k8s-rdma-shared-dev-plugin).
+rdmaSharedDevicePlugin:
+  enabled: false
+  image: ghcr.io/mellanox/k8s-rdma-shared-dev-plugin:v1.5.4@sha256:97e10cbcdba89f295152b4d55cb266078764aacb7180938c7f840fb3d712f875
+  nodeSelector:
+    feature.node.kubernetes.io/pci-0200_15b3.present: "true"
+  tolerations:
+    - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+  config:
+    periodicUpdateInterval: 60
+    configList:
+      - resourceName: spark_roce
+        rdmaHcaMax: 1000
+        selectors:
+          vendors: ["15b3"]
+          drivers: ["mlx5_core"]
+          linkTypes: ["ether"]

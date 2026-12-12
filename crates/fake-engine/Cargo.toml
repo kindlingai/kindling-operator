@@ -1,0 +1,17 @@
+[package]
+name = "kindling-fake-engine"
+description = "Fake tesserax for kindling-operator e2e; never shipped to users"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "fake-tesserax"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
