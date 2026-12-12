@@ -1,0 +1,500 @@
+//! The gateway's view of the cluster: the replicas it may route to and the API keys it accepts.
+//!
+//! Everything comes from three reflector stores (portal-managed `KindlingModel`s and two named
+//! Secrets), so a request never waits on the API server.
+
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
+
+use futures::future::BoxFuture;
+use k8s_openapi::api::core::v1::Secret;
+use kindling::{
+    proto::{ApiKeyEntry, DesiredSettings, HealthInstance, InstanceState, RouterSpec},
+    proxy::{RouteTable, Upstream},
+    recipe::validate_recipe,
+    supervisor::{DecodedApiKey, decode_api_keys},
+};
+use kindling_api::{KindlingModel, LABEL_DEPLOYMENT_ID, LABEL_OWNER, ModelStatus, OWNER_PORTAL};
+use kube::{ResourceExt, runtime::reflector::Store};
+use tokio::sync::watch;
+use tracing::{info, warn};
+
+/// JSON array of `{id, sha256}` under key `keys.json`; written by the operator from the portal.
+pub const GATEWAY_KEYS_SECRET: &str = "kindling-gateway-keys";
+/// Bearer the portal-managed model pods accept, under key `api-key`.
+pub const INTERNAL_KEY_SECRET: &str = "kindling-internal-key";
+const KEYS_FIELD: &str = "keys.json";
+const INTERNAL_KEY_FIELD: &str = "api-key";
+
+/// One replica of a routable model, keyed by its head rank.
+struct Replica {
+    model: String,
+    workload: String,
+    instance_id: String,
+    state: String,
+    endpoint: Option<String>,
+}
+
+#[derive(Default)]
+struct State {
+    /// Persistent per instance so least-in-flight balancing sees requests across calls.
+    in_flight: HashMap<String, Arc<AtomicUsize>>,
+    /// Model uid -> (generation, served name); parsing the recipe once per generation.
+    names: HashMap<String, (Option<i64>, String)>,
+    /// Raw `keys.json` -> decoded keys.
+    keys: Option<(String, Vec<DecodedApiKey>)>,
+}
+
+pub struct KubeRouteTable {
+    models: Store<KindlingModel>,
+    keys: Store<Secret>,
+    internal: Store<Secret>,
+    settings: watch::Sender<DesiredSettings>,
+    state: Mutex<State>,
+    synced: AtomicBool,
+    bound: AtomicBool,
+}
+
+impl KubeRouteTable {
+    pub fn new(models: Store<KindlingModel>, keys: Store<Secret>, internal: Store<Secret>) -> Self {
+        let settings = DesiredSettings {
+            bind: "0.0.0.0".into(),
+            port: crate::PROXY_PORT,
+            realtime: true,
+            playground: false,
+            ..Default::default()
+        };
+        Self {
+            models,
+            keys,
+            internal,
+            settings: watch::channel(settings).0,
+            state: Mutex::default(),
+            synced: AtomicBool::new(false),
+            bound: AtomicBool::new(false),
+        }
+    }
+
+    /// Called once all three stores have completed their first list.
+    pub fn mark_synced(&self) {
+        self.synced.store(true, Ordering::Relaxed);
+    }
+
+    /// The stores have synced and the proxy listener is bound.
+    pub fn ready(&self) -> bool {
+        self.synced.load(Ordering::Relaxed) && self.bound.load(Ordering::Relaxed)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Every replica of every legitimate portal-managed model that has a head instance id.
+    fn replicas(&self) -> Vec<Replica> {
+        let mut st = self.lock();
+        let mut names = HashMap::new();
+        let mut out = vec![];
+        for m in self.models.state() {
+            let Some(status) = routable(&m) else { continue };
+            let uid = m.uid().unwrap_or_default();
+            let generation = m.metadata.generation;
+            let model = match st.names.remove(&uid) {
+                Some((g, name)) if g == generation => name,
+                _ => served_name(&m),
+            };
+            let workload = serde_json::to_value(m.spec.workload)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            for r in &status.replicas {
+                let Some(instance_id) = r
+                    .ranks
+                    .iter()
+                    .find(|k| k.rank == 0)
+                    .and_then(|k| k.instance_id.clone())
+                else {
+                    continue;
+                };
+                out.push(Replica {
+                    model: model.clone(),
+                    workload: workload.clone(),
+                    instance_id,
+                    state: r.state.clone().unwrap_or_default(),
+                    endpoint: r.endpoint.clone(),
+                });
+            }
+            names.insert(uid, (generation, model));
+        }
+        st.names = names;
+        out
+    }
+
+    fn upstreams(&self) -> Vec<Upstream> {
+        let replicas = self.replicas();
+        let mut st = self.lock();
+        st.in_flight
+            .retain(|id, _| replicas.iter().any(|r| &r.instance_id == id));
+        let Some(bearer) = secret_value(&self.internal, INTERNAL_KEY_SECRET, INTERNAL_KEY_FIELD)
+        else {
+            return vec![];
+        };
+        let mut out = vec![];
+        for r in replicas {
+            // The status is written by the operator; still never dial anything but ip:port.
+            let Some(authority) = r
+                .endpoint
+                .filter(|e| r.state == "running" && e.parse::<SocketAddr>().is_ok())
+            else {
+                continue;
+            };
+            out.push(Upstream {
+                in_flight: Arc::clone(st.in_flight.entry(r.instance_id.clone()).or_default()),
+                instance_id: r.instance_id,
+                model_name: r.model,
+                workload: r.workload,
+                authority,
+                bearer: bearer.clone(),
+                model_card: None,
+                meter: true,
+            });
+        }
+        out
+    }
+
+    fn keys(&self) -> Vec<DecodedApiKey> {
+        let Some(raw) = secret_value(&self.keys, GATEWAY_KEYS_SECRET, KEYS_FIELD) else {
+            return vec![];
+        };
+        let mut st = self.lock();
+        if let Some((cached, keys)) = &st.keys
+            && *cached == raw
+        {
+            return keys.clone();
+        }
+        let keys = serde_json::from_str::<Vec<ApiKeyEntry>>(&raw)
+            .map(|entries| decode_api_keys(&entries))
+            .unwrap_or_else(|e| {
+                warn!("{GATEWAY_KEYS_SECRET}/{KEYS_FIELD} is not a key list: {e}");
+                vec![]
+            });
+        info!(keys = keys.len(), "loaded gateway API keys");
+        st.keys = Some((raw, keys.clone()));
+        keys
+    }
+}
+
+impl RouteTable for KubeRouteTable {
+    fn settings(&self) -> BoxFuture<'_, DesiredSettings> {
+        Box::pin(async { self.settings.borrow().clone() })
+    }
+
+    fn subscribe_settings(&self) -> watch::Receiver<DesiredSettings> {
+        self.settings.subscribe()
+    }
+
+    fn decoded_api_keys(&self) -> BoxFuture<'_, Vec<DecodedApiKey>> {
+        Box::pin(async { self.keys() })
+    }
+
+    fn endpoints(&self) -> BoxFuture<'_, Vec<Upstream>> {
+        Box::pin(async { self.upstreams() })
+    }
+
+    fn router(&self) -> BoxFuture<'_, Option<RouterSpec>> {
+        Box::pin(async { None })
+    }
+
+    fn health_instances(&self) -> BoxFuture<'_, Vec<HealthInstance>> {
+        Box::pin(async {
+            self.replicas()
+                .into_iter()
+                .map(|r| HealthInstance {
+                    model: r.model,
+                    state: serde_json::from_value(r.state.into()).unwrap_or(InstanceState::Pending),
+                })
+                .collect()
+        })
+    }
+
+    fn set_proxy_error(&self, err: Option<String>) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.bound.store(err.is_none(), Ordering::Relaxed);
+            match err {
+                Some(e) => warn!("proxy listener: {e}"),
+                None => info!("proxy listening"),
+            }
+        })
+    }
+}
+
+/// Status of a model the gateway may route to. A model qualifies only when it carries the
+/// portal's labels, authenticates with the internal key (the only credential the gateway
+/// holds), and the operator has not marked it as unknown to the portal or in conflict.
+fn routable(m: &KindlingModel) -> Option<&ModelStatus> {
+    let labels = m.labels();
+    let portal = labels.get(LABEL_OWNER).map(String::as_str) == Some(OWNER_PORTAL)
+        && labels.contains_key(LABEL_DEPLOYMENT_ID);
+    let internal_key = m
+        .spec
+        .api_key_secret_ref
+        .as_ref()
+        .is_some_and(|r| r.name == INTERNAL_KEY_SECRET);
+    let status = m.status.as_ref()?;
+    let blocked = status
+        .conditions
+        .iter()
+        .any(|c| matches!(c.r#type.as_str(), "NotInPortal" | "Conflict") && c.status == "True");
+    (portal && internal_key && !blocked).then_some(status)
+}
+
+/// Same precedence as the operator: spec, recipe `served_model_name`, recipe `name`, object name.
+fn served_name(m: &KindlingModel) -> String {
+    Some(m.spec.served_model_name.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let r = validate_recipe(&m.spec.recipe.toml).ok()?;
+            r.served_model_name.or(r.name)
+        })
+        .unwrap_or_else(|| m.name_any())
+}
+
+fn secret_value(store: &Store<Secret>, name: &str, key: &str) -> Option<String> {
+    let secret = store.state().into_iter().find(|s| s.name_any() == name)?;
+    let bytes = &secret.data.as_ref()?.get(key)?.0;
+    let value = String::from_utf8_lossy(bytes).trim().to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k8s_openapi::ByteString;
+    use kube::runtime::{reflector, watcher::Event};
+    use serde_json::{Value, json};
+
+    const RECIPE: &str = "name = \"demo\"\n[weights]\nhf = \"kindlingai/demo@0123456789abcdef0123456789abcdef01234567\"\n";
+
+    fn model(name: &str, patch: Value) -> KindlingModel {
+        let mut v = json!({
+            "apiVersion": "kindlingai.dev/v1alpha1", "kind": "KindlingModel",
+            "metadata": {"name": name, "uid": format!("uid-{name}"), "generation": 1,
+                "labels": {LABEL_OWNER: "portal", LABEL_DEPLOYMENT_ID: "d1"}},
+            "spec": {"recipe": {"toml": RECIPE}, "placement": {"mode": "Auto"},
+                "apiKeySecretRef": {"name": INTERNAL_KEY_SECRET, "key": "api-key"}},
+            "status": {"replicas": [{"index": 0, "state": "running", "endpoint": "10.0.0.5:8080",
+                "ranks": [{"rank": 0, "instanceId": format!("{name}-i0")}]}]},
+        });
+        merge(&mut v, patch);
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn merge(into: &mut Value, patch: Value) {
+        match (into, patch) {
+            (Value::Object(a), Value::Object(b)) => {
+                for (k, v) in b {
+                    if v.is_null() {
+                        a.remove(&k);
+                    } else {
+                        merge(a.entry(k).or_insert(Value::Null), v);
+                    }
+                }
+            }
+            (a, b) => *a = b,
+        }
+    }
+
+    fn secret(name: &str, key: &str, value: &str) -> Secret {
+        Secret {
+            metadata: kube::api::ObjectMeta {
+                name: Some(name.into()),
+                ..Default::default()
+            },
+            data: Some([(key.to_string(), ByteString(value.as_bytes().to_vec()))].into()),
+            ..Default::default()
+        }
+    }
+
+    fn fill<K>(objs: Vec<K>) -> Store<K>
+    where
+        K: kube::Resource + Clone + 'static,
+        K::DynamicType: Default + Eq + std::hash::Hash + Clone,
+    {
+        let (store, mut w) = reflector::store::<K>();
+        w.apply_watcher_event(&Event::Init);
+        for o in objs {
+            w.apply_watcher_event(&Event::InitApply(o));
+        }
+        w.apply_watcher_event(&Event::InitDone);
+        store
+    }
+
+    fn table(models: Vec<KindlingModel>) -> KubeRouteTable {
+        KubeRouteTable::new(
+            fill(models),
+            fill(vec![secret(
+                GATEWAY_KEYS_SECRET,
+                KEYS_FIELD,
+                r#"[{"id":"key_a","sha256":"00000000000000000000000000000000000000000000000000000000000000ff"},{"id":"bad","sha256":"zz"}]"#,
+            )]),
+            fill(vec![secret(
+                INTERNAL_KEY_SECRET,
+                INTERNAL_KEY_FIELD,
+                "internal\n",
+            )]),
+        )
+    }
+
+    #[tokio::test]
+    async fn routes_running_head_of_portal_models() {
+        let t = table(vec![model(
+            "a",
+            json!({"status": {"replicas": [
+                {"index": 0, "state": "running", "endpoint": "10.0.0.5:8080",
+                 "ranks": [{"rank": 1, "instanceId": "follower"}, {"rank": 0, "instanceId": "head0"}]},
+                {"index": 1, "state": "loading", "endpoint": "10.0.0.6:8080",
+                 "ranks": [{"rank": 0, "instanceId": "head1"}]},
+                {"index": 2, "state": "running", "endpoint": "10.0.0.7:8080", "ranks": []},
+            ]}}),
+        )]);
+        let up = t.endpoints().await;
+        assert_eq!(up.len(), 1);
+        let u = &up[0];
+        assert_eq!(
+            (
+                u.instance_id.as_str(),
+                u.model_name.as_str(),
+                u.workload.as_str()
+            ),
+            ("head0", "demo", "llm")
+        );
+        assert_eq!(
+            (u.authority.as_str(), u.bearer.as_str()),
+            ("10.0.0.5:8080", "internal")
+        );
+        assert!(u.meter);
+        // /health sees every replica with a head, whatever its state.
+        let health = t.health_instances().await;
+        assert_eq!(health.len(), 2);
+        assert!(health.iter().any(|h| h.state == InstanceState::Loading));
+    }
+
+    #[tokio::test]
+    async fn skips_models_that_are_not_legitimate_portal_deployments() {
+        let t = table(vec![
+            model(
+                "handwritten",
+                json!({"metadata": {"labels": {LABEL_OWNER: null, LABEL_DEPLOYMENT_ID: null}}}),
+            ),
+            model(
+                "no-id",
+                json!({"metadata": {"labels": {LABEL_DEPLOYMENT_ID: null}}}),
+            ),
+            model(
+                "other-key",
+                json!({"spec": {"apiKeySecretRef": {"name": "elsewhere"}}}),
+            ),
+            model("no-key", json!({"spec": {"apiKeySecretRef": null}})),
+            model(
+                "not-in-portal",
+                json!({"status": {"conditions": [
+                {"type": "NotInPortal", "status": "True"}]}}),
+            ),
+            model(
+                "conflict",
+                json!({"status": {"conditions": [{"type": "Conflict", "status": "True"}]}}),
+            ),
+            model(
+                "bad-endpoint",
+                json!({"status": {"replicas": [{"state": "running",
+                "endpoint": "evil.example:80", "ranks": [{"rank": 0, "instanceId": "x"}]}]}}),
+            ),
+            model(
+                "ok",
+                json!({"status": {"conditions": [{"type": "Conflict", "status": "False"}]}}),
+            ),
+        ]);
+        let names: Vec<_> = t
+            .endpoints()
+            .await
+            .into_iter()
+            .map(|u| u.instance_id)
+            .collect();
+        assert_eq!(names, ["ok-i0"]);
+    }
+
+    #[tokio::test]
+    async fn no_internal_key_means_no_endpoints() {
+        let t = KubeRouteTable::new(
+            fill(vec![model("a", json!({}))]),
+            fill(vec![]),
+            fill(vec![]),
+        );
+        assert!(t.endpoints().await.is_empty());
+        assert!(t.decoded_api_keys().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn served_name_follows_spec_then_recipe_then_object() {
+        let t = table(vec![
+            model("spec", json!({"spec": {"servedModelName": "chosen"}})),
+            model(
+                "bare",
+                json!({"spec": {"recipe": {"toml": "[weights]\nhf = \"kindlingai/demo@0123456789abcdef0123456789abcdef01234567\"\n"}}}),
+            ),
+        ]);
+        let mut names: Vec<_> = t
+            .endpoints()
+            .await
+            .into_iter()
+            .map(|u| u.model_name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["bare", "chosen"]);
+    }
+
+    #[tokio::test]
+    async fn in_flight_counters_persist_and_drop_with_the_replica() {
+        let (store, mut w) = reflector::store::<KindlingModel>();
+        w.apply_watcher_event(&Event::Apply(model("a", json!({}))));
+        let t = KubeRouteTable::new(
+            store,
+            fill(vec![]),
+            fill(vec![secret(INTERNAL_KEY_SECRET, INTERNAL_KEY_FIELD, "k")]),
+        );
+        let first = t.endpoints().await.remove(0);
+        first.in_flight.fetch_add(3, Ordering::SeqCst);
+        assert_eq!(t.endpoints().await[0].in_flight.load(Ordering::SeqCst), 3);
+        w.apply_watcher_event(&Event::Delete(model("a", json!({}))));
+        assert!(t.endpoints().await.is_empty());
+        assert!(t.lock().in_flight.is_empty());
+    }
+
+    #[tokio::test]
+    async fn keys_decode_and_skip_malformed_entries() {
+        let t = table(vec![]);
+        let keys = t.decoded_api_keys().await;
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].id, "key_a");
+        assert_eq!(keys[0].sha256[31], 0xff);
+        // The cached copy answers the second call.
+        assert_eq!(t.decoded_api_keys().await, keys);
+    }
+
+    #[tokio::test]
+    async fn ready_needs_sync_and_bound_listener() {
+        let t = table(vec![]);
+        assert!(!t.ready());
+        t.mark_synced();
+        assert!(!t.ready());
+        t.set_proxy_error(None).await;
+        assert!(t.ready());
+        t.set_proxy_error(Some("port_in_use".into())).await;
+        assert!(!t.ready());
+    }
+}
