@@ -45,6 +45,8 @@ const ADMIN_PORT: u16 = 9090;
 const DRAIN_DELAY: Duration = Duration::from_secs(5);
 /// Then wait this long for in-flight requests (streams included) before exiting.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(40);
+// Keep 9090 alive for one 10s sync plus reconciliation overhead, within the pod's 60s grace.
+const FINAL_SCRAPE: Duration = Duration::from_secs(14);
 
 struct Admin {
     route: Arc<KubeRouteTable>,
@@ -210,6 +212,7 @@ async fn main() -> Result<()> {
         }
     })
     .await;
+    tokio::time::sleep(FINAL_SCRAPE).await;
     Ok(())
 }
 

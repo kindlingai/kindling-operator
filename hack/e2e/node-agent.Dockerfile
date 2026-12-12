@@ -4,7 +4,7 @@ ARG FAKE_ENGINE_IMAGE
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY . .
-RUN cargo build --locked --release --bin kindling-node-agent
+RUN cargo build --locked --release -p kindling-node-agent --features kind-e2e
 
 FROM ${FAKE_ENGINE_IMAGE}
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*

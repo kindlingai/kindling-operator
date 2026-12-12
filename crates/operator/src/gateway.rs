@@ -42,7 +42,7 @@ fn deployment(spec: &Value, ns: &str) -> Value {
         .unwrap_or(2);
     let mut pod = json!({
         "serviceAccountName": NAME,
-        // Drain: 5 s unready + up to 40 s for streams in flight (see the gateway's main).
+        // Drain: 5 s unready + up to 40 s for streams + 14 s for the final usage scrape.
         "terminationGracePeriodSeconds": 60,
         "securityContext": {"runAsNonRoot": true, "seccompProfile": {"type": "RuntimeDefault"}},
         "affinity": {"podAntiAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{

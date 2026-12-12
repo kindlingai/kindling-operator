@@ -7,10 +7,10 @@ use kindling::donate::{
     DonateGate, DonateIdle, DonateSupervisorSnapshot, DonateSupervisorView, DonateTimings,
     GateSpec, SystemDonateClock,
 };
-use kindling::gpu::OwnPidGpuProbe;
-use kindling::guard::SysinfoMemoryReader;
 use kindling::machine::MachineProbe;
 use kindling::proto::default_headroom_bytes;
+#[cfg(not(feature = "kind-e2e"))]
+use kindling::{gpu::OwnPidGpuProbe, guard::SysinfoMemoryReader};
 use kube::api::{Api, DynamicObject};
 use serde_json::{Value, json};
 use std::future::Future;
@@ -64,9 +64,31 @@ impl DonateIdle for AlwaysIdle {
 }
 
 /// The agent sees the host PID namespace: a compute process is ours when its binary is one of these.
+#[cfg(not(feature = "kind-e2e"))]
 fn is_own(pid: u32) -> bool {
     std::fs::read_link(format!("/proc/{pid}/exe"))
         .is_ok_and(|p| p.ends_with("tesserax") || p.ends_with("exlr8enc"))
+}
+
+// Only the kind test image has simulated hardware. Run the real gate, including its duty cycle.
+#[cfg(feature = "kind-e2e")]
+struct FakeDevice;
+
+#[cfg(feature = "kind-e2e")]
+impl kindling::guard::MemoryReader for FakeDevice {
+    fn host_available_bytes(&self) -> u64 {
+        128 << 30
+    }
+}
+
+#[cfg(feature = "kind-e2e")]
+impl kindling::gpu::GpuProbe for FakeDevice {
+    fn utilization<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<u8>> + Send + 'a>> {
+        Box::pin(async { Some(0) })
+    }
 }
 
 fn allocated_of(node: &DynamicObject) -> u64 {
@@ -102,8 +124,14 @@ pub async fn run(
         probe,
         Arc::new(view),
         Arc::new(AlwaysIdle),
+        #[cfg(not(feature = "kind-e2e"))]
         Arc::new(OwnPidGpuProbe::new(is_own)),
+        #[cfg(not(feature = "kind-e2e"))]
         Arc::new(SysinfoMemoryReader),
+        #[cfg(feature = "kind-e2e")]
+        Arc::new(FakeDevice),
+        #[cfg(feature = "kind-e2e")]
+        Arc::new(FakeDevice),
         Arc::new(SystemDonateClock),
         timings,
     );
