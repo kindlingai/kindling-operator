@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.2](https://github.com/kindlingai/kindling-operator/compare/v0.2.1...v0.2.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **chart:** package Artifact Hub metadata and installation instructions ([#7](https://github.com/kindlingai/kindling-operator/issues/7)) ([8b46bc7](https://github.com/kindlingai/kindling-operator/commit/8b46bc7c56295c25747ffe3fefb6a92c0ac35871))
+* resume donation after a successful GPU check ([#8](https://github.com/kindlingai/kindling-operator/issues/8)) ([bd1a12f](https://github.com/kindlingai/kindling-operator/commit/bd1a12f3d11fa110d920724d3e764dc9c78d34a9))
+
 ## [0.2.1](https://github.com/kindlingai/kindling-operator/compare/v0.2.0...v0.2.1) (2026-12-12)
 
 
