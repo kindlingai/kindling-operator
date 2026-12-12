@@ -1,5 +1,7 @@
 # kindling-operator
 
+[![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/kindling-operator)](https://artifacthub.io/packages/search?repo=kindling-operator)
+
 A Kubernetes operator and Helm chart that run [Kindling](https://github.com/kindlingai/cli) on a cluster: model-loader on every GPU node, a mentat mesh for multi-box runs, Tessera model pods, and a node agent that reports each box's hardware and free memory. One chart replaces per-box manifests.
 
 Licensed AGPL-3.0-only (see [LICENSE](LICENSE)).
