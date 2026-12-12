@@ -39,6 +39,67 @@ fn entry(s: &Value, id: &str) -> Option<(Key, Value)> {
         json!({"name":n,"revision":revision,"source":source,"segment_sizes":sizes}),
     ))
 }
+/// Weights a model needs. An explicit `spec.profile` narrows `all` (every profile's pins) to the
+/// pins the recipe resolves to for that profile: its `hf`, else the base `hf`, and the base
+/// `extra` entries overlaid per key by the profile's. Without one, any profile may be picked at
+/// start, so `all` stays.
+fn needed_pins(model: &Value, all: Vec<(String, String)>) -> Vec<(String, String)> {
+    let Some(profile) = model["spec"]["profile"].as_str().filter(|p| !p.is_empty()) else {
+        return all;
+    };
+    let Some(recipe) = model["spec"]["recipe"]["toml"]
+        .as_str()
+        .and_then(|t| t.parse::<toml::Table>().ok())
+    else {
+        return all;
+    };
+    let base = recipe.get("weights");
+    let over = recipe
+        .get("profile")
+        .and_then(|p| p.get(profile))
+        .and_then(|p| p.get("weights"));
+    let mut specs: Vec<&str> = [over, base]
+        .into_iter()
+        .flatten()
+        .find_map(|w| w.get("hf")?.as_str())
+        .into_iter()
+        .collect();
+    let mut extra = BTreeMap::new();
+    for w in [base, over].into_iter().flatten() {
+        for (k, v) in w
+            .get("extra")
+            .and_then(|e| e.as_table())
+            .into_iter()
+            .flatten()
+        {
+            extra.insert(k.as_str(), v.as_str().unwrap_or_default());
+        }
+    }
+    specs.extend(extra.into_values());
+    let mut pins: Vec<(String, String)> = Vec::new();
+    for spec in specs {
+        if let Some((repo, rev)) = kindling::recipe::parse_pinned_hf_parts(spec) {
+            let pin = (repo.to_string(), rev.to_string());
+            if !pins.contains(&pin) {
+                pins.push(pin);
+            }
+        }
+    }
+    pins
+}
+
+fn model_entries(model: &Value, all: Vec<(String, String)>) -> Vec<(Key, Value)> {
+    needed_pins(model, all)
+        .into_iter()
+        .filter_map(|(repo, rev)| {
+            entry(
+                &json!({"source":{"huggingFace":{"repo":repo}},"revision":rev}),
+                name(model),
+            )
+        })
+        .collect()
+}
+
 fn status_for(node: &str, loader: Option<&Value>, key: &Key) -> Value {
     let model = loader
         .and_then(|s| {
@@ -72,16 +133,7 @@ pub async fn sync(
             let Ok(recipe) = models::validate(obj, cluster, nodes, desired) else {
                 continue;
             };
-            let entries: Vec<_> = recipe
-                .pinned_repos
-                .into_iter()
-                .filter_map(|(repo, rev)| {
-                    entry(
-                        &json!({"source":{"huggingFace":{"repo":repo}},"revision":rev}),
-                        name(obj),
-                    )
-                })
-                .collect();
+            let entries = model_entries(obj, recipe.pinned_repos);
             if entries.iter().any(|(k, e)| {
                 sources
                     .get(k)
@@ -179,6 +231,45 @@ pub async fn sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kindling::recipe::validate_recipe;
+    #[test]
+    fn explicit_profile_narrows_the_download_set() {
+        let pin = |c: char| format!("org/{c}@{}", c.to_string().repeat(40));
+        let recipe = format!(
+            "name = \"m\"\n[weights]\nhf = \"{a}\"\n[weights.extra]\ndraft = \"{b}\"\nclip = \"{c}\"\n\
+             [profile.big.weights]\nhf = \"{d}\"\n\
+             [profile.fast.weights.extra]\ndraft = \"{e}\"\n\
+             [profile.plain.serve]\nslots = 2\n",
+            a = pin('a'),
+            b = pin('b'),
+            c = pin('c'),
+            d = pin('d'),
+            e = pin('e')
+        );
+        let cluster = json!({"metadata":{"uid":"c"},"spec":{}});
+        let repos = |profile: Value| {
+            let model = json!({"metadata":{"name":"m"},"spec":{"recipe":{"toml":recipe},
+                "profile":profile,"placement":{"nodes":[["a"]]}}});
+            let nodes = [json!({"metadata":{"name":"a"}})];
+            let all = validate_recipe(&recipe).unwrap().pinned_repos;
+            assert!(crate::models::validate(&model, &cluster, &nodes, &Value::Null).is_ok());
+            let mut r: Vec<_> = model_entries(&model, all)
+                .into_iter()
+                .map(|((n, _), _)| n.chars().last().unwrap())
+                .collect();
+            r.sort();
+            r.into_iter().collect::<String>()
+        };
+        // No explicit profile: tesserax may pick any, so every profile's weights stay.
+        assert_eq!(repos(json!(null)), "abcde");
+        assert_eq!(repos(json!("")), "abcde");
+        // Base weights with the profile's `hf` replacing the base one.
+        assert_eq!(repos(json!("big")), "bcd");
+        // The profile's `extra` entry replaces the base entry of the same key.
+        assert_eq!(repos(json!("fast")), "ace");
+        assert_eq!(repos(json!("plain")), "abc");
+    }
+
     #[test]
     fn pinned_name_and_progress() {
         let (key, m) = entry(

@@ -59,7 +59,8 @@ See [model-store.md](model-store.md). Spec: `source` (exactly one of `huggingFac
 | `recipe.toml` | required | A Tessera recipe, validated by `kindling::recipe::validate_recipe`; its `[weights]` must pin a commit. |
 | `workload` | `llm` | `llm`, `embed`, `image`, `transcribe`, `diarize`, `speech`. |
 | `servedModelName` | recipe's | Else the recipe's `served_model_name`, its `name`, or the object name. |
-| `knobs` | | `maxModelLen`, `slots`, `kvCacheTokens`. |
+| `knobs` | | `maxModelLen`, `slots`, `kvCacheTokens`, `defaultReasoningEffort` (passed as `--default-reasoning-effort`; tesserax checks it against the model's chat template). |
+| `profile` | none | A `[profile.<name>]` of the recipe, passed as `--profile` ahead of `serve`. Absent lets tesserax pick. The recipe must define it. |
 | `memoryBytes` | none | Memory budget for placement; required with `Auto`. Also sets pod memory requests and limits on unified-memory nodes. |
 | `replicas` | `1` | |
 | `ranks` | `1` | Greater than 1: each replica spans this many nodes (at most 16) over mentat. |
@@ -80,7 +81,7 @@ A model that fails validation gets `Ready=False` and creates nothing. Reasons:
 
 | Reason | Cause |
 |---|---|
-| `invalid_recipe` | Bad recipe, knobs or workload; `Manual` node lists not matching `replicas` x `ranks` or repeating a node; a named node that is not a joined `KindlingNode`; `ranks > 1` with mentat disabled; `ranks > 16`; ring outside 2 to 4 ranks; `Auto` without `memoryBytes`. |
+| `invalid_recipe` | Bad recipe, knobs, profile or workload; `Manual` node lists not matching `replicas` x `ranks` or repeating a node; a named node that is not a joined `KindlingNode`; `ranks > 1` with mentat disabled; `ranks > 16`; ring outside 2 to 4 ranks; `Auto` without `memoryBytes`. |
 | `placement_requires_portal` | `Auto` on an object the portal does not own. |
 | `name_conflict` | Two models with one served name placed on one node. |
 | `catalog_conflict` | The recipe pins a (name, revision) another object sources differently. |

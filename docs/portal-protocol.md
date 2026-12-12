@@ -53,7 +53,7 @@ or, when `applied_generation != generation`:
    "mentat_secret": "<64 hex>",
    "deployments": [{"deployment_id": "…", "name": "qwen4", "start_seq": 1, "catalog_id": "…", "revision": 1,
                     "workload": "llm", "gated": false, "recipe_toml": "…", "budget_bytes": 0, "disk_bytes": 0,
-                    "min_tesserax": "0.7.2", "knobs": {}, "replicas": 2, "ranks": 1, "requires_rdma": false,
+                    "min_tesserax": "0.7.2", "profile": null, "knobs": {}, "replicas": 2, "ranks": 1, "requires_rdma": false,
                     "match": {"backend": "cuda", "device_match": "", "arch_match": "",
                               "min_memory_bytes": null, "max_memory_bytes": null}}],
    "donate": null, "contributions": []}}
@@ -69,7 +69,7 @@ The operator writes `{generation, desired}` to Secret `kindling-portal-state` fi
 
 | Desired | Becomes |
 |---|---|
-| each `deployments[]` entry | a `KindlingModel` named `name`, labels `kindlingai.dev/managed-by: portal` and `kindlingai.dev/deployment-id`, annotation `kindlingai.dev/match` (the `match` JSON); `recipe.toml`, `workload`, `knobs`, `memoryBytes = budget_bytes`, `replicas`, `ranks`, `startSeq` and `placement.mode: Auto`; `apiKeySecretRef` to Secret `kindling-internal-key` (32 random bytes, generated once) |
+| each `deployments[]` entry | a `KindlingModel` named `name`, labels `kindlingai.dev/managed-by: portal` and `kindlingai.dev/deployment-id`, annotation `kindlingai.dev/match` (the `match` JSON); `recipe.toml`, `workload`, `profile` (when set), `knobs` (including `default_reasoning_effort`), `memoryBytes = budget_bytes`, `replicas`, `ranks`, `startSeq` and `placement.mode: Auto`; `apiKeySecretRef` to Secret `kindling-internal-key` (32 random bytes, generated once) |
 | a portal-managed model absent from `deployments[]` | deleted |
 | a model with the portal labels whose id is not in `deployments[]` | not reconciled; condition `NotInPortal` |
 | `keys` | Secret `kindling-gateway-keys` (JSON array of `{id, sha256}`), read by the gateways |

@@ -77,6 +77,14 @@ fn invalid(msg: impl Into<String>) -> Reject {
     ("invalid_recipe", msg.into())
 }
 
+/// `^[A-Za-z0-9][A-Za-z0-9._-]{0,max-1}$`: safe as one argv word that cannot read as a flag.
+fn safe_token(v: &str, max: usize) -> bool {
+    v.len() <= max
+        && v.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Auto placement needs a portal-managed model whose deployment the portal still wants.
 fn authorize(model: &Value, cluster: &Value, desired: &Value) -> Result<(), Reject> {
     if label(model, LABEL_OWNER) != Some(OWNER_PORTAL) {
@@ -119,6 +127,26 @@ fn check(
         served_model_name: s(model, "/spec/servedModelName").map(String::from),
     })
     .map_err(|e| invalid(e.message))?;
+    if let Some(e) = s(model, "/spec/knobs/defaultReasoningEffort")
+        && !safe_token(e, 32)
+    {
+        return Err(invalid(
+            "`defaultReasoningEffort` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`",
+        ));
+    }
+    if let Some(p) = s(model, "/spec/profile") {
+        if !safe_token(p, 64) {
+            return Err(invalid(
+                "`profile` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`",
+            ));
+        }
+        let defined = s(model, "/spec/recipe/toml")
+            .and_then(|t| t.parse::<toml::Table>().ok())
+            .is_some_and(|t| t.get("profile").and_then(|v| v.get(p)).is_some());
+        if !defined {
+            return Err(invalid(format!("recipe has no profile `{p}`")));
+        }
+    }
     if let Some(w) = s(model, "/spec/workload")
         && !WORKLOADS.contains(&w)
     {
@@ -1282,6 +1310,16 @@ mod tests {
     }
 
     #[test]
+    fn recipes_with_the_p0_serve_keys_and_draft_validate() {
+        let recipe = format!(
+            "{RECIPE}[serve]\nattic = true\nreads = \"direct\"\nread_threads = 4\nkv_store = \"ram:,size=8G\"\n\
+             [draft.lower]\nshape = []\n[config.\"draft/config.json\"]\nfile = \"dense/exlr8-vocab.safetensors\"\n"
+        );
+        let m = model(json!({"recipe": {"toml": recipe}}));
+        assert_eq!(validate(&m, &cluster(), &nodes(), &Value::Null).err(), None);
+    }
+
+    #[test]
     fn validation_reasons() {
         let (c, ns) = (cluster(), nodes());
         let v = |m: &Value, d: &Value| validate(m, &c, &ns, d).err();
@@ -1295,6 +1333,29 @@ mod tests {
         );
         assert_eq!(
             v(&model(json!({"replicas": 2})), &Value::Null),
+            Some("invalid_recipe")
+        );
+        let profiled = format!("{RECIPE}[profile.long.serve]\nmax_model_len = 131072\n");
+        let with = |profile: Value, effort: Value| {
+            model(json!({"recipe": {"toml": profiled}, "profile": profile,
+                "knobs": {"defaultReasoningEffort": effort}}))
+        };
+        assert_eq!(v(&with(json!("long"), json!("high")), &Value::Null), None);
+        assert_eq!(v(&with(json!(null), json!(null)), &Value::Null), None);
+        for (profile, effort) in [
+            (json!("missing"), json!(null)),
+            (json!("--serve"), json!(null)),
+            (json!("long"), json!("--high")),
+            (json!("long"), json!("a b")),
+        ] {
+            assert_eq!(
+                v(&with(profile, effort), &Value::Null),
+                Some("invalid_recipe")
+            );
+        }
+        // No `[profile.*]` tables: a pinned profile cannot apply.
+        assert_eq!(
+            v(&model(json!({"profile": "long"})), &Value::Null),
             Some("invalid_recipe")
         );
         assert_eq!(
