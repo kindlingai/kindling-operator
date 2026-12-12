@@ -122,16 +122,34 @@ impl Context {
         obj["metadata"]["labels"][LABEL_MANAGED_BY] = json!(MANAGER_OPERATOR);
         obj["metadata"]["ownerReferences"] = json!([{"controller":true,"uid":owner["metadata"]["uid"],"apiVersion":owner["apiVersion"],"kind":owner["kind"],"name":name(owner)}]);
         let id = name(&obj);
-        let Some(prev) = self.get(&kind, id).await? else {
+        let params = PostParams {
+            field_manager: Some(MANAGER_OPERATOR.into()),
+            ..Default::default()
+        };
+        let Some(mut prev) = self.get(&kind, id).await? else {
             // Create atomically; SSA by name alone could adopt an unrelated object during a race.
-            let params = PostParams {
-                field_manager: Some(MANAGER_OPERATOR.into()),
-                ..Default::default()
-            };
             api.create(&params, &serde_json::from_value(obj)?).await?;
             return Ok(());
         };
         ensure!(owned(&prev, owner), "refusing to adopt {kind}/{id}");
+        // Create owns fields as Update, so later SSA omissions can't prune them (e.g.
+        // donate-only mounts). Replace fully rendered specs with the observed resourceVersion.
+        if matches!(kind.as_str(), "Deployment" | "DaemonSet" | "KindlingModel") {
+            prev["spec"] = obj["spec"].take();
+            for key in ["labels", "annotations"] {
+                if let Some(fields) = prev["metadata"][key].as_object_mut() {
+                    fields.retain(|k, _| !k.starts_with("kindlingai.dev/"));
+                }
+                if let Some(fields) = obj["metadata"][key].as_object_mut() {
+                    for (k, v) in fields {
+                        prev["metadata"][key][k] = v.take();
+                    }
+                }
+            }
+            api.replace(name(&obj), &params, &serde_json::from_value(prev)?)
+                .await?;
+            return Ok(());
+        }
         obj["metadata"]["uid"] = prev["metadata"]["uid"].clone();
         api.patch(
             name(&obj),
