@@ -26,11 +26,15 @@ How a linked operator talks to the Kindling portal. This is the contract for 0.2
  "replicas": [{"deployment_id": "…", "replica": 0, "start_seq": 1, "state": "running", "reason": null,
                "ranks": [{"rank": 0, "node": "spark-4", "instance_id": "abc123def456", "state": "running",
                           "progress": null, "resident_bytes": 0, "load_seconds": 12.3}]}],
+ "manual_models": [{"name": "embeddings", "workload": "embed", "replicas": 1, "memory_bytes": null,
+                    "ranks": [{"node": "spark-4", "replica": 0, "rank": 0, "state": "running",
+                               "resident_bytes": null}]}],
  "buckets": []}
 ```
 
 - `nodes` comes from `KindlingNode`: `machine` is `status.inventory`, `live` is `status.live` (`null` when the agent has no recent figures), `net` is `status.net`, in the shapes of the portal's agent protocol (`MachineInventory`, `LiveTelemetry`, `NetInventory`). `encoder` is `null` or the node's encoder state.
 - `replicas` comes from the status of portal-managed `KindlingModel` objects. `instance_id` is the stable 12-character id of each (replica, rank).
+- `manual_models` is optional. The operator sends it only when `cluster.portal.reportManualModels` is `true`, and the portal replaces what it held for the cluster with each array it receives. A sync without the field clears it. It lists hand-written `KindlingModel`s as `name` (the resource name), `workload`, `replicas` (the desired count, 0 included), `memory_bytes` (per-rank `spec.memoryBytes`, `null` when unset) and `ranks`. Each rank has `node`, `replica`, `rank`, `state` (the rank state, else the replica state, else `pending`) and `resident_bytes` (`null` when the engine has not reported a figure). Ranks come from `status`, or from `spec.placement.nodes` before the first status, for replica indexes below `replicas`. Portal-managed, `placement.mode: Auto` and deleting models are left out. The field carries no recipes, arguments, environment, secrets or logs. These models stay under their owner's control: they are not part of desired state, placement accounting, instances or gateway routing.
 - `buckets` are usage buckets (requests, tokens, busy time) merged from gateways; see Usage.
 
 Response:
@@ -71,7 +75,7 @@ The operator writes `{generation, desired}` to Secret `kindling-portal-state` fi
 | `keys` | Secret `kindling-gateway-keys` (JSON array of `{id, sha256}`), read by the gateways |
 | `mentat_secret` | Secret `kindling-mentat`, unless `cluster.mentat.secretRef` is set |
 
-Hand-written `KindlingModel`s are never touched. Nodes appear in the portal as machines keyed by (cluster, node); a node missing from a sync is revoked there.
+Hand-written `KindlingModel`s are never touched, and are reported only with `reportManualModels`. Nodes appear in the portal as machines keyed by (cluster, node); a node missing from a sync is revoked there.
 
 ## Placement
 

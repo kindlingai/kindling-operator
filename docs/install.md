@@ -16,7 +16,7 @@ Pick the release namespace once: every object the operator creates lives there (
 | Automatic placement, replica balancing, failover re-placement | no | yes |
 | Gateway, API keys, usage, catalog, donate, contributions | no | yes |
 
-Offline mode needs no account and makes no outbound calls beyond what model-loader does to fetch weights. Portal mode is described in [portal-protocol.md](portal-protocol.md); which release ships which part is in [releases.md](releases.md). A cluster can start offline and be linked later by setting `cluster.portal`; hand-written models keep working with the offline limits (pinned by hand, own Service, not routed by the gateway, not metered, not reported).
+Offline mode needs no account and makes no outbound calls beyond what model-loader does to fetch weights. Portal mode is described in [portal-protocol.md](portal-protocol.md); which release ships which part is in [releases.md](releases.md). A cluster can start offline and be linked later by setting `cluster.portal`; hand-written models keep working with the offline limits (pinned by hand, own Service, not routed by the gateway, not metered, not reported unless `portal.reportManualModels` is set).
 
 ## Offline
 
@@ -81,6 +81,8 @@ cluster:
 ```
 
 Deployments are then created in the portal; the operator receives them as portal-managed `KindlingModel` objects (label `kindlingai.dev/managed-by: portal`) with `placement.mode: Auto`. Do not edit those objects; the portal owns them.
+
+Models you wrote by hand stay private by default. Set `portal.reportManualModels: true` to list them in the portal as read-only entries. The operator sends only each model's name, workload, desired replica count (including 0), memory budget, and the node, state and resident bytes of each rank. Recipes, arguments, environment, secrets and logs are never sent. The portal does not manage these models, count them in its placement or route traffic to them. Setting the field back to `false` stops the reports, and the portal drops what it held.
 
 ## Image pull secrets
 

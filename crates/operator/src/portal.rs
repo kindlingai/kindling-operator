@@ -327,7 +327,7 @@ impl Portal {
                 }
             },
         };
-        let body = json!({
+        let mut body = json!({
             "operator_version": env!("CARGO_PKG_VERSION"),
             "kube_version": kube_version,
             "applied_generation": self.applied,
@@ -336,6 +336,10 @@ impl Portal {
             "replicas": replicas_report(cluster, models, &self.desired),
             "buckets": serde_json::to_value(buckets.as_deref().unwrap_or_default())?,
         });
+        // Absent when not opted in: the portal then drops what it had.
+        if cluster["spec"]["portal"]["reportManualModels"] == true {
+            body["manual_models"] = json!(manual_models_report(models));
+        }
         Ok(
             match post(
                 &ctx.http,
@@ -663,6 +667,61 @@ fn replicas_report(cluster: &Value, models: &[Value], desired: &Value) -> Vec<Va
         }
     }
     out
+}
+
+/// Hand-written models for the portal's read-only view: never portal-labelled, `Auto` or deleting
+/// ones. Ranks come from the status, or from `spec.placement.nodes` before the first status
+/// (the same sources the placement charges). A resident figure of 0 means not measured.
+fn manual_models_report(models: &[Value]) -> Vec<Value> {
+    models
+        .iter()
+        .filter(|m| {
+            label(m, LABEL_OWNER) != Some(OWNER_PORTAL)
+                && m["spec"]["placement"]["mode"].as_str() != Some("Auto")
+                && m["metadata"]["deletionTimestamp"].is_null()
+        })
+        .map(|m| {
+            let replicas = m["spec"]["replicas"].as_u64().unwrap_or(1);
+            let mut ranks = vec![];
+            let pinned = array(&m["spec"]["placement"]["nodes"]);
+            let mut entries = std::collections::BTreeMap::new();
+            for (i, _) in pinned.iter().enumerate().take(replicas as usize) {
+                entries.insert(i as u64, None);
+            }
+            for r in array(&m["status"]["replicas"]) {
+                if let Some(i) = r["index"].as_u64().filter(|i| *i < replicas) {
+                    entries.insert(i, Some(r));
+                }
+            }
+            for (replica, entry) in entries {
+                let state = entry.and_then(|e| e["state"].as_str()).unwrap_or("pending");
+                let status = entry.map_or(&[][..], |e| array(&e["ranks"]));
+                if status.iter().any(|k| k["node"].is_string()) {
+                    ranks.extend(status.iter().filter(|k| k["node"].is_string()).map(|k| {
+                        json!({"node": k["node"], "replica": replica,
+                            "rank": k["rank"].as_u64().unwrap_or_default(),
+                            "state": k["state"].as_str().unwrap_or(state),
+                            "resident_bytes": k["residentBytes"].as_u64().filter(|b| *b > 0)})
+                    }));
+                } else {
+                    let nodes = &m["spec"]["placement"]["nodes"][replica as usize];
+                    ranks.extend(array(nodes).iter().enumerate().filter_map(|(rank, n)| {
+                        Some(
+                            json!({"node": n.as_str()?, "replica": replica, "rank": rank,
+                            "state": state, "resident_bytes": null}),
+                        )
+                    }));
+                }
+            }
+            json!({
+                "name": name(m),
+                "workload": m["spec"]["workload"].as_str().unwrap_or("llm"),
+                "replicas": replicas,
+                "memory_bytes": m["spec"]["memoryBytes"].as_u64().filter(|b| *b > 0),
+                "ranks": ranks,
+            })
+        })
+        .collect()
 }
 
 /// Stores the portal's machine ids in the in-memory `KindlingNode`s; the caller saves them.
@@ -1138,6 +1197,56 @@ mod tests {
         );
         assert_eq!(r["ranks"][0]["state"], "loading");
         assert_eq!(r["ranks"][0]["progress"], json!({"done": 5, "total": 9}));
+    }
+
+    #[test]
+    fn manual_models_are_reported_read_only() {
+        let manual = |n: &str, spec: Value| json!({"metadata": {"name": n}, "spec": spec});
+        let mut running = manual(
+            "run",
+            json!({"workload": "embed", "replicas": 2, "memoryBytes": 7}),
+        );
+        running["status"] = json!({"replicas": [
+            {"index": 0, "state": "running", "ranks": [
+                {"rank": 0, "node": "a", "state": "running", "residentBytes": 5},
+                {"rank": 1, "node": "b", "residentBytes": 0}]},
+            {"index": 1, "state": "loading", "ranks": [{"rank": 0, "node": "c"}]},
+            {"index": 2, "state": "running", "ranks": [{"rank": 0, "node": "gone"}]}]});
+        let zero = manual(
+            "zero",
+            json!({"replicas": 0, "placement": {"nodes": [["a"]]}}),
+        );
+        let fresh = manual(
+            "fresh",
+            json!({"placement": {"mode": "Manual", "nodes": [["d"]]}}),
+        );
+        let auto = manual("auto", json!({"placement": {"mode": "Auto"}}));
+        let mut portal = manual("p", json!({}));
+        portal["metadata"]["labels"] = json!({LABEL_OWNER: OWNER_PORTAL});
+        let mut deleting = manual("del", json!({}));
+        deleting["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+
+        let r = manual_models_report(&[running, zero, fresh, auto, portal, deleting]);
+        let names: Vec<_> = r.iter().map(|m| m["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["run", "zero", "fresh"]);
+        assert_eq!(
+            (&r[0]["workload"], &r[0]["replicas"], &r[0]["memory_bytes"]),
+            (&json!("embed"), &json!(2), &json!(7))
+        );
+        assert_eq!(
+            r[0]["ranks"],
+            json!([
+                {"node": "a", "replica": 0, "rank": 0, "state": "running", "resident_bytes": 5},
+                {"node": "b", "replica": 0, "rank": 1, "state": "running", "resident_bytes": null},
+                {"node": "c", "replica": 1, "rank": 0, "state": "loading", "resident_bytes": null}])
+        );
+        assert_eq!((&r[1]["ranks"], &r[1]["replicas"]), (&json!([]), &json!(0)));
+        assert_eq!(r[2]["workload"], "llm");
+        assert!(r[2]["memory_bytes"].is_null());
+        assert_eq!(
+            r[2]["ranks"],
+            json!([{"node": "d", "replica": 0, "rank": 0, "state": "pending", "resident_bytes": null}])
+        );
     }
 
     #[test]

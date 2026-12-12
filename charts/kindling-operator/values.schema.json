@@ -26,7 +26,8 @@
           "required": ["url", "tokenSecretRef"],
           "properties": {
             "url": {"type": "string", "pattern": "^https?://"},
-            "tokenSecretRef": {"$ref": "#/definitions/secretRef"}
+            "tokenSecretRef": {"$ref": "#/definitions/secretRef"},
+            "reportManualModels": {"type": "boolean"}
           }
         },
         "nodeClasses": {

@@ -39,6 +39,7 @@ cluster:
   # portal:
   #   url: https://app.kindlingai.dev
   #   tokenSecretRef: {name: kindling-portal, key: token}
+  #   reportManualModels: false     # true: also show hand-written KindlingModels in the portal
 
   # First matching class wins; a Node matching none does not join.
   nodeClasses: []
