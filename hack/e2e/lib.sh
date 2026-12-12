@@ -10,7 +10,6 @@
 #   E2E_CLUSTER      cluster name, only honoured when creating (default kindling-e2e-<6 hex>)
 #   E2E_RUN_DIR      state dir (default hack/e2e/.run): cluster.env, kubeconfig, nas/, values.yaml
 #   E2E_NAMESPACE    release namespace (default kindling-system)
-#   E2E_BUILD        auto (default): build our images when absent locally; force: always rebuild
 #   E2E_PRELOADED    1 if images were imported directly into the kind nodes
 #   OPERATOR_IMAGE, NODE_AGENT_IMAGE, FAKE_ENGINE_IMAGE
 #                    default kindling-{operator,node-agent,fake-engine}:e2e, built from
@@ -67,8 +66,7 @@ wait_for() {
   done
 }
 
-# Images. Ours are built when unset and absent; anything local is loaded into kind.
-: "${E2E_BUILD:=auto}"
+# Let Docker cache layers, not the mutable :e2e tags left by earlier checkouts.
 img_default() { # <var> <default>: sets <var>_OURS=1 when the default is used
   local var=$1 def=$2
   if [[ -z ${!var:-} ]]; then printf -v "$var" %s "$def"; printf -v "${var}_OURS" 1; fi
@@ -85,10 +83,8 @@ have_image() { docker image inspect "$1" >/dev/null 2>&1; }
 build_image() { # <image> <ours-flag> <docker build args...>
   local image=$1 ours=$2; shift 2
   [[ $ours == 1 ]] || return 0
-  if [[ $E2E_BUILD == force ]] || ! have_image "$image"; then
-    log "building $image"
-    docker build -t "$image" "$@"
-  fi
+  log "building $image"
+  docker build -t "$image" "$@"
 }
 build_images() {
   build_image "$FAKE_ENGINE_IMAGE" "${FAKE_ENGINE_IMAGE_OURS:-0}" -f "$ROOT/images/fake-engine.Dockerfile" "$ROOT"
