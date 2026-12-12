@@ -866,6 +866,10 @@ spec:
                 description: Absent means offline mode.
                 nullable: true
                 properties:
+                  reportManualModels:
+                    default: false
+                    description: 'Also report hand-written `KindlingModel`s to the portal: name, workload, replicas, memory budget and the node, state and resident bytes of each rank.'
+                    type: boolean
                   tokenSecretRef:
                     description: Key of a Secret in the release namespace.
                     properties:

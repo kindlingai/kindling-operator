@@ -58,6 +58,9 @@ pub struct PortalSpec {
     #[serde(default = "d_portal_url")]
     pub url: String,
     pub token_secret_ref: SecretKeyRef,
+    /// Also report hand-written `KindlingModel`s to the portal: name, workload, replicas, memory budget and the node, state and resident bytes of each rank.
+    #[serde(default)]
+    pub report_manual_models: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
