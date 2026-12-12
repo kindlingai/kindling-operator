@@ -38,8 +38,11 @@ model e2e-single fake-single 1 "[[$w1]]" 30000
 wait_for 120 "e2e-single pod on $w1" "[[ \$(k get pod e2e-single-0-0 -o jsonpath='{.spec.nodeName}') == $w1 ]]"
 wait_for 120 "e2e-single state loading" "[[ \$(mq e2e-single '.status.replicas[0].state') == loading ]]"
 wait_for 300 "e2e-single state running" "[[ \$(mq e2e-single '.status.replicas[0].state') == running ]]"
-in_cluster wget -qO- "http://e2e-single.$NS.svc:8080/v1/models" | jq -e '.data[0].id == "fake-single"' >/dev/null \
-  || die "e2e-single Service does not serve fake-single"
+# The operator probes the pod directly. Service endpoints follow kubelet readiness.
+serves() {
+  in_cluster wget -T 3 -qO- "http://$1.$NS.svc:8080/v1/models" | jq -e --arg id "$2" '.data[0].id == $id'
+}
+wait_for 60 "e2e-single Service serves fake-single" "serves e2e-single fake-single"
 
 log "2. two-rank model on $w2,$w3: hostNetwork pods, only the head serves"
 model e2e-multi fake-multi 2 "[[$w2, $w3]]" 2000
@@ -50,8 +53,7 @@ done
 [[ $(k get pod e2e-multi-0-0 -o jsonpath='{.metadata.labels.kindlingai\.dev/serving}') == true ]] || die "head is not labelled serving"
 [[ -z $(k get pod e2e-multi-0-1 -o jsonpath='{.metadata.labels.kindlingai\.dev/serving}') ]] || die "follower is labelled serving"
 wait_for 300 "e2e-multi running" "[[ \$(mq e2e-multi '.status.replicas[0].state') == running ]]"
-in_cluster wget -qO- "http://e2e-multi.$NS.svc:8080/v1/models" | jq -e '.data[0].id == "fake-multi"' >/dev/null \
-  || die "e2e-multi Service does not serve fake-multi"
+wait_for 60 "e2e-multi Service serves fake-multi" "serves e2e-multi fake-multi"
 
 log "3. deleting the follower restarts the whole replica"
 head_uid=$(pod_uid e2e-multi-0-0) follower_uid=$(pod_uid e2e-multi-0-1)

@@ -65,6 +65,10 @@ operator:
   image: $OPERATOR_IMAGE
 crds: {install: true}
 applyJob: {image: $KUBECTL_IMAGE}
+networkPolicy:
+  model:
+    extraFrom:
+      - podSelector: {matchLabels: {app: e2e-fixture}}
 cluster:
   create: true
   failoverAfterSeconds: 20
