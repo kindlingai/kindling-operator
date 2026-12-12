@@ -26,6 +26,8 @@ struct Node {
     /// Ready, schedulable and not reserved.
     usable: bool,
     total: Option<u64>,
+    /// Total host memory from the node's inventory; zero counts as unknown.
+    host: Option<u64>,
     headroom: u64,
     free: Option<u64>,
     device: String,
@@ -96,6 +98,7 @@ impl Node {
                     .unwrap_or_default()
                     .is_empty(),
             total,
+            host: inv["hostMemoryBytes"].as_u64().filter(|h| *h > 0),
             headroom: cls["headroomBytes"].as_u64().unwrap_or_else(|| {
                 kindling::proto::default_headroom_bytes(total.unwrap_or(0), shares)
             }),
@@ -189,6 +192,13 @@ impl Req {
             || m["max_memory_bytes"]
                 .as_u64()
                 .is_some_and(|max| total > max)
+        {
+            return false;
+        }
+        // A positive minimum is not met by a node that reports no host memory.
+        if m["min_host_memory_bytes"]
+            .as_u64()
+            .is_some_and(|min| min > 0 && n.host.is_none_or(|host| host < min))
         {
             return false;
         }
@@ -892,5 +902,33 @@ mod tests {
         models[0]["status"] = Value::Null;
         run(&mut nodes, &mut models, &[], &[]);
         assert_eq!(node_of(&models[0], 0, 0), None);
+    }
+
+    #[test]
+    fn min_host_memory_needs_a_reported_host_total() {
+        let mut nodes = vec![
+            node("zero", 100, "10.0.0.1"),
+            node("absent", 100, "10.0.0.2"),
+            node("small", 100, "10.0.0.3"),
+            node("big", 90, "10.0.0.4"),
+        ];
+        nodes[0]["status"]["inventory"]["hostMemoryBytes"] = json!(0);
+        nodes[2]["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        nodes[3]["status"]["inventory"]["hostMemoryBytes"] = json!(128 * GIB);
+        let placed = |min: Value, nodes: &mut Vec<Value>| {
+            let mut m = model("m", 40, 1);
+            m["metadata"]["annotations"] =
+                json!({MATCH: json!({"min_host_memory_bytes": min}).to_string()});
+            let mut models = vec![m];
+            run(nodes, &mut models, &[], &[]);
+            node_of(&models[0], 0, 0)
+        };
+        assert_eq!(placed(json!(100 * GIB), &mut nodes).as_deref(), Some("big"));
+        assert_eq!(placed(json!(128 * GIB + 1), &mut nodes), None);
+        // Null and zero add no constraint: nodes without a host total stay eligible.
+        for min in [json!(null), json!(0)] {
+            let mut bare = vec![nodes[0].clone(), nodes[1].clone()];
+            assert!(placed(min, &mut bare).is_some());
+        }
     }
 }

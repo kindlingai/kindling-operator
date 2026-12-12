@@ -55,7 +55,8 @@ or, when `applied_generation != generation`:
                     "workload": "llm", "gated": false, "recipe_toml": "…", "budget_bytes": 0, "disk_bytes": 0,
                     "min_tesserax": "0.7.2", "profile": null, "knobs": {}, "replicas": 2, "ranks": 1, "requires_rdma": false,
                     "match": {"backend": "cuda", "device_match": "", "arch_match": "",
-                              "min_memory_bytes": null, "max_memory_bytes": null}}],
+                              "min_memory_bytes": null, "max_memory_bytes": null,
+                              "min_host_memory_bytes": null}}],
    "donate": null, "contributions": []}}
 ```
 
@@ -82,7 +83,7 @@ Hand-written `KindlingModel`s are never touched, and are reported only with `rep
 The portal expresses fit; the operator decides. For each unplaced replica rank, a node is eligible when all of the following hold:
 
 - its `KindlingNode` is Ready and `spec.schedulable` is true, and it is not `reservedFor` an exclusive contribution;
-- the `match` fields pass: backend equal, `device_match` a case-insensitive substring of the device name, `arch_match` a glob on the device architecture, the memory range on total device memory; and `min_tesserax` is not above the engine version;
+- the `match` fields pass: backend equal, `device_match` a case-insensitive substring of the device name, `arch_match` a glob on the device architecture, the memory range on total device memory, and `min_host_memory_bytes` (null or 0 adds no limit; a positive value needs a node whose inventory reports at least that much `hostMemoryBytes`, so an unreported or zero total fails); and `min_tesserax` is not above the engine version;
 - `allocated + budget + headroom <= total` and `budget + headroom <= free`, where `free` is the device's free memory (the smaller of device free and host available memory on unified-memory boxes);
 - in `Resource` GPU mode the node has a free device-plugin slot;
 - no other replica of the same model is on the node, and the node did not already fail this replica at this `startSeq`;
