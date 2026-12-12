@@ -1,0 +1,13 @@
+name: setup-rust
+description: Install the pinned Rust toolchain with rustfmt and clippy, and cache cargo.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        RUST_TOOLCHAIN: "1.99.1" # keep in step with images/*.Dockerfile
+      run: |
+        set -euo pipefail
+        rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -c rustfmt -c clippy
+        rustup default "$RUST_TOOLCHAIN"
+    - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2

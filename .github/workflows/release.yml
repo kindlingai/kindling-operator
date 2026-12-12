@@ -1,0 +1,357 @@
+# release-please keeps a Release PR open on main (Cargo.toml, Cargo.lock, Chart.yaml version and
+# appVersion, CHANGELOG.md, .release-please-manifest.json); merging it creates the vX.Y.Z tag and
+# GitHub Release. When it does, or when run manually (workflow_dispatch) for an existing v* tag,
+# this workflow tests the tagged commit and publishes, for linux/amd64 and linux/arm64:
+#   - ghcr.io/kindlingai/kindling-operator:<version>, kindling-node-agent:<version> and, once
+#     crates/gateway exists, kindling-gateway:<version> (plus :latest on the newest stable tag)
+#   - the Helm chart at oci://ghcr.io/kindlingai/charts/kindling-operator, also attached to the Release
+#
+# First release (0.1.0): the manifest already says 0.1.0, so release-please proposes the next one.
+# Push the tag by hand (git tag v0.1.0 && git push origin v0.1.0), then run this workflow with
+# tag v0.1.0. It refuses a tag that disagrees with Cargo.toml and the chart.
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing vX.Y.Z tag to build and publish"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io/kindlingai
+  CHART_REPO: oci://ghcr.io/kindlingai/charts
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  release-please:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 10
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'release-please' || format('release-dispatch-{0}', github.run_id) }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    env:
+      HAS_APP: ${{ secrets.RELEASE_PLEASE_APP_ID != '' && secrets.RELEASE_PLEASE_APP_PRIVATE_KEY != '' }}
+    steps:
+      - id: app-token
+        if: github.event_name == 'push' && env.HAS_APP == 'true'
+        # Fall back to GITHUB_TOKEN when the app is unavailable or not installed.
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+      - id: release
+        if: github.event_name == 'push'
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          # An App token lets Release PRs trigger pull_request workflows (ci.yml, pr-title.yml).
+          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  setup:
+    needs: release-please
+    if: >-
+      (github.event_name == 'push' && needs.release-please.result == 'success' && needs.release-please.outputs.release_created == 'true') ||
+      (github.event_name == 'workflow_dispatch' && !cancelled())
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      commit: ${{ steps.resolve.outputs.commit }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      update_latest: ${{ steps.resolve.outputs.update_latest }}
+      images: ${{ steps.images.outputs.images }}
+    steps:
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || needs.release-please.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::tag must match vX.Y.Z (optional -prerelease), got: $TAG"
+            exit 1
+          fi
+          # Confirm refs/tags/$TAG exists as an exact tag ref, then dereference (handles annotated tags).
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" \
+            | jq -e --arg ref "refs/tags/$TAG" 'type == "object" and .ref == $ref' >/dev/null
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+          version="${TAG#v}"
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          update_latest=false
+          if [ "$prerelease" = false ]; then
+            highest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref' \
+              | sed -n 's|^refs/tags/\(v[0-9]*\.[0-9]*\.[0-9]*\)$|\1|p' | sort -V | tail -n1)
+            if [ "$TAG" = "$highest" ]; then
+              update_latest=true
+            else
+              echo "latest stable tag is $highest; :latest stays"
+            fi
+          fi
+          {
+            echo "tag=$TAG"
+            echo "version=$version"
+            echo "commit=$commit"
+            echo "prerelease=$prerelease"
+            echo "update_latest=$update_latest"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.resolve.outputs.commit }}
+          persist-credentials: false
+      - id: images
+        run: echo "images=$(.github/scripts/images.sh)" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: setup
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.setup.outputs.commit }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - name: tag, Cargo.toml and chart versions agree
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+        run: .github/scripts/check-versions.sh "$VERSION"
+      - name: kindling dependency is a released tag
+        run: grep -qE '^kindling = \{ git = "https://github.com/kindlingai/cli", tag = "v[0-9]' Cargo.toml
+      - name: fmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: test
+        run: cargo test --locked
+      - name: CRDs match the committed chart templates
+        run: cargo run --locked -q -p kindling-api --bin crdgen -- --check
+
+  # Each architecture builds once on a native runner and pushes by digest (no tag to clean up);
+  # the merge job joins the digests into the multi-arch tags.
+  build:
+    needs: [setup, test]
+    name: build / ${{ matrix.image.name }} / ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'blacksmith-4vcpu-ubuntu-2404-arm' || 'blacksmith-4vcpu-ubuntu-2404' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.setup.outputs.images) }}
+        arch: [amd64, arm64]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.setup.outputs.commit }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.image.file }}
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          sbom: false
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ matrix.image.name }},push-by-digest=true,name-canonical=true,push=true
+      - name: record digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p digests
+          echo "$DIGEST" > "digests/${{ matrix.arch }}"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: digest-${{ matrix.image.name }}-${{ matrix.arch }}
+          if-no-files-found: error
+          path: digests/
+          retention-days: 1
+
+  merge:
+    needs: [setup, build]
+    name: merge / ${{ matrix.image.name }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.setup.outputs.images) }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: digest-${{ matrix.image.name }}-*
+          path: digests/
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: join
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ matrix.image.name }}
+          VERSION: ${{ needs.setup.outputs.version }}
+          UPDATE_LATEST: ${{ needs.setup.outputs.update_latest }}
+        run: |
+          set -euo pipefail
+          args=(-t "$IMAGE:$VERSION")
+          if [ "$UPDATE_LATEST" = true ]; then
+            args+=(-t "$IMAGE:latest")
+          fi
+          docker buildx imagetools create "${args[@]}" \
+            "$IMAGE@$(cat digests/amd64)" \
+            "$IMAGE@$(cat digests/arm64)"
+          platforms=$(docker buildx imagetools inspect "$IMAGE:$VERSION" | grep Platform)
+          echo "$platforms"
+          grep -q 'linux/amd64' <<< "$platforms"
+          grep -q 'linux/arm64' <<< "$platforms"
+          digest="sha256:$(docker buildx imagetools inspect --raw "$IMAGE:$VERSION" | sha256sum | cut -d' ' -f1)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          mkdir -p merged
+          echo "$IMAGE:$VERSION@$digest" > "merged/image-${{ matrix.image.name }}"
+      # GitHub artifact attestations require a public repository (or GitHub Enterprise Cloud).
+      - if: github.event.repository.visibility == 'public'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ matrix.image.name }}
+          subject-digest: ${{ steps.join.outputs.digest }}
+          push-to-registry: true
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: merged-${{ matrix.image.name }}
+          if-no-files-found: error
+          path: merged/
+          retention-days: 1
+
+  # Published after the images so the chart never points at a missing tag.
+  chart:
+    needs: [setup, merge]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.setup.outputs.commit }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-helm
+      - name: package and push
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          helm dependency build charts/kindling-operator
+          helm lint charts/kindling-operator --strict
+          helm package charts/kindling-operator --destination dist
+          test -f "dist/kindling-operator-$VERSION.tgz"
+          helm registry login ghcr.io --username "$GH_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          helm push "dist/kindling-operator-$VERSION.tgz" "$CHART_REPO"
+          helm show chart "$CHART_REPO/kindling-operator" --version "$VERSION" | grep -qE "^appVersion: $VERSION( |$)"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: chart
+          if-no-files-found: error
+          path: dist/
+          retention-days: 1
+
+  release:
+    needs: [setup, merge, chart]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 10
+    concurrency:
+      group: release-assets-${{ needs.setup.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: chart
+          path: build/
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: merged-*
+          path: build/
+          merge-multiple: true
+      - name: Attach the chart and list the artifacts in the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.setup.outputs.tag }}
+          VERSION: ${{ needs.setup.outputs.version }}
+          COMMIT: ${{ needs.setup.outputs.commit }}
+          PRERELEASE: ${{ needs.setup.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          {
+            echo "<!-- kindling-operator-artifacts:start -->"
+            echo "### Artifacts"
+            echo
+            echo "- Helm chart: \`$CHART_REPO/kindling-operator --version $VERSION\` (also attached; commit \`$COMMIT\`)"
+            for f in build/image-*; do
+              echo "- Container image (\`linux/amd64\`, \`linux/arm64\`): \`$(cat "$f")\`"
+            done
+            echo "<!-- kindling-operator-artifacts:end -->"
+          } > artifacts.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" build/*.tgz --clobber
+            gh release view "$TAG" --json body --jq .body > body.md
+            python3 - <<'PY'
+          import pathlib, re
+
+          body = pathlib.Path("body.md").read_text()
+          block = pathlib.Path("artifacts.md").read_text().strip()
+          pattern = re.compile(
+              r"<!-- kindling-operator-artifacts:start -->.*?<!-- kindling-operator-artifacts:end -->",
+              re.DOTALL,
+          )
+          if pattern.search(body):
+              updated = pattern.sub(lambda _: block, body, count=1)
+          elif body.strip():
+              updated = body.rstrip() + "\n\n" + block + "\n"
+          else:
+              updated = block + "\n"
+          pathlib.Path("updated_body.md").write_text(updated)
+          PY
+            gh release edit "$TAG" --notes-file updated_body.md
+          else
+            gh release create "$TAG" build/*.tgz --verify-tag --title "$TAG" --prerelease="$PRERELEASE" \
+              --generate-notes --notes-file artifacts.md
+          fi

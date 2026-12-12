@@ -2,8 +2,8 @@ apiVersion: v2
 name: kindling-operator
 description: Kubernetes operator that runs Kindling (model-loader, mentat, Tessera models, encoders) on a cluster.
 type: application
-version: 0.1.0
-appVersion: 0.1.0
+version: 0.1.0 # x-release-please-version
+appVersion: 0.1.0 # x-release-please-version
 kubeVersion: ">=1.29.0-0"
 home: https://github.com/kindlingai/kindling-operator
 sources:
