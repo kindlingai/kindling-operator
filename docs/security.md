@@ -50,7 +50,7 @@ The chart ships NetworkPolicies (`networkPolicy.enabled`, default true; needs a 
 | `cluster.portal.tokenSecretRef` | Portal cluster token (`kdk_...`) | Portal mode only. Rotate in the portal, update the Secret. The operator is the only component that talks to the portal. |
 | `cluster.mentat.secretRef` or `kindling-mentat` | Mesh key | Anyone with it can join the mesh. Generated once when you set none. |
 | `cluster.modelStore.hfTokenSecretRef` | Hugging Face token | Mounted into the root loader (with a seed) or node loaders (without one). |
-| `apiKeySecretRef` of a model | Key for that model | Passed as a file (`--api-key-file`), not as an argument. |
+| `apiKeySecretRef` of a model | Key for that model | Mounted as a file for `--api-key-file`. With Tessera tags through 0.7.2, Kubernetes expands a Secret-backed environment variable into `--api-key`; anyone able to inspect process arguments can see the key. |
 | `kindling-portal-state`, `kindling-gateway-keys`, `kindling-internal-key`, `kindling-encoder-key-<node>` | Last desired state from the portal, hashed client keys, the gateway-to-model bearer, per-node encoder keys | Created by the operator in portal mode (0.2.0 and later). |
 
 Secrets are plain Kubernetes Secrets in the release namespace; enable encryption at rest on the API server if the portal token and mesh key matter to you.

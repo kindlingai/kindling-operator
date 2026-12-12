@@ -37,7 +37,7 @@ Upgrading 0.1.0 to 0.2.0 is a `helm upgrade`; nothing in a 0.1.0 install has to 
 |---|---|---|
 | model-loader | `0.3.0` | Needs `--seed-store`, per-pass availability refresh and catalog hot reload, all in 0.3.0. |
 | mentatd | `0.29.0` | |
-| Tessera (engine) | `0.7.2` | Model pods are started with `--api-key-file`; an engine image set in `cluster.engine.image` or `KindlingModel.spec.image` must support that flag when `apiKeySecretRef` is used. |
+| Tessera (engine) | `0.7.2` | Uses the legacy `--api-key` flag. Newer and unversioned images must support `--api-key-file` when `apiKeySecretRef` is set. |
 | exlr8enc | `<commit>` from the portal | Encoder images ship in a later stage; the ROCm image is tagged `-rocm`. |
 | `kindling` crate | `kindlingai/cli` revision in `Cargo.toml` | Development builds can pin a commit. Releases require a published tag. |
 

@@ -66,7 +66,7 @@ See [model-store.md](model-store.md). Spec: `source` (exactly one of `huggingFac
 | `placement.mode` | `Manual` | `Manual`, or `Auto` (portal-managed objects only). |
 | `placement.nodes` | `[]` | `Manual`: one list per replica, `ranks` node names each, the first is the head. |
 | `image` | cluster engine image | For a model pinned to another Tessera version. |
-| `apiKeySecretRef` | none | `{name, key}`; the key is passed with `--api-key-file`. Absent: no key. |
+| `apiKeySecretRef` | none | `{name, key}`; see [key handling](security.md) for older engines. Absent: no key. |
 | `compactMemory` | `false` | Run `tesserax compact-memory` in an init container before every start. |
 | `startSeq` | `1` | Raise to restart every replica. |
 | `extraArgs`, `env` | `[]` | Extra `tesserax serve` flags and container env. |

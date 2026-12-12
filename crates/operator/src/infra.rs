@@ -266,6 +266,11 @@ fn loader_pod(spec: &Value, class: Option<&Value>, container: Value, volumes: Ve
     let mut pod = pod_base(spec, class);
     pod.insert("containers".into(), json!([container]));
     pod.insert("volumes".into(), Value::Array(volumes));
+    // Resolve fully qualified peers and origins before trying the node's search domains.
+    pod.insert(
+        "dnsConfig".into(),
+        json!({"options": [{"name": "ndots", "value": "1"}]}),
+    );
     if loader_host_network(spec) {
         pod.insert("hostNetwork".into(), json!(true));
         pod.insert("dnsPolicy".into(), json!("ClusterFirstWithHostNet"));

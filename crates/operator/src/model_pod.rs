@@ -110,7 +110,7 @@ pub fn service(model: &Value, ns: &str) -> Value {
 }
 
 /// `tesserax` arguments of one rank.
-fn args(i: &PodIn, port: u16, multi: bool, keyed: bool) -> Vec<String> {
+fn args(i: &PodIn, port: u16, multi: bool, key_args: &[&str]) -> Vec<String> {
     let mut a: Vec<String> = [
         "--recipe", "/recipe", "serve", "--host", "0.0.0.0", "--port",
     ]
@@ -123,9 +123,7 @@ fn args(i: &PodIn, port: u16, multi: bool, keyed: bool) -> Vec<String> {
         kv_cache_tokens: u64_at(i.model, "/spec/knobs/kvCacheTokens"),
         served_model_name: str_at(i.model, "/spec/servedModelName").map(String::from),
     }));
-    if keyed {
-        a.extend(["--api-key-file".into(), "/key/api-key".into()]);
-    }
+    a.extend(key_args.iter().copied().map(String::from));
     if multi {
         let group = format!(
             "{}-{}-{}-{}",
@@ -197,10 +195,25 @@ pub fn pod(i: &PodIn) -> Value {
         json!({"name": "store", "mountPath": "/var/lib/model-loader"}),
         json!({"name": "cache", "mountPath": "/cache"}),
     ];
+    let mut key_args: &[&str] = &[];
     if let Some(k) = key {
-        volumes.push(json!({"name": "key", "secret": {"secretName": k["name"],
-            "items": [{"key": k["key"], "path": "api-key"}]}}));
-        mounts.push(json!({"name": "key", "mountPath": "/key", "readOnly": true}));
+        // Tessera releases through 0.7.2 only accept a key via argv.
+        let legacy = image
+            .split('@')
+            .next()
+            .unwrap()
+            .rsplit_once(':')
+            .and_then(|(_, tag)| semver::Version::parse(tag.trim_start_matches('v')).ok())
+            .is_some_and(|v| v <= semver::Version::new(0, 7, 2));
+        if legacy {
+            env.push(json!({"name": "KINDLING_API_KEY", "valueFrom": {"secretKeyRef": k}}));
+            key_args = &["--api-key", "$(KINDLING_API_KEY)"];
+        } else {
+            volumes.push(json!({"name": "key", "secret": {"secretName": k["name"],
+                "items": [{"key": k["key"], "path": "api-key"}]}}));
+            mounts.push(json!({"name": "key", "mountPath": "/key", "readOnly": true}));
+            key_args = &["--api-key-file", "/key/api-key"];
+        }
     }
 
     // Privileged covers /dev (and so /dev/infiniband); otherwise only the missing pieces are added.
@@ -244,7 +257,7 @@ pub fn pod(i: &PodIn) -> Value {
     }
     let mut container = json!({
         "name": "tessera", "image": image,
-        "args": args(i, port, multi, key.is_some()),
+        "args": args(i, port, multi, key_args),
         "env": env, "volumeMounts": mounts,
         "resources": {"requests": requests, "limits": limits},
     });
@@ -447,6 +460,30 @@ mod tests {
         assert_eq!(p["spec"]["securityContext"]["supplementalGroups"][0], 44);
         assert!(p["metadata"]["annotations"][ANN_HASH].is_string());
         assert!(c["startupProbe"].is_object() && p["spec"].get("hostNetwork").is_none());
+    }
+
+    #[test]
+    fn legacy_engine_reads_key_from_secret_env() {
+        let key = json!({"name": "model-api", "key": "token"});
+        for tag in ["0.7.2", "v0.6.6@sha256:abc"] {
+            let model = json!({"metadata": {"name": "m"}, "spec": {
+                "image": format!("tessera:{tag}"), "apiKeySecretRef": key}});
+            let p = pod(&input(
+                &model,
+                &cluster(),
+                &class(json!({})),
+                &node("n", false),
+                0,
+                1,
+            ));
+            assert!(args_of(&p).ends_with(&["--api-key", "$(KINDLING_API_KEY)"]));
+            let env = p["spec"]["containers"][0]["env"].as_array().unwrap();
+            assert!(
+                env.iter()
+                    .any(|e| e["name"] == "KINDLING_API_KEY"
+                        && e["valueFrom"]["secretKeyRef"] == key)
+            );
+        }
     }
 
     #[test]
