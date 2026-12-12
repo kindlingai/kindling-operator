@@ -1,0 +1,79 @@
+# Node classes and GPU access
+
+A node class tells the operator which Nodes join and how their hardware is reached. Classes are evaluated in order and the first selector that matches wins; a Node matching none does not join (no agent, no loader, no mentat). An empty selector matches every Node. Per class the operator renders one DaemonSet each for the node agent, model-loader and mentat (`kindling-node-agent-<class>`, `kindling-model-loader-<class>`, `kindling-mentat-<class>`) and one `KindlingNode` per matching Node. The operator labels each joined Node `kindlingai.dev/node-class=<class>` (and removes the label when the Node stops matching); the DaemonSets select on it.
+
+```yaml
+cluster:
+  nodeClasses:
+    - name: amd-strix-halo
+      selector: {matchLabels: {node.kubernetes.io/instance-type: amd-strix-halo}}
+      tolerations: [{key: amd.com/gpu, operator: Exists, effect: NoSchedule}]
+      gpu:
+        access: Resource                 # Resource | Runtime
+        resourceName: squat.ai/amdgpu
+        runtimeClassName: ""
+        supplementalGroups: [44]         # gid that owns /dev/kfd and /dev/dri
+      rdma: {resourceName: ""}
+      storeHostPath: /var/mnt/models/model-loader
+      stateHostPath: /var/lib/kindling
+      diskBudget: ""
+      headroomBytes: null
+      mentatAnnounceIfaces: ""
+```
+
+| Field | Meaning |
+|---|---|
+| `selector` | Standard `LabelSelector` over Node labels. |
+| `tolerations` | Added to every pod of the class: agent, loader, mentat, models. |
+| `gpu` | How pods reach the GPU, below. |
+| `rdma.resourceName` | Device-plugin resource that multi-box rank pods request (for example `rdma/spark_roce`). Empty: rank pods run privileged with hostPath `/dev/infiniband`. |
+| `storeHostPath` | model-loader store on the node (default `/var/lib/model-loader`). Model pods mount it read-write because the loader's socket lives there. Keep it unchanged when migrating so nothing is downloaded again. |
+| `stateHostPath` | Operator state: the kernel cache (`<path>/cache`) that survives pod restarts. |
+| `diskBudget` | Passed as `--disk-budget` to the node loader when set (for example `80%`). |
+| `headroomBytes` | Memory kept free per node for automatic placement. Default: `kindling::proto::default_headroom_bytes` for the device. |
+| `mentatAnnounceIfaces` | `MENTAT_ANNOUNCE_IFACES`, interface tags for RDMA island probing, for example `en*f*np*=connectx+rdma,enP7s7=lan`. |
+
+## GPU access
+
+Chosen per class with `gpu.access`.
+
+**`Resource` (default).** Pods request `1` of `gpu.resourceName` (default `nvidia.com/gpu`) from a device plugin. The kubelet enforces sharing, so time-sliced replicas (for example `nvidia.com/gpu: 4`) and shared AMD slices (`squat.ai/amdgpu`) work as slots. Use this whenever a device plugin exists.
+
+**`Runtime`.** No device-plugin resource. Pods get `NVIDIA_VISIBLE_DEVICES=all` and `NVIDIA_DRIVER_CAPABILITIES=compute,utility`, which the NVIDIA container runtime honors for unprivileged pods. Without a `runtimeClassName` (AMD, or a runtime that is the node default) the pod runs privileged with hostPath `/dev` instead. Nothing limits how many pods share the device, so placement relies on memory budgets alone. If a cluster disables `NVIDIA_VISIBLE_DEVICES` for unprivileged pods, use `Resource`.
+
+Both modes honor `runtimeClassName` (for example `nvidia`) and `supplementalGroups` (AMD: `/dev/kfd` and `/dev/dri` are usually mode 0660 `root:video`, gid 44).
+
+The node agent always runs privileged, with `hostNetwork` and `hostPID`, because `tesserax machine` must see the host's GPU, memory and network and the agent matches GPU processes to their owners. It has no memory limit so it reports host memory, not a cgroup cap.
+
+## Memory on unified-memory boxes
+
+When a `KindlingModel` sets `memoryBytes` and the node's GPU shares host memory (GB10, Strix Halo), the pod gets `requests.memory = memoryBytes` and `limits.memory = memoryBytes + 2 GiB`. Otherwise it requests `1Gi` and has no limit. If the engine is OOM-killed under that limit on a given box, remove `memoryBytes` from the model: it then sets no limit, but the model is no longer counted against the node by placement unless it reports resident bytes.
+
+## Hardware dependencies the chart can bring
+
+All off by default; existing installs of these components keep working untouched. Turn on only what the cluster lacks.
+
+| Value | Installs | Provides |
+|---|---|---|
+| `gpu-operator.enabled` | NVIDIA GPU Operator subchart (`https://helm.ngc.nvidia.com/nvidia`) | `nvidia.com/gpu`. `values.yaml` carries a commented time-slicing preset (4 slots, 8 with node label `nvidia.com/device-plugin.config=time-slicing-8`). |
+| `amdDevicePlugin.enabled` | ROCm `k8s-device-plugin` DaemonSet | `amd.com/gpu`. Default node selector uses Node Feature Discovery labels. |
+| `sharedAmdGpu.enabled` | `generic-device-plugin` DaemonSet sharing `/dev/kfd` and `/dev/dri/renderD128` | `<resourceDomain>/amdgpu` x `count` (defaults `squat.ai`, 4): the AMD equivalent of time-slicing for a single iGPU. |
+| `rdmaSharedDevicePlugin.enabled` | `k8s-rdma-shared-dev-plugin` DaemonSet and its ConfigMap | `rdma/<resourceName>` from `rdmaSharedDevicePlugin.config`. |
+| `csi-driver-nfs.enabled` | `csi-driver-nfs` subchart | NFS volumes, for a NAS seed store. |
+
+Each plugin DaemonSet takes `nodeSelector`, `tolerations` and `image`. Example, Strix Halo with one shared iGPU:
+
+```yaml
+sharedAmdGpu: {enabled: true, count: 4, nodeSelector: {node.kubernetes.io/instance-type: amd-strix-halo}}
+cluster:
+  nodeClasses:
+    - name: strix
+      selector: {matchLabels: {node.kubernetes.io/instance-type: amd-strix-halo}}
+      gpu: {access: Resource, resourceName: squat.ai/amdgpu, supplementalGroups: [44]}
+```
+
+The AMD GPU Operator is not bundled (it needs cert-manager and targets Instinct cards); install it separately and point `gpu.resourceName` at `amd.com/gpu`.
+
+## Mentat
+
+Mentat runs as a hostNetwork DaemonSet on every joined node (control port 6379, status 6380, UDP announce 6382). Its peer list is every `KindlingNode.status.address`, so nodes added later join through gossip without a rollout. The mesh key is the Secret named by `cluster.mentat.secretRef`, or a generated `kindling-mentat` Secret; reuse an existing key to keep an existing mesh alive. Set `cluster.mentat.enabled: false` to run without it; multi-box models then fail validation.

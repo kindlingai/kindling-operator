@@ -369,6 +369,8 @@ fn loader_root(spec: &Value, classes: &[&Value], ns: &str) -> Option<Value> {
         "--selection=/etc/kindling/selection/selection.toml".to_string(),
         "--store=/store".into(),
         "--node-id=kindling-root".into(),
+        // No local consumers on the seed writer; NAS mounts may not support Unix sockets.
+        "--local-listen=".into(),
     ];
     args.extend(loader_common_args(spec, ns));
     args.extend(strings_at(spec, "/modelStore/seed/rootExtraArgs"));
@@ -604,6 +606,7 @@ mod tests {
         let root = find(&objs, "Deployment", ROOT_NAME);
         let a = args(root);
         assert!(a.contains(&"--mode=root") && a.contains(&"--pull-workers=16"));
+        assert!(a.contains(&"--local-listen="));
         assert!(
             !a.iter()
                 .any(|x| x.starts_with("--seed-store") || x.starts_with("--disk-budget"))
