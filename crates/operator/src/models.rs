@@ -26,7 +26,7 @@ const MAX_ATTEMPTS: u32 = 5;
 const HEALTHY_RESET_SECS: i64 = 600;
 const CRASH_RESTARTS: i64 = 6;
 const CRASH_WINDOW_SECS: i64 = 600;
-/// A sibling pod younger than this makes a missing rank pod "not listed yet", not lost.
+/// Allow this long for a newly created rank to appear for the first time.
 const SETTLE_SECS: i64 = 15;
 const WORKLOADS: [&str; 6] = ["llm", "embed", "image", "transcribe", "diarize", "speech"];
 const BUSY: [&str; 3] = ["fetching", "armed", "loading"];
@@ -902,10 +902,14 @@ fn multi(
         .filter_map(|p| parse_ts(p, "/metadata/creationTimestamp"))
         .min();
     let settled = oldest.is_some_and(|t| now - t >= SETTLE_SECS);
+    let missing = by_rank
+        .iter()
+        .enumerate()
+        .any(|(k, pod)| pod.is_none() && (settled || r["ranks"][k]["pod"].is_string()));
     let lost = keep
         .iter()
         .any(|p| matches!(phase(p), "Failed" | "Succeeded"))
-        || (!keep.is_empty() && by_rank.iter().any(Option::is_none) && settled)
+        || missing
         || array(&r["ranks"])
             .iter()
             .any(|k| parse_ts(k, "/nodeNotReadySince").is_some_and(|t| now - t >= run.failover()));
@@ -1474,6 +1478,17 @@ mod tests {
         let young = live(&r, 0, 0, 2, 0, 29500, "Pending", false, 3);
         let out = adv(&r, &[young], &HashMap::new());
         assert_eq!((out.create.len(), out.delete.len()), (1, 0));
+
+        // A follower that was already observed can disappear inside the settle window.
+        m["status"]["replicas"][0]["ranks"] = json!([
+            {"rank": 0, "pod": "demo-0-0"}, {"rank": 1, "pod": "demo-0-1"}
+        ]);
+        let r = run(&m, &c, &ns, NOW);
+        let young = live(&r, 0, 0, 2, 0, 29500, "Running", true, 3);
+        let out = adv(&r, &[young], &HashMap::new());
+        assert_eq!(out.delete, [("demo-0-0".to_string(), false)]);
+        assert!(out.create.is_empty());
+        assert_eq!(out.replicas[0]["attempts"], 1);
 
         // After the restart: wait for retryAt, then recreate with the next attempt.
         m["status"] = json!({"replicas": [rep]});
