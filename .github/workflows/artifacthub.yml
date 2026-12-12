@@ -1,0 +1,44 @@
+name: Verify Artifact Hub publisher
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository_id:
+        description: Repository UUID from the Kindling chart's Artifact Hub control panel
+        required: true
+        type: string
+
+permissions:
+  packages: write
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - name: Prepare repository metadata
+        env:
+          REPOSITORY_ID: ${{ inputs.repository_id }}
+        run: |
+          set -euo pipefail
+          [[ $REPOSITORY_ID =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] || {
+            echo '::error::Expected an Artifact Hub repository UUID'
+            exit 1
+          }
+          printf 'repositoryID: %s\n' "$REPOSITORY_ID" > artifacthub-repo.yml
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: 1.4.0
+      - name: Publish and check the verification tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ghcr.io/kindlingai/charts/kindling-operator:artifacthub.io
+        run: |
+          set -euo pipefail
+          oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          oras push "$REF" \
+            --config /dev/null:application/vnd.cncf.artifacthub.config.v1+yaml \
+            artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml
+          oras pull "$REF" --output fetched
+          cmp artifacthub-repo.yml fetched/artifacthub-repo.yml

@@ -9,15 +9,15 @@ Licensed AGPL-3.0-only (see [LICENSE](LICENSE)).
 - **Nodes.** You describe hardware once as *node classes* (label selector, GPU access mode, store path). Every matching Node gets a `KindlingNode`, a node agent, a model-loader and a mentat pod.
 - **Model store.** Weights are declared as `KindlingWeights` and fetched by model-loader. With a shared NAS (`modelStore.seed`) one root pod mirrors origin to the NAS and every node reads it read-only.
 - **Models.** A `KindlingModel` is a Tessera recipe plus replicas. The operator renders one pod per replica and rank on the nodes you choose and restarts multi-box replicas as a unit.
-- **Planned for portal mode.** Automatic memory-aware placement, failover, a gateway, usage reporting and API keys. See [releases](docs/releases.md).
+- **Portal mode.** Choose a model and replica count. Kindling finds nodes with enough free memory, replaces failed replicas and balances requests through an API gateway.
 
 ## Install
 
-The first chart is in development. Once 0.1.0 is published:
+Use Kubernetes 1.29 or newer and a dedicated namespace that allows privileged workloads. Save the example below as `values.yaml`, adjusting the selector and GPU resource to match your nodes.
 
 ```sh
 helm install kindling-operator oci://ghcr.io/kindlingai/charts/kindling-operator \
-  --version 0.1.0 --namespace kindling-system --create-namespace -f values.yaml
+  --namespace kindling-system --create-namespace -f values.yaml
 ```
 
 A minimal `values.yaml` (offline mode, one NVIDIA node class):
