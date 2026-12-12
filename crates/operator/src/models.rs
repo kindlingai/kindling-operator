@@ -78,7 +78,7 @@ fn invalid(msg: impl Into<String>) -> Reject {
 }
 
 /// Auto placement needs a portal-managed model whose deployment the portal still wants.
-fn authorize(model: &Value, desired: &Value) -> Result<(), Reject> {
+fn authorize(model: &Value, cluster: &Value, desired: &Value) -> Result<(), Reject> {
     if label(model, LABEL_OWNER) != Some(OWNER_PORTAL) {
         return match auto(model) {
             true => Err((
@@ -93,7 +93,7 @@ fn authorize(model: &Value, desired: &Value) -> Result<(), Reject> {
             .iter()
             .any(|d| s(d, "/deployment_id") == Some(id))
     });
-    if known {
+    if known && owned(model, cluster) {
         Ok(())
     } else {
         Err((
@@ -109,7 +109,7 @@ fn check(
     nodes: &[Value],
     desired: &Value,
 ) -> Result<ValidatedRecipe, Reject> {
-    authorize(model, desired)?;
+    authorize(model, cluster, desired)?;
     let recipe = validate_recipe(s(model, "/spec/recipe/toml").unwrap_or_default())
         .map_err(|e| invalid(e.message))?;
     validate_knobs(&InstanceKnobs {
@@ -1215,7 +1215,7 @@ mod tests {
     const NOW: i64 = 1_800_000_000;
 
     fn cluster() -> Value {
-        json!({"spec": {"failoverAfterSeconds": 120, "engine": {"image": "tessera:1"},
+        json!({"metadata":{"uid":"cluster"}, "spec": {"failoverAfterSeconds": 120, "engine": {"image": "tessera:1"},
             "nodeClasses": [{"name": "c", "gpu": {"resourceName": "nvidia.com/gpu"}}]}})
     }
 
@@ -1321,10 +1321,10 @@ mod tests {
             v(&portal, &json!({"deployments": [{"deployment_id": "d2"}]})),
             Some("not_in_portal")
         );
-        assert_eq!(
-            v(&portal, &json!({"deployments": [{"deployment_id": "d1"}]})),
-            None
-        );
+        let desired = json!({"deployments": [{"deployment_id": "d1"}]});
+        assert_eq!(v(&portal, &desired), Some("not_in_portal"));
+        portal["metadata"]["ownerReferences"] = json!([{"controller":true,"uid":"cluster"}]);
+        assert_eq!(v(&portal, &desired), None);
         let mut no_mentat = cluster();
         no_mentat["spec"]["mentat"] = json!({"enabled": false});
         let two = model(json!({"ranks": 2, "placement": {"nodes": [["a", "b"]]}}));

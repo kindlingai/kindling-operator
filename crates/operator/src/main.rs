@@ -1,10 +1,14 @@
 mod catalog;
+mod encoder;
+mod gateway;
 mod infra;
 mod kubernetes;
 mod model_pod;
 mod models;
 mod nodes;
 mod placement;
+mod portal;
+mod usage;
 
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -22,6 +26,7 @@ async fn infrastructure(
     cluster: &Value,
     nodes: &mut [Value],
     pods: &[Value],
+    desired: &Value,
 ) -> Result<()> {
     let spec = &cluster["spec"];
     let mut peers: Vec<_> = nodes
@@ -41,7 +46,17 @@ async fn infrastructure(
         let secret = hex::encode(rand::random::<[u8; 32]>());
         ctx.apply(cluster,json!({"kind":"Secret","metadata":{"name":infra::MENTAT_SECRET},"data":{"secret":STANDARD.encode(secret)}})).await?;
     }
-    let rendered = infra::render(spec, &ctx.ns, &peers);
+    let mut rendered = infra::render(spec, &ctx.ns, &peers);
+    // Mentat reads its key at startup. Roll one peer at a time when linking an offline mesh.
+    if spec["mentat"]["secretRef"].is_null() && desired["mentat_secret"].is_string() {
+        for obj in &mut rendered {
+            if obj["kind"] == "DaemonSet" && name(obj).starts_with(infra::MENTAT_NAME) {
+                let digest =
+                    &mut obj["spec"]["template"]["metadata"]["annotations"][infra::TEMPLATE_HASH];
+                *digest = json!(hash(&json!([digest, desired["mentat_secret"]])));
+            }
+        }
+    }
     let mut keep = HashSet::new();
     for obj in &rendered {
         keep.insert(name(obj));
@@ -61,7 +76,11 @@ async fn infrastructure(
     nodes::roll(ctx, &rendered, pods, nodes).await
 }
 
-async fn reconcile(ctx: &Context, reports: &mut nodes::Reports) -> Result<()> {
+async fn reconcile(
+    ctx: &Context,
+    reports: &mut nodes::Reports,
+    portal: &mut portal::Portal,
+) -> Result<()> {
     let mut clusters = ctx.list("KindlingCluster").await?;
     for obj in clusters.iter().filter(|o| name(o) != "default") {
         ctx.status(
@@ -83,8 +102,16 @@ async fn reconcile(ctx: &Context, reports: &mut nodes::Reports) -> Result<()> {
     let (kube_nodes, pods) = tokio::try_join!(ctx.list("Node"), ctx.list("Pod"))?;
     let mut nodes = nodes::join(ctx, spec, &kube_nodes).await?;
     reports.refresh(ctx, &mut nodes, &pods, spec).await;
-    let desired = Value::Null;
     let mut models = ctx.list("KindlingModel").await?;
+    encoder::overlay(&mut nodes);
+    if portal
+        .reconcile(ctx, cluster, &mut nodes, &models, &pods)
+        .await?
+    {
+        models = ctx.list("KindlingModel").await?;
+    }
+    models.retain(|m| m["metadata"]["deletionTimestamp"].is_null());
+    let desired = portal.desired();
     for m in &mut models {
         m["spec"] = serde_json::to_value(serde_json::from_value::<ModelSpec>(m["spec"].take())?)?;
     }
@@ -94,16 +121,18 @@ async fn reconcile(ctx: &Context, reports: &mut nodes::Reports) -> Result<()> {
         &nodes,
         &kube_nodes,
         &mut models,
-        &desired,
+        desired,
         &reports.loaders,
     )
     .await?;
-    infrastructure(ctx, cluster, &mut nodes, &pods).await?;
+    infrastructure(ctx, cluster, &mut nodes, &pods, desired).await?;
+    gateway::reconcile(ctx, cluster, desired).await?;
+    encoder::reconcile(ctx, cluster, &mut nodes, &models, &pods, portal).await?;
     models.sort_by_key(|m| {
-        models::validate(m, cluster, &nodes, &desired).is_err() || m["catalogConflict"] == true
+        models::validate(m, cluster, &nodes, desired).is_err() || m["catalogConflict"] == true
     });
     let valid = models.partition_point(|m| {
-        models::validate(m, cluster, &nodes, &desired).is_ok() && m["catalogConflict"] != true
+        models::validate(m, cluster, &nodes, desired).is_ok() && m["catalogConflict"] != true
     });
     let slots = if models[..valid]
         .iter()
@@ -121,7 +150,7 @@ async fn reconcile(ctx: &Context, reports: &mut nodes::Reports) -> Result<()> {
         &slots,
         chrono::Utc::now().timestamp(),
     );
-    models::reconcile(ctx, cluster, &nodes, &mut models, &desired).await?;
+    models::reconcile(ctx, cluster, &nodes, &mut models, desired).await?;
     nodes::save(ctx, &nodes).await?;
     let count = nodes.iter().filter(|n| ready(n)).count();
     let store = nodes
@@ -135,9 +164,27 @@ async fn reconcile(ctx: &Context, reports: &mut nodes::Reports) -> Result<()> {
         });
     let ok = store && mesh && count == nodes.len() && count > 0;
     let status = &cluster["status"];
-    ctx.status(cluster,json!({"mode":"Offline","observedGeneration":cluster["metadata"]["generation"],"nodes":{"joined":nodes.len(),"ready":count},"conditions":[
-        condition(status,"Ready",ok,if ok{"Available"}else{"Progressing"}),condition(status,"MeshReady",mesh,"PeerDiscovery"),condition(status,"ModelStoreReady",store,"LoaderStatus"),condition(status,"PortalLinked",false,"Offline")
-    ]})).await
+    let mode = if spec["portal"].is_null() {
+        "Offline"
+    } else {
+        "Portal"
+    };
+    ctx.status(
+        cluster,
+        json!({
+            "mode": mode,
+            "portal": portal.status(),
+            "observedGeneration": cluster["metadata"]["generation"],
+            "nodes": {"joined":nodes.len(), "ready":count},
+            "conditions": [
+                condition(status,"Ready",ok,if ok{"Available"}else{"Progressing"}),
+                condition(status,"MeshReady",mesh,"PeerDiscovery"),
+                condition(status,"ModelStoreReady",store,"LoaderStatus"),
+                portal.condition(status)
+            ]
+        }),
+    )
+    .await
 }
 
 #[tokio::main]
@@ -194,9 +241,10 @@ async fn main() -> Result<()> {
         });
     }
     let mut reports = nodes::Reports::default();
+    let mut portal = portal::Portal::default();
     info!(namespace = ctx.ns, "starting reconciliation");
     loop {
-        if let Err(e) = reconcile(&ctx, &mut reports).await {
+        if let Err(e) = reconcile(&ctx, &mut reports, &mut portal).await {
             warn!("reconcile: {e:#}");
         }
         tokio::select! {_=rx.recv()=>tokio::time::sleep(Duration::from_secs(1)).await,_=tokio::time::sleep(Duration::from_secs(5))=>()}

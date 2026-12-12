@@ -13,7 +13,6 @@ use serde_json::Value;
 use status::{Live, Sent, Snapshot};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
@@ -89,11 +88,6 @@ async fn main() -> Result<()> {
         }
         let live = match probe().await {
             Ok(p) => {
-                let used = p.inventory.device_memory_bytes.saturating_sub(
-                    p.device_free_bytes
-                        .unwrap_or(p.inventory.device_memory_bytes),
-                );
-                shared.used_bytes.store(used, Ordering::Relaxed);
                 if gate.is_none() {
                     gate = Some(tokio::spawn(donate::run(
                         p.clone(),

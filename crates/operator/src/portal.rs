@@ -1,0 +1,1342 @@
+//! Link to the Kindling portal (portal mode only).
+//!
+//! Every `interval_s` the operator posts what it sees (nodes, portal-managed replicas, usage
+//! buckets) to `POST /api/v1/kubernetes/sync` with the cluster token and receives, whenever the
+//! portal generation moved, the desired deployments. The desired state is written to Secret
+//! `kindling-portal-state` *before* it is applied, and loaded again at startup, so a portal outage
+//! never stops the cluster. Desired deployments become `KindlingModel`s with
+//! `placement.mode: Auto`; the operator itself decides where they run.
+//!
+//! Safety rules: a model is only ever changed or deleted when it carries the portal label *and*
+//! this cluster owns it; a hand-written model with the same name is left alone and reported; and
+//! nothing is deleted while the desired state is unknown (outage on a fresh start).
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use base64::{Engine, engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, SecondsFormat, Utc};
+use kindling_api::{ANNOTATION_MATCH, LABEL_DEPLOYMENT_ID, LABEL_OWNER, OWNER_PORTAL};
+use serde_json::{Map, Value, json};
+use tracing::{info, warn};
+
+use crate::infra::MENTAT_SECRET;
+use crate::usage::Usage;
+use crate::{Context, array, condition, name, owned, ready};
+
+const STATE_SECRET: &str = "kindling-portal-state";
+const INTERNAL_KEY_SECRET: &str = "kindling-internal-key";
+const INTERNAL_KEY_FIELD: &str = "api-key";
+// Same annotations the placement reads.
+const MIN_TESSERAX: &str = "kindlingai.dev/min-tesserax";
+const REQUIRES_RDMA: &str = "kindlingai.dev/requires-rdma";
+const PROTOCOL_VERSION: &str = kindling::PROTOCOL_VERSION;
+/// How long the Secrets the link maintains are trusted before they are read again.
+const VERIFY_EVERY: Duration = Duration::from_secs(60);
+/// Reported `live` figures older than this are withheld, like the node's own readiness.
+const LIVE_FRESH_SECS: i64 = 60;
+/// Wait after a 401 or 426: retrying faster cannot help.
+const BLOCKED_RETRY: Duration = Duration::from_secs(60);
+
+/// Wait after the n-th consecutive failure: 10, 20, 40, then 60 s.
+fn backoff(failures: u32) -> Duration {
+    Duration::from_secs(match failures {
+        0 | 1 => 10,
+        2 => 20,
+        3 => 40,
+        _ => 60,
+    })
+}
+
+#[derive(Debug, Default, PartialEq)]
+enum Link {
+    #[default]
+    Connecting,
+    Linked,
+    Unauthorized,
+    Unsupported(String),
+    Failed(String),
+}
+
+impl Link {
+    fn error(&self) -> Option<String> {
+        match self {
+            Link::Connecting | Link::Linked => None,
+            Link::Unauthorized => Some("the portal rejected the cluster token (401)".into()),
+            Link::Unsupported(m) | Link::Failed(m) => Some(m.clone()),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Portal {
+    usage: Usage,
+    /// Last desired state from the portal (or the state Secret). `Null` while unknown.
+    desired: Value,
+    /// Portal generation of the last accepted response.
+    generation: Option<u64>,
+    /// Generation of `desired`, sent back so the portal omits what we already have.
+    applied: u64,
+    cluster_id: Option<String>,
+    interval: Option<Duration>,
+    last_sync: Option<DateTime<Utc>>,
+    last_attempt: Option<DateTime<Utc>>,
+    next: Option<Instant>,
+    failures: u32,
+    link: Link,
+    /// Sync again at once (the portal cluster changed under us).
+    immediate: bool,
+    configured: bool,
+    identity: Option<(String, String)>,
+    loaded: bool,
+    /// Offline cleanup of everything the link created is done.
+    swept: bool,
+    kube_version: Option<String>,
+    verified: Option<Instant>,
+    /// Problems applying desired state, shown in the status next to the sync error.
+    notes: Vec<String>,
+}
+
+impl Portal {
+    /// The last desired state; `Null` offline or while unknown.
+    pub fn desired(&self) -> &Value {
+        &self.desired
+    }
+
+    /// `KindlingCluster.status.portal`.
+    pub fn status(&self) -> Value {
+        let mut o = Map::new();
+        let mut put = |k: &str, v: Value| {
+            o.insert(k.into(), v);
+        };
+        if let Some(id) = &self.cluster_id {
+            put("clusterId", json!(id));
+        }
+        if let Some(g) = self.generation {
+            put("generation", json!(g));
+        }
+        if self.cluster_id.is_some() {
+            put("appliedGeneration", json!(self.applied));
+        }
+        if let Some(t) = self.last_sync {
+            put("lastSyncTime", json!(rfc3339(t)));
+        }
+        if let Some(t) = self.last_attempt {
+            put("lastAttemptTime", json!(rfc3339(t)));
+            put("consecutiveFailures", json!(self.failures));
+        }
+        let error: Vec<_> = self
+            .link
+            .error()
+            .into_iter()
+            .chain(self.notes.clone())
+            .collect();
+        if !error.is_empty() {
+            put("error", json!(error.join("; ")));
+        }
+        Value::Object(o)
+    }
+
+    /// The `PortalLinked` condition.
+    pub fn condition(&self, old_status: &Value) -> Value {
+        let (ok, reason, message) = match (&self.link, self.configured) {
+            (_, false) => (false, "Offline", String::new()),
+            (Link::Linked, _) => (true, "Synced", String::new()),
+            (Link::Connecting, _) => (false, "Connecting", String::new()),
+            (Link::Unauthorized, _) => {
+                (false, "Unauthorized", self.link.error().unwrap_or_default())
+            }
+            (Link::Unsupported(m), _) => (false, "UnsupportedProtocol", m.clone()),
+            (Link::Failed(m), _) => (false, "SyncFailed", m.clone()),
+        };
+        let mut c = condition(old_status, "PortalLinked", ok, reason);
+        if !message.is_empty() {
+            c["message"] = json!(message);
+        }
+        c
+    }
+
+    /// A Campfire encoder key for `node`. `None` when the portal refuses (donation disabled,
+    /// 403) or rate-limits (429): the caller keeps the key it has or reports `unsupported`.
+    pub async fn encoder_key(
+        &self,
+        ctx: &Context,
+        cluster: &Value,
+        node: &str,
+    ) -> Result<Option<String>> {
+        let (url, token) = endpoint(ctx, cluster).await?;
+        mint_key(&ctx.http, &url, &token, node).await
+    }
+
+    pub async fn reconcile(
+        &mut self,
+        ctx: &Context,
+        cluster: &Value,
+        nodes: &mut [Value],
+        models: &[Value],
+        pods: &[Value],
+    ) -> Result<bool> {
+        if cluster["spec"]["portal"].is_null() {
+            for node in nodes {
+                if let Some(status) = node["status"].as_object_mut() {
+                    status.remove("machineId");
+                }
+            }
+            return self.unlink(ctx, cluster, models).await;
+        }
+        let identity = (
+            text(&cluster["metadata"], "uid").to_owned(),
+            portal_url(cluster),
+        );
+        if self.identity.as_ref() != Some(&identity) {
+            *self = Self {
+                identity: Some(identity),
+                ..Default::default()
+            };
+        }
+        self.configured = true;
+        self.swept = false;
+        if !self.loaded {
+            self.load(ctx, cluster).await?;
+            self.loaded = true;
+            if !self.desired.is_null() {
+                return self.apply(ctx, cluster, models).await;
+            }
+        }
+        self.sync(ctx, cluster, nodes, models, pods).await;
+        self.apply(ctx, cluster, models).await
+    }
+
+    /// Portal removed from the spec: forget the link and delete what it created.
+    async fn unlink(&mut self, ctx: &Context, cluster: &Value, models: &[Value]) -> Result<bool> {
+        if self.configured {
+            *self = Portal::default();
+        }
+        if self.swept {
+            return Ok(false);
+        }
+        let mut changed = false;
+        for m in models.iter().filter(|m| mine(m, cluster)) {
+            ctx.delete("KindlingModel", name(m), false).await?;
+            changed = true;
+        }
+        for secret in [STATE_SECRET, INTERNAL_KEY_SECRET] {
+            if ctx
+                .get("Secret", secret)
+                .await?
+                .is_some_and(|s| owned(&s, cluster))
+            {
+                ctx.delete("Secret", secret, false).await?;
+            }
+        }
+        self.swept = true;
+        Ok(changed)
+    }
+
+    async fn load(&mut self, ctx: &Context, cluster: &Value) -> Result<()> {
+        let Some(secret) = ctx.get("Secret", STATE_SECRET).await? else {
+            return Ok(());
+        };
+        if !owned(&secret, cluster) {
+            return Ok(());
+        }
+        let url = portal_url(cluster);
+        match parse_state(&secret, &url) {
+            Some((generation, cluster_id, desired)) => {
+                info!(generation, "loaded desired state from {STATE_SECRET}");
+                self.generation = Some(generation);
+                self.applied = generation;
+                self.cluster_id = cluster_id;
+                self.desired = desired;
+            }
+            None => warn!("ignoring unusable {STATE_SECRET}"),
+        }
+        Ok(())
+    }
+
+    async fn sync(
+        &mut self,
+        ctx: &Context,
+        cluster: &Value,
+        nodes: &mut [Value],
+        models: &[Value],
+        pods: &[Value],
+    ) {
+        if self.next.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        let now = Utc::now();
+        self.last_attempt = Some(now);
+        let link = match self.exchange(ctx, cluster, nodes, models, pods).await {
+            Ok(link) => link,
+            Err(e) => Link::Failed(format!("{e:#}")),
+        };
+        if link != self.link {
+            match link.error() {
+                Some(e) => warn!("portal sync: {e}"),
+                None => info!("portal linked"),
+            }
+        }
+        self.link = link;
+        let delay = match &self.link {
+            Link::Linked => {
+                self.failures = 0;
+                self.last_sync = Some(now);
+                if std::mem::take(&mut self.immediate) {
+                    Duration::ZERO
+                } else {
+                    self.interval.unwrap_or(Duration::from_secs(10))
+                }
+            }
+            Link::Unauthorized | Link::Unsupported(_) => {
+                self.failures += 1;
+                BLOCKED_RETRY
+            }
+            Link::Connecting | Link::Failed(_) => {
+                self.failures += 1;
+                backoff(self.failures)
+            }
+        };
+        self.next = Some(Instant::now() + delay);
+    }
+
+    async fn exchange(
+        &mut self,
+        ctx: &Context,
+        cluster: &Value,
+        nodes: &mut [Value],
+        models: &[Value],
+        pods: &[Value],
+    ) -> Result<Link> {
+        let (url, token) = endpoint(ctx, cluster).await?;
+        let buckets = match self.usage.prepare(ctx, models, pods).await {
+            Ok(b) => Some(b),
+            Err(e) => {
+                warn!("usage: {e:#}");
+                None
+            }
+        };
+        let kube_version = match self.kube_version.clone() {
+            Some(v) => v,
+            None => match ctx.client.apiserver_version().await {
+                Ok(info) => self.kube_version.insert(info.git_version).clone(),
+                Err(e) => {
+                    warn!("kubernetes version: {e}");
+                    "unknown".into()
+                }
+            },
+        };
+        let body = json!({
+            "operator_version": env!("CARGO_PKG_VERSION"),
+            "kube_version": kube_version,
+            "applied_generation": self.applied,
+            "hf_token_set": hf_token_set(ctx, cluster).await,
+            "nodes": nodes_report(nodes, Utc::now()),
+            "replicas": replicas_report(cluster, models, &self.desired),
+            "buckets": serde_json::to_value(buckets.as_deref().unwrap_or_default())?,
+        });
+        Ok(
+            match post(
+                &ctx.http,
+                &format!("{url}/api/v1/kubernetes/sync"),
+                &token,
+                &body,
+            )
+            .await
+            {
+                Reply::Ok(resp) => {
+                    // The portal has the buckets now, whatever happens to the desired state next.
+                    if buckets.is_some() {
+                        self.usage.ack();
+                    }
+                    let desired = self.absorb(&resp)?;
+                    assign_machines(nodes, &resp["nodes"]);
+                    if let Some(desired) = desired {
+                        self.persist(ctx, cluster, &url, &desired)
+                            .await
+                            .context("persisting desired state")?;
+                        self.applied = self.generation.unwrap_or_default();
+                        self.desired = desired;
+                        self.verified = None;
+                    }
+                    Link::Linked
+                }
+                Reply::Unauthorized => Link::Unauthorized,
+                Reply::Unsupported(m) => Link::Unsupported(m),
+                Reply::Rejected(code, m) => Link::Failed(format!("portal returned {code}: {m}")),
+                Reply::Failed(m) => Link::Failed(m),
+            },
+        )
+    }
+
+    /// Reads a sync response. Returns the desired state when the portal sent a new one.
+    fn absorb(&mut self, resp: &Value) -> Result<Option<Value>> {
+        let generation = resp["generation"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("sync response has no generation"))?;
+        let cluster_id = resp["cluster_id"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| anyhow!("sync response has no cluster_id"))?;
+        let desired = match &resp["desired"] {
+            Value::Null => None,
+            d if d["deployments"].is_array() => Some(d.clone()),
+            _ => bail!("sync response has malformed desired state"),
+        };
+        if self.cluster_id.as_deref().is_some_and(|c| c != cluster_id) && desired.is_none() {
+            // The token now belongs to another portal cluster: what we applied is not its state.
+            self.applied = 0;
+            self.immediate = true;
+        }
+        self.cluster_id = Some(cluster_id.to_owned());
+        self.generation = Some(generation);
+        self.interval = Some(Duration::from_secs(
+            resp["interval_s"].as_u64().unwrap_or(10).clamp(5, 300),
+        ));
+        Ok(desired)
+    }
+
+    async fn persist(
+        &self,
+        ctx: &Context,
+        cluster: &Value,
+        url: &str,
+        desired: &Value,
+    ) -> Result<()> {
+        let state = json!({
+            "url": url,
+            "cluster_id": self.cluster_id,
+            "generation": self.generation,
+            "desired": desired,
+        });
+        let secret = json!({"kind":"Secret","metadata":{"name":STATE_SECRET},
+            "data":{"state":STANDARD.encode(serde_json::to_vec(&state)?)}});
+        ctx.apply(cluster, secret).await
+    }
+
+    /// Makes the cluster match the desired state. Never deletes while the state is unknown.
+    async fn apply(&mut self, ctx: &Context, cluster: &Value, models: &[Value]) -> Result<bool> {
+        self.notes.clear();
+        if self.desired.is_null() {
+            return Ok(false);
+        }
+        let mut first = self.ensure_secrets(ctx, cluster).await.err();
+        let plan = plan(cluster, models, &self.desired);
+        let changed = !plan.apply.is_empty() || !plan.delete.is_empty();
+        self.notes = plan.notes;
+        for obj in plan.apply {
+            if let Err(e) = ctx.apply(cluster, obj.clone()).await {
+                self.notes.push(format!("{}: {e:#}", name(&obj)));
+                first.get_or_insert(e);
+            }
+        }
+        for stale in plan.delete {
+            if let Err(e) = ctx.delete("KindlingModel", &stale, false).await {
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(changed), Err)
+    }
+
+    /// The internal key the gateways and the usage scrape use against portal models, and the
+    /// mentat mesh secret the portal derives for the cluster.
+    async fn ensure_secrets(&mut self, ctx: &Context, cluster: &Value) -> Result<()> {
+        if self.verified.is_some_and(|t| t.elapsed() < VERIFY_EVERY) {
+            return Ok(());
+        }
+        let has_key = ctx
+            .get("Secret", INTERNAL_KEY_SECRET)
+            .await?
+            .is_some_and(|s| {
+                s["data"][INTERNAL_KEY_FIELD]
+                    .as_str()
+                    .is_some_and(|k| !k.is_empty())
+            });
+        if !has_key {
+            let key = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+            let secret = json!({"kind":"Secret","metadata":{"name":INTERNAL_KEY_SECRET},
+                "data":{INTERNAL_KEY_FIELD: STANDARD.encode(key)}});
+            ctx.apply(cluster, secret).await?;
+        }
+        let spec = &cluster["spec"]["mentat"];
+        if spec["enabled"] != false && spec["secretRef"].is_null() {
+            match self.desired["mentat_secret"].as_str() {
+                Some(want) if valid_mentat_secret(want) => {
+                    let current = ctx.secret(MENTAT_SECRET, "secret").await.ok();
+                    if current.as_deref() != Some(want) {
+                        let secret = json!({"kind":"Secret","metadata":{"name":MENTAT_SECRET},
+                            "data":{"secret": STANDARD.encode(want)}});
+                        ctx.apply(cluster, secret).await?;
+                    }
+                }
+                Some(_) => warn!("portal sent a mentat secret that is not 64 hex characters"),
+                None => {}
+            }
+        }
+        self.verified = Some(Instant::now());
+        Ok(())
+    }
+}
+
+fn valid_mentat_secret(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn rfc3339(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn portal_url(cluster: &Value) -> String {
+    cluster["spec"]["portal"]["url"]
+        .as_str()
+        .unwrap_or("https://app.kindlingai.dev")
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+async fn endpoint(ctx: &Context, cluster: &Value) -> Result<(String, String)> {
+    let r = &cluster["spec"]["portal"]["tokenSecretRef"];
+    let (Some(secret), Some(key)) = (r["name"].as_str(), r["key"].as_str()) else {
+        bail!("spec.portal.tokenSecretRef is not set");
+    };
+    let token = ctx
+        .secret(secret, key)
+        .await
+        .with_context(|| format!("reading the portal token from Secret {secret}"))?;
+    if token.is_empty() {
+        bail!("the portal token Secret is empty");
+    }
+    Ok((portal_url(cluster), token))
+}
+
+async fn hf_token_set(ctx: &Context, cluster: &Value) -> bool {
+    let r = &cluster["spec"]["modelStore"]["hfTokenSecretRef"];
+    match (r["name"].as_str(), r["key"].as_str()) {
+        (Some(n), Some(k)) => ctx.secret(n, k).await.is_ok_and(|t| !t.is_empty()),
+        _ => false,
+    }
+}
+
+// ---- persisted state -------------------------------------------------------------------
+
+/// `(generation, cluster id, desired)` of the state Secret; `None` when it is for another
+/// portal, malformed, or without deployments.
+fn parse_state(secret: &Value, url: &str) -> Option<(u64, Option<String>, Value)> {
+    let raw = STANDARD.decode(secret["data"]["state"].as_str()?).ok()?;
+    let state: Value = serde_json::from_slice(&raw).ok()?;
+    if state["url"].as_str()? != url || !state["desired"]["deployments"].is_array() {
+        return None;
+    }
+    Some((
+        state["generation"].as_u64()?,
+        state["cluster_id"].as_str().map(str::to_owned),
+        state["desired"].clone(),
+    ))
+}
+
+// ---- sync request ----------------------------------------------------------------------
+
+fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or_default()
+}
+
+fn nodes_report(nodes: &[Value], now: DateTime<Utc>) -> Vec<Value> {
+    nodes
+        .iter()
+        .filter(|n| n["status"]["inventory"].is_object())
+        .map(|n| {
+            let inv = &n["status"]["inventory"];
+            let host = inv["hostname"]
+                .as_str()
+                .filter(|h| !h.is_empty())
+                .unwrap_or(name(n));
+            json!({
+                "name": name(n),
+                "class": n["status"]["nodeClass"],
+                "ready": ready(n),
+                "schedulable": n["spec"]["schedulable"] != false,
+                "tesserax_version": text(inv, "tesseraxVersion"),
+                "machine": {
+                    "hostname": host,
+                    "os": text(inv, "os"),
+                    "arch": text(inv, "arch"),
+                    "device": text(inv, "device"),
+                    "backend": text(inv, "backend"),
+                    "device_arch": text(inv, "deviceArch"),
+                    "driver": text(inv, "driver"),
+                    "shares_host_memory": inv["sharesHostMemory"] == true,
+                    "device_memory_bytes": inv["deviceMemoryBytes"].as_u64().unwrap_or_default(),
+                    "host_memory_bytes": inv["hostMemoryBytes"].as_u64().unwrap_or_default(),
+                },
+                "live": live_report(&n["status"]["live"], now),
+                "net": net_report(&n["status"]["net"]),
+                "encoder": encoder_report(n),
+            })
+        })
+        .collect()
+}
+
+fn live_report(live: &Value, now: DateTime<Utc>) -> Value {
+    let fresh = live["observedAt"]
+        .as_str()
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .is_some_and(|t| (now - t.with_timezone(&Utc)).num_seconds() <= LIVE_FRESH_SECS);
+    if !fresh {
+        return Value::Null;
+    }
+    json!({
+        "host_available_bytes": live["hostAvailableBytes"].as_u64().unwrap_or_default(),
+        "device_free_bytes": live["deviceFreeBytes"].as_u64(),
+        "disk_free_bytes": live["diskFreeBytes"].as_u64().unwrap_or_default(),
+        "weights": {},
+        "proxy_error": null,
+    })
+}
+
+fn net_report(net: &Value) -> Value {
+    if !net.is_object() {
+        return Value::Null;
+    }
+    let interfaces: Vec<_> = array(&net["interfaces"])
+        .iter()
+        .map(|i| {
+            json!({"name": text(i, "name"), "addrs": array(&i["addrs"]),
+                "default_route": i["defaultRoute"] == true, "rdma": array(&i["rdma"])})
+        })
+        .collect();
+    json!({"interfaces": interfaces, "memlock_unlimited": net["memlockUnlimited"] == true})
+}
+
+/// `{kind, id, state, active_s_total}`: the encoder's own record, else derived from the
+/// node's reservation.
+fn encoder_report(n: &Value) -> Value {
+    let e = &n["status"]["encoder"];
+    let Some(state) = e["state"].as_str().filter(|s| !s.is_empty()) else {
+        return Value::Null;
+    };
+    let contribution = n["status"]["reservedFor"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("contribution/"));
+    let kind = e["kind"].as_str().unwrap_or(if contribution.is_some() {
+        "contribution"
+    } else {
+        "donate"
+    });
+    let id = (kind == "contribution")
+        .then(|| e["id"].as_str().or(contribution))
+        .flatten();
+    json!({"kind": kind, "id": id, "state": state,
+        "active_s_total": e["activeSecondsTotal"].as_u64().unwrap_or_default()})
+}
+
+fn label<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
+    obj["metadata"]["labels"][key].as_str()
+}
+
+/// A model this link created and may change or delete.
+fn mine(model: &Value, cluster: &Value) -> bool {
+    label(model, LABEL_OWNER) == Some(OWNER_PORTAL) && owned(model, cluster)
+}
+
+fn desired_ids(desired: &Value) -> HashSet<&str> {
+    array(&desired["deployments"])
+        .iter()
+        .filter_map(|d| d["deployment_id"].as_str())
+        .collect()
+}
+
+/// Rank states of the portal-managed replicas, as the portal sync expects them.
+fn replicas_report(cluster: &Value, models: &[Value], desired: &Value) -> Vec<Value> {
+    let ids = desired_ids(desired);
+    let mut out = vec![];
+    for m in models.iter().filter(|m| mine(m, cluster)) {
+        let Some(id) = label(m, LABEL_DEPLOYMENT_ID).filter(|id| ids.contains(id)) else {
+            continue;
+        };
+        for r in array(&m["status"]["replicas"]) {
+            let state = r["state"].as_str().unwrap_or("pending");
+            let ranks: Vec<_> = array(&r["ranks"])
+                .iter()
+                .filter_map(|k| {
+                    let instance = k["instanceId"].as_str().filter(|i| !i.is_empty())?;
+                    let progress = &k["progress"];
+                    Some(json!({
+                        "rank": k["rank"].as_u64().unwrap_or_default(),
+                        "node": k["node"],
+                        "instance_id": instance,
+                        "state": k["state"].as_str().unwrap_or(state),
+                        "progress": progress.is_object().then(|| json!({
+                            "done": progress["done"].as_u64().unwrap_or_default(),
+                            "total": progress["total"].as_u64().unwrap_or_default()})),
+                        "resident_bytes": k["residentBytes"].as_u64().unwrap_or_default(),
+                        "load_seconds": k["loadSeconds"].as_f64(),
+                    }))
+                })
+                .collect();
+            out.push(json!({
+                "deployment_id": id,
+                "replica": r["index"].as_u64().unwrap_or_default(),
+                "start_seq": r["startSeq"].as_u64().unwrap_or(1),
+                "state": state,
+                "reason": r["reason"],
+                "ranks": ranks,
+            }));
+        }
+    }
+    out
+}
+
+/// Stores the portal's machine ids in the in-memory `KindlingNode`s; the caller saves them.
+fn assign_machines(nodes: &mut [Value], machines: &Value) {
+    for n in nodes {
+        if let Some(id) = machines[name(n)].as_str().filter(|id| !id.is_empty()) {
+            n["status"]["machineId"] = json!(id);
+        }
+    }
+}
+
+// ---- desired state -> KindlingModels ----------------------------------------------------
+
+fn valid_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 40
+        && !n.starts_with('-')
+        && !n.ends_with('-')
+        && n.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The `KindlingModel` for one desired deployment.
+fn render(d: &Value) -> Result<Value, String> {
+    let id = d["deployment_id"].as_str().filter(|i| !i.is_empty());
+    let recipe = d["recipe_toml"].as_str().filter(|r| !r.is_empty());
+    let budget = d["budget_bytes"].as_u64().filter(|b| *b > 0);
+    let (Some(id), Some(recipe), Some(budget)) = (id, recipe, budget) else {
+        return Err("deployment lacks deployment_id, recipe_toml or budget_bytes".into());
+    };
+    let mut spec = json!({
+        "recipe": {"toml": recipe},
+        "workload": d["workload"].as_str().unwrap_or("llm"),
+        "memoryBytes": budget,
+        "replicas": d["replicas"].as_u64().unwrap_or(1),
+        "ranks": d["ranks"].as_u64().unwrap_or(1),
+        "startSeq": d["start_seq"].as_u64().unwrap_or(1),
+        "placement": {"mode": "Auto"},
+        "apiKeySecretRef": {"name": INTERNAL_KEY_SECRET, "key": INTERNAL_KEY_FIELD},
+    });
+    let k = &d["knobs"];
+    let mut knobs = Map::new();
+    for (from, to) in [
+        ("max_model_len", "maxModelLen"),
+        ("slots", "slots"),
+        ("kv_cache_tokens", "kvCacheTokens"),
+    ] {
+        if let Some(v) = k[from].as_u64() {
+            knobs.insert(to.into(), json!(v));
+        }
+    }
+    spec["knobs"] = Value::Object(knobs);
+    if let Some(n) = k["served_model_name"].as_str().filter(|n| !n.is_empty()) {
+        spec["servedModelName"] = json!(n);
+    }
+    let mut annotations = Map::new();
+    if d["match"].is_object() {
+        annotations.insert(ANNOTATION_MATCH.into(), json!(d["match"].to_string()));
+    }
+    if let Some(v) = d["min_tesserax"].as_str().filter(|v| !v.is_empty()) {
+        annotations.insert(MIN_TESSERAX.into(), json!(v));
+    }
+    if d["requires_rdma"] == true {
+        annotations.insert(REQUIRES_RDMA.into(), json!("true"));
+    }
+    Ok(json!({
+        "kind": "KindlingModel",
+        "metadata": {
+            "name": text(d, "name"),
+            "labels": {LABEL_OWNER: OWNER_PORTAL, LABEL_DEPLOYMENT_ID: id},
+            "annotations": annotations,
+        },
+        "spec": spec,
+    }))
+}
+
+/// Null, empty string and absent are the same.
+fn blank(v: &Value) -> Value {
+    match v {
+        Value::String(s) if s.is_empty() => Value::Null,
+        v => v.clone(),
+    }
+}
+
+fn without_nulls(v: &Value) -> Value {
+    Value::Object(
+        v.as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    )
+}
+
+/// Whether `live` (as the operator reads it, defaults filled in) departs from what `want` renders.
+fn differs(live: &Value, want: &Value) -> bool {
+    let (ls, ws) = (&live["spec"], &want["spec"]);
+    let spec_keys = [
+        "recipe",
+        "workload",
+        "servedModelName",
+        "memoryBytes",
+        "replicas",
+        "ranks",
+        "startSeq",
+        "apiKeySecretRef",
+    ];
+    spec_keys.iter().any(|k| blank(&ls[k]) != blank(&ws[k]))
+        || without_nulls(&ls["knobs"]) != without_nulls(&ws["knobs"])
+        || ls["placement"]["mode"] != ws["placement"]["mode"]
+        || [LABEL_OWNER, LABEL_DEPLOYMENT_ID]
+            .iter()
+            .any(|k| label(live, k) != label(want, k))
+        || [ANNOTATION_MATCH, MIN_TESSERAX, REQUIRES_RDMA]
+            .iter()
+            .any(|k| {
+                live["metadata"]["annotations"][k].as_str()
+                    != want["metadata"]["annotations"][k].as_str()
+            })
+}
+
+#[derive(Debug, Default)]
+struct Plan {
+    apply: Vec<Value>,
+    delete: Vec<String>,
+    notes: Vec<String>,
+}
+
+/// What to change so the portal's models match `desired`. Empty while `desired` is unknown.
+fn plan(cluster: &Value, models: &[Value], desired: &Value) -> Plan {
+    let mut plan = Plan::default();
+    if desired.is_null() {
+        return plan;
+    }
+    let mut keep = HashSet::new();
+    for d in array(&desired["deployments"]) {
+        let id = text(d, "name");
+        if !valid_name(id) {
+            plan.notes
+                .push(format!("deployment name `{id}` is not a valid model name"));
+            continue;
+        }
+        // A malformed entry still reserves its name: its model must not be deleted for it.
+        if !keep.insert(id.to_owned()) {
+            plan.notes
+                .push(format!("deployment name `{id}` is listed twice"));
+            continue;
+        }
+        let want = match render(d) {
+            Ok(w) => w,
+            Err(e) => {
+                plan.notes.push(format!("{id}: {e}"));
+                continue;
+            }
+        };
+        match models.iter().find(|m| name(m) == id) {
+            Some(m) if !mine(m, cluster) => plan.notes.push(format!(
+                "{id}: a KindlingModel with this name already exists and is not managed by the portal"
+            )),
+            Some(m) if !differs(m, &want) => {}
+            _ => plan.apply.push(want),
+        }
+    }
+    plan.delete = models
+        .iter()
+        .filter(|m| mine(m, cluster) && !keep.contains(name(m)))
+        .map(|m| name(m).to_owned())
+        .collect();
+    plan
+}
+
+// ---- HTTP -------------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum Reply {
+    Ok(Value),
+    Unauthorized,
+    Unsupported(String),
+    /// Any other status.
+    Rejected(u16, String),
+    Failed(String),
+}
+
+async fn post(http: &reqwest::Client, url: &str, token: &str, body: &Value) -> Reply {
+    let res = match http
+        .post(url)
+        .bearer_auth(token)
+        .header("X-Protocol-Version", PROTOCOL_VERSION)
+        .json(body)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return Reply::Failed(format!("portal unreachable: {}", e.without_url())),
+    };
+    let status = res.status();
+    let versions = res
+        .headers()
+        .get("X-Protocol-Versions")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body = match res.bytes().await {
+        Ok(b) => b,
+        Err(e) => return Reply::Failed(format!("portal response: {}", e.without_url())),
+    };
+    let message = || {
+        let t = String::from_utf8_lossy(&body);
+        let t = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| t.into_owned());
+        t.chars().take(200).collect::<String>()
+    };
+    match status.as_u16() {
+        200..=299 => match serde_json::from_slice(&body) {
+            Ok(v) => Reply::Ok(v),
+            Err(e) => Reply::Failed(format!("portal sent invalid JSON: {e}")),
+        },
+        401 => Reply::Unauthorized,
+        426 => Reply::Unsupported(match versions {
+            Some(v) => format!(
+                "the portal does not support protocol {PROTOCOL_VERSION} (it supports {v}): upgrade the operator"
+            ),
+            None => format!(
+                "the portal does not support protocol {PROTOCOL_VERSION}: {}",
+                message()
+            ),
+        }),
+        code => Reply::Rejected(code, message()),
+    }
+}
+
+async fn mint_key(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    node: &str,
+) -> Result<Option<String>> {
+    match post(
+        http,
+        &format!("{url}/api/v1/kubernetes/encoder/key"),
+        token,
+        &json!({"node": node}),
+    )
+    .await
+    {
+        Reply::Ok(v) => match v["key"].as_str().filter(|k| !k.is_empty()) {
+            Some(k) => Ok(Some(k.to_owned())),
+            None => bail!("the portal returned no encoder key"),
+        },
+        Reply::Rejected(403 | 429, _) => Ok(None),
+        Reply::Unauthorized => bail!("the portal rejected the cluster token (401)"),
+        Reply::Unsupported(m) | Reply::Failed(m) => bail!(m),
+        Reply::Rejected(code, m) => bail!("portal returned {code}: {m}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn cluster() -> Value {
+        json!({"kind":"KindlingCluster","metadata":{"name":"default","uid":"c1"},"spec":{}})
+    }
+
+    fn deployment(id: &str, n: &str) -> Value {
+        json!({"deployment_id": id, "name": n, "start_seq": 2, "workload": "llm",
+            "recipe_toml": "[model]\nname=\"x\"", "budget_bytes": 1000, "replicas": 2, "ranks": 1,
+            "knobs": {"max_model_len": 4096, "slots": null},
+            "min_tesserax": "0.8.0", "requires_rdma": false,
+            "match": {"backend": "cuda", "device_match": ""}})
+    }
+
+    fn portal_model(id: &str, n: &str, owner_uid: &str) -> Value {
+        let mut m = render(&deployment(id, n)).unwrap();
+        m["metadata"]["ownerReferences"] = json!([{"controller": true, "uid": owner_uid}]);
+        m
+    }
+
+    #[test]
+    fn backoff_steps_then_caps() {
+        let secs: Vec<_> = (1..=6).map(|n| backoff(n).as_secs()).collect();
+        assert_eq!(secs, [10, 20, 40, 60, 60, 60]);
+    }
+
+    #[test]
+    fn render_maps_the_deployment() {
+        let m = render(&deployment("d1", "qwen")).unwrap();
+        assert_eq!(m["metadata"]["labels"][LABEL_OWNER], "portal");
+        assert_eq!(m["metadata"]["labels"][LABEL_DEPLOYMENT_ID], "d1");
+        assert_eq!(m["metadata"]["annotations"][MIN_TESSERAX], "0.8.0");
+        assert!(m["metadata"]["annotations"].get(REQUIRES_RDMA).is_none());
+        let matched: Value = serde_json::from_str(
+            m["metadata"]["annotations"][ANNOTATION_MATCH]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(matched["backend"], "cuda");
+        assert_eq!(m["spec"]["placement"]["mode"], "Auto");
+        assert_eq!(m["spec"]["memoryBytes"], 1000);
+        assert_eq!(m["spec"]["knobs"], json!({"maxModelLen": 4096}));
+        assert_eq!(
+            m["spec"]["apiKeySecretRef"]["name"],
+            "kindling-internal-key"
+        );
+        assert!(render(&json!({"deployment_id": "d", "name": "a", "recipe_toml": "x"})).is_err());
+    }
+
+    #[test]
+    fn drift_is_detected_against_a_defaulted_object() {
+        let want = render(&deployment("d1", "qwen")).unwrap();
+        let mut live = want.clone();
+        // What the operator reads back: defaults filled in and nulls kept.
+        live["spec"]["knobs"] = json!({"maxModelLen": 4096, "slots": null, "kvCacheTokens": null});
+        live["spec"]["servedModelName"] = json!("");
+        live["spec"]["placement"] = json!({"mode": "Auto", "nodes": []});
+        live["spec"]["mentatShape"] = json!("mesh");
+        assert!(!differs(&live, &want));
+        let edits: [(&str, Value); 5] = [
+            ("/spec/replicas", json!(3)),
+            ("/spec/knobs/maxModelLen", json!(8192)),
+            ("/spec/startSeq", json!(5)),
+            (
+                "/metadata/labels/kindlingai.dev~1deployment-id",
+                json!("d2"),
+            ),
+            (
+                "/metadata/annotations/kindlingai.dev~1min-tesserax",
+                json!("0.9.0"),
+            ),
+        ];
+        for (path, value) in edits {
+            let mut drifted = live.clone();
+            *drifted.pointer_mut(path).unwrap() = value;
+            assert!(differs(&drifted, &want), "{path}");
+        }
+        let mut rdma = live.clone();
+        rdma["metadata"]["annotations"][REQUIRES_RDMA] = json!("true");
+        assert!(differs(&rdma, &want));
+    }
+
+    #[test]
+    fn plan_never_touches_foreign_models_and_waits_for_known_state() {
+        let c = cluster();
+        let desired = json!({"deployments": [deployment("d1", "qwen"), deployment("d2", "taken")]});
+        let handwritten = json!({"metadata": {"name": "taken"}, "spec": {}});
+        let stale = portal_model("d9", "old", "c1");
+        let other_cluster = portal_model("d8", "alien", "someone-else");
+        let mut unlabeled = portal_model("d7", "mine-by-hand", "c1");
+        unlabeled["metadata"]["labels"] = json!({});
+        let models = [handwritten, stale, other_cluster, unlabeled];
+
+        let p = plan(&c, &models, &desired);
+        let applied: Vec<_> = p.apply.iter().map(name).collect();
+        assert_eq!(applied, ["qwen"]);
+        assert_eq!(p.delete, ["old"]);
+        assert_eq!(p.notes.len(), 1);
+        assert!(p.notes[0].starts_with("taken:"));
+
+        let unknown = plan(&c, &models, &Value::Null);
+        assert!(unknown.apply.is_empty() && unknown.delete.is_empty());
+    }
+
+    #[test]
+    fn malformed_entry_keeps_its_model() {
+        let c = cluster();
+        let mut broken = deployment("d1", "qwen");
+        broken["budget_bytes"] = json!(0);
+        let models = [portal_model("d1", "qwen", "c1")];
+        let p = plan(&c, &models, &json!({"deployments": [broken]}));
+        assert!(p.apply.is_empty() && p.delete.is_empty());
+        assert_eq!(p.notes.len(), 1);
+    }
+
+    #[test]
+    fn unchanged_model_is_not_applied_again() {
+        let c = cluster();
+        let models = [portal_model("d1", "qwen", "c1")];
+        let p = plan(
+            &c,
+            &models,
+            &json!({"deployments": [deployment("d1", "qwen")]}),
+        );
+        assert!(p.apply.is_empty() && p.delete.is_empty() && p.notes.is_empty());
+    }
+
+    fn node() -> Value {
+        json!({"metadata": {"name": "spark-1"}, "spec": {},
+            "status": {"nodeClass": "dgx", "conditions": [{"type": "Ready", "status": "True"}],
+                "inventory": {"os": "linux", "arch": "aarch64", "device": "GB10", "backend": "cuda",
+                    "deviceArch": "sm_121", "driver": "580", "sharesHostMemory": true,
+                    "deviceMemoryBytes": 128, "hostMemoryBytes": 128, "tesseraxVersion": "0.9.0"},
+                "live": {"hostAvailableBytes": 50, "deviceFreeBytes": 40, "diskFreeBytes": 9,
+                    "observedAt": "2026-01-01T00:00:30Z"},
+                "net": {"interfaces": [{"name": "e0", "addrs": ["10.0.0.1"], "defaultRoute": true,
+                    "rdma": ["mlx5_0"]}], "memlockUnlimited": true},
+                "encoder": {"state": "encoding", "activeSecondsTotal": 7}}})
+    }
+
+    #[test]
+    fn nodes_are_reported_in_agent_shapes() {
+        let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:50Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut bare = node();
+        bare["metadata"]["name"] = json!("fresh");
+        bare["status"]["inventory"] = Value::Null;
+        let report = nodes_report(&[node(), bare], now);
+        assert_eq!(report.len(), 1);
+        let n = &report[0];
+        assert_eq!(n["name"], "spark-1");
+        assert_eq!(
+            (n["ready"].as_bool(), n["schedulable"].as_bool()),
+            (Some(true), Some(true))
+        );
+        assert_eq!(n["machine"]["hostname"], "spark-1");
+        assert_eq!(n["machine"]["device_arch"], "sm_121");
+        assert_eq!(n["machine"]["shares_host_memory"], true);
+        assert_eq!(n["live"]["device_free_bytes"], 40);
+        assert_eq!(n["net"]["interfaces"][0]["rdma"], json!(["mlx5_0"]));
+        assert_eq!(
+            n["encoder"],
+            json!({"kind": "donate", "id": null, "state": "encoding", "active_s_total": 7})
+        );
+
+        // Live figures older than a minute are withheld rather than reported as current.
+        let later = now + chrono::Duration::seconds(120);
+        assert!(nodes_report(&[node()], later)[0]["live"].is_null());
+    }
+
+    #[test]
+    fn encoder_kind_follows_the_reservation() {
+        let mut n = node();
+        n["status"]["reservedFor"] = json!("contribution/c9");
+        assert_eq!(encoder_report(&n)["kind"], "contribution");
+        assert_eq!(encoder_report(&n)["id"], "c9");
+        n["status"]["encoder"]["kind"] = json!("donate");
+        assert_eq!(encoder_report(&n)["kind"], "donate");
+        n["status"]["encoder"]["state"] = Value::Null;
+        assert!(encoder_report(&n).is_null());
+    }
+
+    #[test]
+    fn replicas_cover_portal_models_the_portal_still_lists() {
+        let c = cluster();
+        let desired = json!({"deployments": [deployment("d1", "qwen")]});
+        let mut live = portal_model("d1", "qwen", "c1");
+        live["status"] = json!({"replicas": [{"index": 1, "startSeq": 2, "state": "loading", "ranks": [
+            {"rank": 0, "node": "spark-1", "instanceId": "abc", "progress": {"done": 5, "total": 9}},
+            {"rank": 1, "node": "spark-2"}]}]});
+        let removed = portal_model("d2", "gone", "c1");
+        let handwritten =
+            json!({"metadata": {"name": "mine"}, "status": {"replicas": [{"index": 0}]}});
+        let report = replicas_report(&c, &[live, removed, handwritten], &desired);
+        assert_eq!(report.len(), 1);
+        let r = &report[0];
+        assert_eq!(
+            (
+                r["deployment_id"].as_str(),
+                r["replica"].as_u64(),
+                r["state"].as_str()
+            ),
+            (Some("d1"), Some(1), Some("loading"))
+        );
+        assert_eq!(
+            r["ranks"].as_array().unwrap().len(),
+            1,
+            "a rank without an instance id is not reported"
+        );
+        assert_eq!(r["ranks"][0]["state"], "loading");
+        assert_eq!(r["ranks"][0]["progress"], json!({"done": 5, "total": 9}));
+    }
+
+    #[test]
+    fn response_handling() {
+        let mut p = Portal::default();
+        let resp = json!({"generation": 3, "interval_s": 1, "cluster_id": "k1", "nodes": {"spark-1": "m1"},
+            "desired": {"deployments": []}});
+        assert!(p.absorb(&resp).unwrap().is_some());
+        assert_eq!(
+            (p.generation, p.interval),
+            (Some(3), Some(Duration::from_secs(5)))
+        );
+        let mut nodes = [node()];
+        assign_machines(&mut nodes, &resp["nodes"]);
+        assert_eq!(nodes[0]["status"]["machineId"], "m1");
+
+        p.applied = 3;
+        let same = json!({"generation": 3, "interval_s": 10, "cluster_id": "k1", "desired": null});
+        assert!(p.absorb(&same).unwrap().is_none());
+        assert_eq!(p.applied, 3);
+
+        // The token moved to a different portal cluster: ask for its state again at once.
+        let other = json!({"generation": 3, "interval_s": 10, "cluster_id": "k2", "desired": null});
+        assert!(p.absorb(&other).unwrap().is_none());
+        assert_eq!((p.applied, p.immediate), (0, true));
+
+        for bad in [
+            json!({"cluster_id": "k1"}),
+            json!({"generation": 1}),
+            json!({"generation": 1, "cluster_id": "k1", "desired": {"deployments": 4}}),
+        ] {
+            assert!(p.absorb(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn state_secret_round_trip_and_rejections() {
+        let desired = json!({"deployments": [deployment("d1", "qwen")]});
+        let enc = |s: &Value| json!({"data": {"state": STANDARD.encode(s.to_string())}});
+        let good =
+            json!({"url": "https://p", "cluster_id": "k1", "generation": 4, "desired": desired});
+        let (g, id, d) = parse_state(&enc(&good), "https://p").unwrap();
+        assert_eq!((g, id.as_deref(), d), (4, Some("k1"), desired.clone()));
+        assert!(parse_state(&enc(&good), "https://other").is_none());
+        assert!(
+            parse_state(
+                &enc(&json!({"url": "https://p", "generation": 4, "desired": {}})),
+                "https://p"
+            )
+            .is_none()
+        );
+        assert!(parse_state(&json!({"data": {"state": "!!"}}), "https://p").is_none());
+    }
+
+    #[test]
+    fn status_and_condition_report_the_link() {
+        let mut p = Portal {
+            configured: true,
+            ..Default::default()
+        };
+        assert_eq!(p.condition(&Value::Null)["reason"], "Connecting");
+        p.link = Link::Unauthorized;
+        let c = p.condition(&Value::Null);
+        assert_eq!(
+            (c["status"].as_str(), c["reason"].as_str()),
+            (Some("False"), Some("Unauthorized"))
+        );
+        p.link = Link::Unsupported("upgrade".into());
+        assert_eq!(p.condition(&Value::Null)["message"], "upgrade");
+        p.link = Link::Linked;
+        p.cluster_id = Some("k1".into());
+        p.generation = Some(2);
+        p.applied = 2;
+        p.notes = vec!["x: collision".into()];
+        assert_eq!(p.condition(&Value::Null)["status"], "True");
+        let s = p.status();
+        assert_eq!(s["clusterId"], "k1");
+        assert_eq!(s["appliedGeneration"], 2);
+        assert_eq!(s["error"], "x: collision");
+        assert_eq!(
+            Portal::default().condition(&Value::Null)["reason"],
+            "Offline"
+        );
+    }
+
+    /// Answers each connection with the next canned response after reading the whole request.
+    async fn serve(replies: Vec<String>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = vec![];
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end]
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length: "))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len || n == 0 {
+                            break;
+                        }
+                    } else if n == 0 {
+                        break;
+                    }
+                }
+                s.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn reply(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn sync_replies_are_classified() {
+        let url = serve(vec![
+            reply("200 OK", "", r#"{"generation":1}"#),
+            reply("401 Unauthorized", "", r#"{"error":"bad token"}"#),
+            reply(
+                "426 Upgrade Required",
+                "X-Protocol-Versions: 2,3\r\n",
+                r#"{"error":"old"}"#,
+            ),
+            reply("500 Internal Server Error", "", r#"{"error":"boom"}"#),
+        ])
+        .await;
+        let http = reqwest::Client::new();
+        let go = || async {
+            post(
+                &http,
+                &format!("{url}/api/v1/kubernetes/sync"),
+                "kdk_x",
+                &json!({}),
+            )
+            .await
+        };
+        assert!(matches!(go().await, Reply::Ok(v) if v["generation"] == 1));
+        assert!(matches!(go().await, Reply::Unauthorized));
+        assert!(matches!(go().await, Reply::Unsupported(m) if m.contains("2,3")));
+        assert!(matches!(go().await, Reply::Rejected(500, m) if m == "boom"));
+        // A port nobody listens on.
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let refused = post(&http, &format!("http://{closed}/x"), "kdk_x", &json!({})).await;
+        assert!(matches!(refused, Reply::Failed(m) if m.contains("unreachable")));
+    }
+
+    #[tokio::test]
+    async fn encoder_key_outcomes() {
+        let url = serve(vec![
+            reply("200 OK", "", r#"{"key":"cf_abc"}"#),
+            reply("403 Forbidden", "", r#"{"error":"donation_disabled"}"#),
+            reply("429 Too Many Requests", "", r#"{"error":"rate_limited"}"#),
+            reply("502 Bad Gateway", "", r#"{"error":"campfire_unavailable"}"#),
+            reply("200 OK", "", r#"{}"#),
+        ])
+        .await;
+        let http = reqwest::Client::new();
+        let key = || mint_key(&http, &url, "kdk_x", "spark-1");
+        assert_eq!(key().await.unwrap().as_deref(), Some("cf_abc"));
+        assert_eq!(key().await.unwrap(), None);
+        assert_eq!(key().await.unwrap(), None);
+        assert!(key().await.unwrap_err().to_string().contains("502"));
+        assert!(key().await.is_err());
+    }
+}

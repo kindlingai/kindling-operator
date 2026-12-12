@@ -1522,6 +1522,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "kindling-gateway"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "k8s-openapi",
+ "kindling",
+ "kindling-api",
+ "kube",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "kindling-node-agent"
 version = "0.1.0"
 dependencies = [

@@ -10,6 +10,9 @@ publish = false
 name = "kindling-node-agent"
 path = "src/main.rs"
 
+[features]
+kind-e2e = []
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
