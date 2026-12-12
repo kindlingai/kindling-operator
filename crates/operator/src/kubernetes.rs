@@ -85,17 +85,24 @@ impl Context {
         }
     }
     pub async fn list(&self, kind: &str) -> Result<Vec<Value>> {
-        Self::items(self.api(kind)).await
+        Self::items(self.api(kind), kind).await
     }
-    async fn items(api: Api<DynamicObject>) -> Result<Vec<Value>> {
+    async fn items(api: Api<DynamicObject>, kind: &str) -> Result<Vec<Value>> {
         let items = api.list(&ListParams::default()).await?;
+        let ar = resource(kind);
         items
             .into_iter()
-            .map(|o| Ok(serde_json::to_value(o)?))
+            .map(|o| {
+                // List responses omit type metadata on individual items.
+                let mut obj = serde_json::to_value(o)?;
+                obj["kind"] = json!(kind);
+                obj["apiVersion"] = json!(ar.api_version);
+                Ok(obj)
+            })
             .collect()
     }
     pub async fn all_pods(&self) -> Result<Vec<Value>> {
-        Self::items(Api::all_with(self.client.clone(), &resource("Pod"))).await
+        Self::items(Api::all_with(self.client.clone(), &resource("Pod")), "Pod").await
     }
     pub async fn get(&self, kind: &str, id: &str) -> Result<Option<Value>> {
         Ok(self

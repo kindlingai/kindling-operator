@@ -11,6 +11,7 @@
 #   E2E_RUN_DIR      state dir (default hack/e2e/.run): cluster.env, kubeconfig, nas/, values.yaml
 #   E2E_NAMESPACE    release namespace (default kindling-system)
 #   E2E_BUILD        auto (default): build our images when absent locally; force: always rebuild
+#   E2E_PRELOADED    1 if images were imported directly into the kind nodes
 #   OPERATOR_IMAGE, NODE_AGENT_IMAGE, FAKE_ENGINE_IMAGE
 #                    default kindling-{operator,node-agent,fake-engine}:e2e, built from
 #                    images/operator.Dockerfile, hack/e2e/node-agent.Dockerfile, images/fake-engine.Dockerfile.
@@ -96,6 +97,7 @@ build_images() {
     --build-arg "FAKE_ENGINE_IMAGE=$FAKE_ENGINE_IMAGE" "$ROOT"
 }
 load_images() {
+  [[ ${E2E_PRELOADED:-0} != 1 ]] || return 0
   local i
   for i in "$OPERATOR_IMAGE" "$NODE_AGENT_IMAGE" "$FAKE_ENGINE_IMAGE" "$MODEL_LOADER_IMAGE" \
     "$MENTAT_IMAGE" "$FIXTURE_IMAGE" "$KUBECTL_IMAGE"; do

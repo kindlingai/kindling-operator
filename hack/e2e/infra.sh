@@ -42,8 +42,11 @@ cmd_up() {
   write_values
   # Work on a copy so `helm dependency build` never changes the checked-in chart.
   rm -rf "$RUN/chart" && cp -R "$CHART_SRC" "$RUN/chart"
-  if grep -q '^dependencies:' "$RUN/chart/Chart.yaml"; then
-    helm dependency build "$RUN/chart" >/dev/null
+  if ! helm dependency list "$RUN/chart" | awk 'NR > 1 && NF && $NF != "ok" {exit 1}'; then
+    export HELM_REPOSITORY_CONFIG="$RUN/repositories.yaml" HELM_REPOSITORY_CACHE="$RUN/cache"
+    helm repo add nvidia https://helm.ngc.nvidia.com/nvidia
+    helm repo add nfs https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/master/charts
+    helm dependency build --skip-refresh "$RUN/chart" >/dev/null
   fi
   log "helm install"
   helm --kubeconfig "$KUBECONFIG" upgrade --install kindling-operator "$RUN/chart" \
