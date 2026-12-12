@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/kindlingai/kindling-operator/compare/v0.3.0...v0.3.1) (2026-12-12)
+
+
+### Features
+
+* **operator:** honor recipe profiles and default reasoning effort ([#13](https://github.com/kindlingai/kindling-operator/issues/13)) ([0e90de5](https://github.com/kindlingai/kindling-operator/commit/0e90de535510f591e30607a4160509efa306cb9b))
+
 ## [0.3.0](https://github.com/kindlingai/kindling-operator/compare/v0.2.2...v0.3.0) (2026-12-12)
 
 
