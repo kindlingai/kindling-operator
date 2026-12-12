@@ -571,7 +571,7 @@ fn nodes_report(nodes: &[Value], now: DateTime<Utc>) -> Vec<Value> {
                 },
                 "live": live_report(&n["status"]["live"], now),
                 "net": net_report(&n["status"]["net"]),
-                "encoder": encoder_report(n),
+                "encoder": crate::encoder::report(n),
             })
         })
         .collect()
@@ -606,28 +606,6 @@ fn net_report(net: &Value) -> Value {
         })
         .collect();
     json!({"interfaces": interfaces, "memlock_unlimited": net["memlockUnlimited"] == true})
-}
-
-/// `{kind, id, state, active_s_total}`: the encoder's own record, else derived from the
-/// node's reservation.
-fn encoder_report(n: &Value) -> Value {
-    let e = &n["status"]["encoder"];
-    let Some(state) = e["state"].as_str().filter(|s| !s.is_empty()) else {
-        return Value::Null;
-    };
-    let contribution = n["status"]["reservedFor"]
-        .as_str()
-        .and_then(|r| r.strip_prefix("contribution/"));
-    let kind = e["kind"].as_str().unwrap_or(if contribution.is_some() {
-        "contribution"
-    } else {
-        "donate"
-    });
-    let id = (kind == "contribution")
-        .then(|| e["id"].as_str().or(contribution))
-        .flatten();
-    json!({"kind": kind, "id": id, "state": state,
-        "active_s_total": e["activeSecondsTotal"].as_u64().unwrap_or_default()})
 }
 
 fn label<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
@@ -1123,12 +1101,12 @@ mod tests {
     fn encoder_kind_follows_the_reservation() {
         let mut n = node();
         n["status"]["reservedFor"] = json!("contribution/c9");
-        assert_eq!(encoder_report(&n)["kind"], "contribution");
-        assert_eq!(encoder_report(&n)["id"], "c9");
+        assert_eq!(crate::encoder::report(&n)["kind"], "contribution");
+        assert_eq!(crate::encoder::report(&n)["id"], "c9");
         n["status"]["encoder"]["kind"] = json!("donate");
-        assert_eq!(encoder_report(&n)["kind"], "donate");
+        assert_eq!(crate::encoder::report(&n)["kind"], "donate");
         n["status"]["encoder"]["state"] = Value::Null;
-        assert!(encoder_report(&n).is_null());
+        assert!(crate::encoder::report(&n).is_null());
     }
 
     #[test]

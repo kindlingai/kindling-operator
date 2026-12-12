@@ -490,7 +490,7 @@ struct State {
     sampled: HashMap<String, Instant>,
     /// Earliest next key request per node, and whether the portal refused it.
     key_retry: HashMap<String, (Instant, bool)>,
-    /// What `overlay` puts on node statuses.
+    /// Last observed encoder state for the next portal sync.
     view: HashMap<String, Value>,
     swept: bool,
 }
@@ -501,22 +501,33 @@ fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Puts the encoder view of the last reconcile onto freshly listed nodes (`kind`, `id`, and the
-/// state of an encoder the agent only knows the gate of), so the portal sync reports it.
-pub fn overlay(nodes: &mut [Value]) {
+/// Use the last pod observation only for reporting. Feeding it back into the agent's gate
+/// would keep a starting encoder stuck at `waiting` even after its pod becomes ready.
+pub fn report(n: &Value) -> Value {
+    let gate = &n["status"]["encoder"];
     let st = state();
-    for n in nodes {
-        let Some(view) = st.view.get(name(n)).and_then(Value::as_object) else {
-            continue;
-        };
-        let enc = &mut n["status"]["encoder"];
-        if enc.is_null() && !view.contains_key("activeSecondsTotal") {
-            continue;
-        }
-        for (k, v) in view {
-            enc[k] = v.clone();
-        }
-    }
+    let e = st
+        .view
+        .get(name(n))
+        .filter(|v| !gate.is_null() || v["activeSecondsTotal"].is_u64())
+        .unwrap_or(gate);
+    let Some(state) = e["state"].as_str().filter(|s| !s.is_empty()) else {
+        return Value::Null;
+    };
+    let contribution = n["status"]["reservedFor"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("contribution/"));
+    let kind = e["kind"].as_str().unwrap_or(if contribution.is_some() {
+        "contribution"
+    } else {
+        "donate"
+    });
+    let id = (kind == "contribution")
+        .then(|| e["id"].as_str().or(contribution))
+        .flatten();
+    json!({"kind": kind, "id": id, "state": state,
+        "active_s_total": e["activeSecondsTotal"].as_u64()
+            .or_else(|| gate["activeSecondsTotal"].as_u64()).unwrap_or_default()})
 }
 
 fn accrue(st: &mut State, node: &str, id: &str, saved: u64, active: bool, now: Instant) -> u64 {
@@ -1446,27 +1457,34 @@ mod tests {
     }
 
     #[test]
-    fn overlay_marks_donate_nodes_and_adds_contribution_totals() {
-        let mut st = state();
-        st.view.insert(
-            "d".into(),
-            json!({"kind": "donate", "id": null, "state": "paused"}),
+    fn reporting_a_starting_pod_does_not_latch_the_donation_gate() {
+        let mut n = node("starting", "cuda");
+        n["status"]["encoder"] = json!({"state":"encoding", "activeSecondsTotal":7});
+        state().view.insert(
+            "starting".into(),
+            json!({"kind":"donate", "state":"waiting"}),
         );
-        st.view.insert("k".into(), json!({"kind": "contribution", "id": "c1", "state": "encoding", "activeSecondsTotal": 9}));
-        drop(st);
-        let mut ns = vec![
-            json!({"metadata": {"name": "d"}, "status": {"encoder": {"state": "encoding", "activeSecondsTotal": 7}}}),
-            json!({"metadata": {"name": "k"}, "status": {}}),
-            json!({"metadata": {"name": "d2"}, "status": {}}),
-        ];
-        overlay(&mut ns);
         assert_eq!(
-            ns[0]["status"]["encoder"],
-            json!({"kind": "donate", "id": null, "state": "paused", "activeSecondsTotal": 7})
+            report(&n),
+            json!({"kind":"donate", "id":null, "state":"waiting", "active_s_total":7})
         );
-        assert_eq!(ns[1]["status"]["encoder"]["activeSecondsTotal"], 9);
-        assert!(ns[2]["status"]["encoder"].is_null());
-        state().view.clear();
+        let gate = n["status"]["encoder"]["state"].as_str().unwrap();
+        let next = donate_state(gate, "encoding");
+        set_state(&mut state(), &mut n, Kind::Donate, None, &next, None);
+        assert_eq!(report(&n)["state"], "encoding");
+        state().view.remove("starting");
+    }
+
+    #[test]
+    fn report_includes_contribution_totals_without_an_agent_gate() {
+        let n = node("contributor", "cuda");
+        state().view.insert(
+            "contributor".into(),
+            json!({"kind":"contribution", "id":"c1", "state":"encoding", "activeSecondsTotal":9}),
+        );
+        assert_eq!(report(&n)["active_s_total"], 9);
+        state().view.remove("contributor");
+        assert!(report(&n).is_null());
     }
 
     #[tokio::test]
