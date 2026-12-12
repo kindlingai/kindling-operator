@@ -273,7 +273,10 @@ fn pause_config(kind: Kind, targets: &[Target], secrets: &[(String, String)]) ->
         .collect();
     list.push(json!({"name": "gpu-mem", "kind": "gpu_mem", "min_free_gib": PAUSE_FREE_GIB}));
     if kind == Kind::Donate {
-        list.push(json!({"name": "donate-busy", "kind": "file", "path": "/state/donate/busy"}));
+        // The gate pauses for a GPU probe every 600s. Another 600s cooldown would starve it.
+        list.push(json!({
+            "name": "donate-busy", "kind": "file", "path": "/state/donate/busy", "idle_secs": 0
+        }));
     }
     json!({"poll_secs": 2, "idle_secs": 600, "on_error": "pause", "targets": list})
 }
@@ -1199,6 +1202,18 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["a-0", "b-0", "gpu-mem", "donate-busy"]);
+        let cooldowns: Vec<_> = donate["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                t.get("idle_secs")
+                    .unwrap_or(&donate["idle_secs"])
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(cooldowns, [600, 600, 600, 0]);
         assert_eq!(donate["targets"][0]["bearer_token_file"], "/keys/0/api-key");
         assert!(donate["targets"][1].get("bearer_token_file").is_none());
         let contrib = pause_config(Kind::Contribution, &t, &secrets);
