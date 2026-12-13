@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.4](https://github.com/kindlingai/kindling-operator/compare/v0.3.3...v0.3.4) (2026-12-13)
+
+
+### Features
+
+* manage shared seeds, node caches and retained deployment data ([#20](https://github.com/kindlingai/kindling-operator/issues/20)) ([d75bf62](https://github.com/kindlingai/kindling-operator/commit/d75bf62eeee7bde27f3d58673e2aa06812c47a94))
+
 ## [0.3.3](https://github.com/kindlingai/kindling-operator/compare/v0.3.2...v0.3.3) (2026-12-13)
 
 
