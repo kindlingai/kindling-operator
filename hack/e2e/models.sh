@@ -77,10 +77,13 @@ wait_for 60 "invalid_recipe condition" \
 [[ -z $(k get pods -o name | grep '^pod/e2e-invalid-' || true) ]] || die "invalid model created pods"
 
 log "5. excluding the follower stops both ranks without stopping the single-box service"
+wait_for 90 "recreated single-box model has finished loading" "serves e2e-single fake-single"
+single_uid=$(pod_uid e2e-single-0-0)
 kc patch kindlingcluster default --type=merge -p '{"spec":{"discovery":{"excludeSelector":{"matchLabels":{"kindlingai.dev/excluded":"true"}}}}}'
 kc label node "$w3" kindlingai.dev/excluded=true --overwrite
 wait_for 120 "worker excluded" "! kc get kindlingnode $w3"
 wait_for 120 "both ranks stopped" "[[ -z \$(k get pod -l kindlingai.dev/model=e2e-multi -o name) ]]"
+[[ $(pod_uid e2e-single-0-0) == "$single_uid" ]] || die "exclusion restarted the single-box model"
 serves e2e-single fake-single || die "exclusion affected an unrelated service"
 
 log "cleanup"
