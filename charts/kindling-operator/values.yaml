@@ -142,6 +142,8 @@ networkPolicy:
 # Prometheus Operator scrape of serving model pods (kindlingai.dev/serving=true, port http, /metrics).
 monitoring:
   podMonitor:
+    # With cluster.portal, this gives Prometheus the internal model bearer key.
+    # Use only with trusted monitoring and a namespace restricted to trusted pod writers.
     enabled: false
     interval: 15s
     scrapeTimeout: 10s

@@ -388,6 +388,10 @@ pub fn pod(i: &PodIn) -> Value {
     // Pods are immutable: the hash tells the lifecycle when the desired pod no longer matches.
     let h = hash(&pod);
     pod["metadata"]["annotations"][ANN_HASH] = json!(h);
+    // Scrape authentication is selected by mutable metadata, not a pod restart.
+    if i.model["metadata"]["labels"][LABEL_OWNER] == OWNER_PORTAL {
+        pod["metadata"]["labels"][LABEL_OWNER] = json!(OWNER_PORTAL);
+    }
     pod
 }
 
@@ -744,6 +748,21 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|e| e["name"] != "TESSERA_MEMORY")
+        );
+    }
+
+    #[test]
+    fn portal_scrape_label_does_not_roll_existing_pods() {
+        let (cl, n, c) = (class(json!({})), node("n", true), cluster());
+        let mut m = json!({"metadata":{"name":"m"},"spec":{}});
+        let manual = pod(&input(&m, &c, &cl, &n, 0, 1));
+        m["metadata"]["labels"] = json!({LABEL_OWNER: OWNER_PORTAL});
+        let portal = pod(&input(&m, &c, &cl, &n, 0, 1));
+        assert!(manual["metadata"]["labels"][LABEL_OWNER].is_null());
+        assert_eq!(portal["metadata"]["labels"][LABEL_OWNER], OWNER_PORTAL);
+        assert_eq!(
+            manual["metadata"]["annotations"][ANN_HASH],
+            portal["metadata"]["annotations"][ANN_HASH]
         );
     }
 

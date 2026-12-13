@@ -51,6 +51,8 @@ The chart ships NetworkPolicies (`networkPolicy.enabled`, default true; needs a 
 
 `monitoring.podMonitor.enabled` requires the Prometheus Operator CRD. With network policies enabled, set `monitoring.podMonitor.ingressFrom` to the Prometheus peers. For direct access to a named model, set `networkPolicy.modelExposures.<model>` to a list of peers. Use both namespace and pod selectors in the same peer to restrict access. These rules allow the full HTTP API on port 8080, not just `/metrics`. They do not apply to host-network ranks. Prefer the authenticated gateway for inference.
 
+When `cluster.portal` is configured, enabling the monitor grants Prometheus the internal model bearer credential. A separate PodMonitor uses it only for portal-labeled model pods and refuses redirects. Restrict pod writers in this namespace: a writer could spoof the labels and capture that key. The manual monitor sends no credentials. Configure a separate authenticated scrape for manual models with their own API key.
+
 ## Secrets
 
 | Secret | Contents | Notes |

@@ -3,23 +3,37 @@
 {{- if and $.Values.networkPolicy.enabled (not .ingressFrom) }}
 {{- fail "monitoring.podMonitor.ingressFrom must list the scraping peers while networkPolicy.enabled" }}
 {{- end }}
-# Head pods of serving replicas only; the operator names the container port http.
+{{- $monitor := . }}
+{{- range $portal := list false true }}
+{{- if or (not $portal) $.Values.cluster.portal }}
+{{- $name := ternary "kindling-portal-models" "kindling-models" $portal }}
+---
 apiVersion: monitoring.coreos.com/v1
 kind: PodMonitor
 metadata:
-  name: kindling-models
+  name: {{ $name }}
   namespace: {{ $.Release.Namespace }}
   labels:
-    {{- merge (include "kindling.objectLabels" (dict "name" "kindling-models" "ctx" $) | fromYaml) (deepCopy .labels) | toYaml | nindent 4 }}
+    {{- merge (include "kindling.objectLabels" (dict "name" $name "ctx" $) | fromYaml) (deepCopy $monitor.labels) | toYaml | nindent 4 }}
 spec:
   selector:
-    matchLabels: {kindlingai.dev/serving: "true"}
+    matchLabels:
+      app.kubernetes.io/managed-by: kindling-operator
+      kindlingai.dev/serving: "true"
     matchExpressions:
       - {key: kindlingai.dev/model, operator: Exists}
+      - {key: kindlingai.dev/managed-by, operator: {{ ternary "In" "NotIn" $portal }}, values: [portal]}
   podMetricsEndpoints:
     - port: http
       path: /metrics
-      interval: {{ .interval }}
-      scrapeTimeout: {{ .scrapeTimeout }}
+      interval: {{ $monitor.interval }}
+      scrapeTimeout: {{ $monitor.scrapeTimeout }}
+      {{- if $portal }}
+      followRedirects: false
+      authorization:
+        credentials: {name: kindling-internal-key, key: api-key}
+      {{- end }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end }}

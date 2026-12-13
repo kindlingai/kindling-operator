@@ -1548,6 +1548,21 @@ async fn apply_model(
     ctx.apply(run.model, mp::recipe_configmap(run.model, run.ns))
         .await?;
     ctx.apply(run.model, mp::service(run.model, run.ns)).await?;
+    // Migrate owned pods in place. Never send portal scrape credentials to a manual model.
+    let portal = label(run.model, LABEL_OWNER) == Some(OWNER_PORTAL);
+    for p in pods {
+        if (label(p, LABEL_OWNER) == Some(OWNER_PORTAL)) != portal {
+            ctx.patch(
+                "Pod",
+                name(p),
+                json!({"metadata": {
+                    "uid": p["metadata"]["uid"],
+                    "labels": {LABEL_OWNER: portal.then_some(OWNER_PORTAL)}
+                }}),
+            )
+            .await?;
+        }
+    }
     let obs = observe(ctx, run.model, pods).await;
     let mut out = advance(run, pods, &obs, ports);
     let (replicas, create) = (std::mem::take(&mut out.replicas), &mut out.create);
