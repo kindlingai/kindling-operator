@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.9](https://github.com/kindlingai/kindling-operator/compare/v0.3.8...v0.3.9) (2026-12-13)
+
+
+### Features
+
+* share compatible worker DaemonSets across node classes ([#32](https://github.com/kindlingai/kindling-operator/issues/32)) ([acc0f89](https://github.com/kindlingai/kindling-operator/commit/acc0f896eabddd4f77da94f9ea5ae426ccf0d3e4))
+
 ## [0.3.8](https://github.com/kindlingai/kindling-operator/compare/v0.3.7...v0.3.8) (2026-12-13)
 
 
