@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/kindlingai/kindling-operator/compare/v0.3.1...v0.3.2) (2026-12-13)
+
+
+### Features
+
+* **operator:** persist model data and wait for each loader catalog ([#16](https://github.com/kindlingai/kindling-operator/issues/16)) ([5c60868](https://github.com/kindlingai/kindling-operator/commit/5c6086818571af959215eb669b28c3c057459d6a))
+
 ## [0.3.1](https://github.com/kindlingai/kindling-operator/compare/v0.3.0...v0.3.1) (2026-12-12)
 
 
