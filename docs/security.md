@@ -20,6 +20,8 @@ Prefer `Resource` access plus a device plugin: model pods then need no privilege
 
 The operator ServiceAccount can, cluster-wide: get, list and watch Nodes and Pods, patch Nodes (it only sets the label `kindlingai.dev/node-class`), patch the release namespace, and do anything with the four `kindlingai.dev` CRDs. In the release namespace only: full access to Pods, Services, ConfigMaps, Secrets, DaemonSets and Deployments. Anyone who can create a `KindlingModel` or `KindlingWeights` there can therefore run a privileged-namespace pod (through `extraArgs`, `env` and `image`) and read the cluster's weights. Restrict create access to these kinds with RBAC as you would for Pods in the namespace.
 
+The operator can get and create PersistentVolumeClaims in the release namespace, not patch or delete them. Only the cluster administrator can bind model data to an existing claim. Give each deployment a dedicated claim. Any model running in that deployment can read and write its files.
+
 The operator never creates RBAC. The node agent can only get, list, watch `kindlingnodes` and patch their status. The gateway (0.2.0) can only read `kindlingmodels` and two named Secrets. The `KindlingCluster` is applied by a Job that runs `kubectl` as the operator ServiceAccount; it carries no extra permissions.
 
 ## Network exposure

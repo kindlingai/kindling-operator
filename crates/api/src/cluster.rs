@@ -30,6 +30,8 @@ pub struct ClusterSpec {
     #[serde(default)]
     pub model_store: ModelStoreSpec,
     #[serde(default)]
+    pub storage: StorageSpec,
+    #[serde(default)]
     pub mentat: MentatSpec,
     #[serde(default)]
     pub engine: EngineSpec,
@@ -44,6 +46,61 @@ pub struct ClusterSpec {
     pub image_pull_secrets: Vec<LocalObjectReference>,
     #[serde(default = "d_failover")]
     pub failover_after_seconds: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageSpec {
+    /// Persistent application data, separate from cached weights and compiled kernels.
+    #[serde(default)]
+    pub model_data: Option<ModelDataSpec>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelDataSpec {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Absent selects the default StorageClass. An empty string disables dynamic provisioning.
+    #[serde(default)]
+    pub storage_class_name: Option<String>,
+    #[serde(default = "data_size")]
+    pub size: String,
+    #[serde(default = "data_modes")]
+    pub access_modes: Vec<String>,
+    #[serde(default)]
+    pub retention_policy: DataRetention,
+    /// Workloads that get a claim automatically. An explicit binding also enables a model.
+    #[serde(default = "data_workloads")]
+    pub workloads: Vec<crate::Workload>,
+    /// Keys are portal-<deployment ID> or model-<manual model UID>.
+    #[serde(default)]
+    pub bindings: std::collections::BTreeMap<String, DataBinding>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub enum DataRetention {
+    #[default]
+    Retain,
+    DeleteWithCluster,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DataBinding {
+    pub existing_claim: String,
+}
+
+fn data_size() -> String {
+    "1Gi".into()
+}
+
+fn data_modes() -> Vec<String> {
+    vec!["ReadWriteMany".into()]
+}
+
+fn data_workloads() -> Vec<crate::Workload> {
+    vec![crate::Workload::Speech]
 }
 
 impl Default for ClusterSpec {

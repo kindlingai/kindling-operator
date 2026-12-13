@@ -8,6 +8,7 @@ mod models;
 mod nodes;
 mod placement;
 mod portal;
+mod storage;
 mod usage;
 
 use anyhow::Result;

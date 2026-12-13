@@ -185,7 +185,7 @@ pub async fn save(ctx: &Context, nodes: &[Value]) -> Result<()> {
     for n in nodes {
         let mut status = n["status"].clone();
         if let Some(obj) = status.as_object_mut() {
-            for field in ["inventory", "live", "net"] {
+            for field in ["inventory", "live", "net", "catalog"] {
                 obj.remove(field);
             }
             if status_is_agent(n) {

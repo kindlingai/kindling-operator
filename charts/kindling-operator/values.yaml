@@ -58,6 +58,22 @@ cluster:
   #   headroomBytes: null
   #   mentatAnnounceIfaces: ""
 
+  # Persistent application files at /model-data. The operator creates one claim per
+  # deployment. A binding selects a claim in this namespace instead, even for a
+  # workload outside the list. Leave workloads empty to use only explicit bindings.
+  storage:
+    modelData:
+      enabled: false
+      workloads: [speech]
+      # storageClassName: nfs-csi-retain
+      size: 1Gi
+      accessModes: [ReadWriteMany]
+      retentionPolicy: Retain        # Retain | DeleteWithCluster
+      bindings: {}
+      # bindings:
+      #   portal-abc123def456: {existingClaim: my-speech-data}
+      #   model-<manual model UID>: {existingClaim: my-model-data}
+
   modelStore:
     image: ghcr.io/kindlingai/model-loader:0.3.0
     discovery: K8s                    # K8s | Mentat

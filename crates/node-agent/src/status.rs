@@ -15,6 +15,8 @@ pub struct Snapshot {
     pub live: Option<Live>,
     pub net: Value,
     pub encoder: Option<Value>,
+    /// Pin hashes of the loader catalog; `None` when the loader's socket does not answer.
+    pub catalog: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -70,6 +72,10 @@ pub fn apply_body(s: &Snapshot, observed_at: &str) -> Value {
     if let Some(e) = &s.encoder {
         status["encoder"] = e.clone();
     }
+    status["catalog"] = match &s.catalog {
+        Some(pins) => json!({"observedAt": observed_at, "pins": pins}),
+        None => json!({"observedAt": observed_at, "error": "loader_unreachable"}),
+    };
     json!({"apiVersion": "kindlingai.dev/v1alpha1", "kind": "KindlingNode", "status": status})
 }
 
@@ -80,7 +86,7 @@ pub struct Sent {
 }
 
 impl Sent {
-    /// Inventory, net or encoder changed, `live` appeared/vanished or moved >= 1 GiB, or 30 s passed.
+    /// Inventory, net, encoder or catalog changed, `live` appeared/vanished or moved >= 1 GiB, or 30 s passed.
     pub fn due(&self, s: &Snapshot, now: Instant) -> bool {
         let Some((at, p)) = &self.last else {
             return true;
@@ -100,6 +106,7 @@ impl Sent {
             _ => true,
         };
         live_changed
+            || p.catalog != s.catalog
             || p.inventory != s.inventory
             || p.net != s.net
             || p.encoder.as_ref().map(|e| &e["state"]) != s.encoder.as_ref().map(|e| &e["state"])
@@ -125,6 +132,7 @@ mod tests {
             }),
             net: json!({}),
             encoder: None,
+            catalog: Some(vec![]),
         }
     }
 
@@ -137,6 +145,23 @@ mod tests {
         assert!(b["status"].get("encoder").is_none());
         s.live = None;
         assert!(apply_body(&s, "t")["status"].get("live").is_none());
+    }
+
+    #[test]
+    fn catalog_is_reported_as_pins_or_an_error_code() {
+        let mut s = snap(0);
+        s.catalog = Some(vec!["0123456789abcdef".into()]);
+        let c = &apply_body(&s, "t")["status"]["catalog"];
+        assert_eq!(c["pins"], json!(["0123456789abcdef"]));
+        assert_eq!(c["observedAt"], "t");
+        s.catalog = None;
+        let c = &apply_body(&s, "t")["status"]["catalog"];
+        assert_eq!(c["error"], "loader_unreachable");
+        assert!(c.get("pins").is_none());
+        let t = Instant::now();
+        let mut sent = Sent::default();
+        sent.record(snap(0), t);
+        assert!(sent.due(&s, t));
     }
 
     #[test]

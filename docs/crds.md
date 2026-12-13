@@ -28,6 +28,7 @@ The operator reconciles only the object named `default`; any other gets conditio
 | `modelStore.hostNetwork` | `false` | Forced on with `Mentat` discovery. |
 | `modelStore.extraArgs` | `[]` | Extra `model-loader serve` flags on node loaders. |
 | `modelStore.seed` | none | `claimName`, `subPath`, `mirror` (`OnDemand` or `All`), `rootAffinity`, `rootExtraArgs`, `rootResources`. See [model-store.md](model-store.md). |
+| `storage.modelData` | disabled | Per-deployment application files. See [persistent model data](#persistent-model-data). |
 | `mentat.enabled` | `true` | |
 | `mentat.image` | `ghcr.io/kindlingai/mentatd:0.29.0` | |
 | `mentat.universe` | `default` | `MENTAT_UNIVERSE`. |
@@ -41,6 +42,30 @@ The operator reconciles only the object named `default`; any other gets conditio
 | `failoverAfterSeconds` | `120` | How long a Node may be not Ready before its replicas are re-placed. |
 
 Status: `mode` (`Portal` or `Offline`), `portal` (`clusterId`, `generation`, `appliedGeneration`, `lastSyncTime`, `lastAttemptTime`, `consecutiveFailures`, `error`), `nodes.joined`, `nodes.ready`, conditions `Ready`, `PortalLinked`, `MeshReady`, `ModelStoreReady`. `kubectl get kindlingcluster` prints mode, joined and ready.
+
+## Persistent model data
+
+Set `cluster.storage.modelData` in Helm (`spec.storage.modelData` on the cluster). Keep weights in `modelStore`. The following gives speech deployments a 1 GiB claim each and reuses an existing claim for one deployment:
+
+```yaml
+cluster:
+  storage:
+    modelData:
+      enabled: true
+      workloads: [speech]
+      size: 1Gi
+      accessModes: [ReadWriteMany]
+      retentionPolicy: Retain
+      bindings:
+        portal-abc123def456:
+          existingClaim: my-speech-data
+```
+
+- `workloads` defaults to `[speech]`. Set `[]` to mount only explicit bindings. A binding works for any workload. The engine mounts the filesystem at `/model-data`; speech also sets `TESSERA_VOICES_DIR` to that path.
+- Use `portal-<deployment ID>` for portal deployments and `model-<UID>` for manual models. Find both with `kubectl get kindlingmodels -n <namespace> -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,DEPLOYMENT:.metadata.labels.kindlingai\.dev/deployment-id'`. Stop and Start keep the portal ID. Deleting and recreating a deployment or manual model gives it a new identity, even with the same name.
+- Supply an existing filesystem claim in the release namespace or let the operator create `kindling-data-<key>`. Each binding must name a different claim. A missing supplied claim blocks startup instead of creating an empty store. Back up and copy any node-local files first. Remove conflicting environment overrides and exclude these pods from any admission rule adding the same mount before switching.
+- Omit `storageClassName` to use the default class. Choose a class that supports `ReadWriteMany` across nodes. `ReadWriteOnce` requires one replica and one rank. A pending claim may need a pod before it can bind. Check PVC events if it stays pending.
+- Creation settings apply only to new claims. `Retain` leaves them in the namespace after deployment or cluster removal. `DeleteWithCluster` makes the `KindlingCluster` the owner, so deleting it also deletes those claims. Supplied claims are never changed. Namespace deletion still deletes claims. The storage class reclaim policy controls the underlying data.
 
 ## KindlingNode
 
@@ -82,6 +107,9 @@ A model that fails validation gets `Ready=False` and creates nothing. Reasons:
 | Reason | Cause |
 |---|---|
 | `invalid_recipe` | Bad recipe, knobs, profile or workload; `Manual` node lists not matching `replicas` x `ranks` or repeating a node; a named node that is not a joined `KindlingNode`; `ranks > 1` with mentat disabled; `ranks > 16`; ring outside 2 to 4 ranks; `Auto` without `memoryBytes`. |
+| `storage_unavailable` | Check the model condition, claim, access modes and storage class. |
+| `missing_speech_codec` | Pin the Qwen3-TTS tokenizer in `weights.extra.codec_path`. |
+| `waiting_for_catalog` | Check `status.replicas[].catalogWait` for the node, missing pin or loader error. |
 | `placement_requires_portal` | `Auto` on an object the portal does not own. |
 | `name_conflict` | Two models with one served name placed on one node. |
 | `catalog_conflict` | The recipe pins a (name, revision) another object sources differently. |

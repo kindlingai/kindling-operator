@@ -72,6 +72,8 @@ networkPolicy:
 cluster:
   create: true
   failoverAfterSeconds: 20
+  storage:
+    modelData: {enabled: true, accessModes: [ReadWriteOnce]}
   nodeClasses:
     - name: e2e
       selector: {matchLabels: {kindlingai.dev/e2e: "true"}}

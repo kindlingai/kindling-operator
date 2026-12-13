@@ -16,6 +16,7 @@ use kindling_api::{LABEL_DEPLOYMENT_ID, LABEL_OWNER, OWNER_PORTAL};
 use rand::Rng;
 use serde_json::{Value, json};
 
+use crate::catalog::{self, Pin};
 use crate::model_pod::{self as mp, PodIn};
 use crate::{Context, array, class, condition, hash, name, owned, ready};
 
@@ -30,6 +31,10 @@ const CRASH_WINDOW_SECS: i64 = 600;
 const SETTLE_SECS: i64 = 15;
 const WORKLOADS: [&str; 6] = ["llm", "embed", "image", "transcribe", "diarize", "speech"];
 const BUSY: [&str; 3] = ["fetching", "armed", "loading"];
+/// Replica reason while a rank's loader has not listed a weights pin the replica needs.
+const WAITING: &str = "waiting_for_catalog";
+/// A node agent report older than this counts as missing: the agent reports at least every 30 s.
+const REPORT_STALE_SECS: i64 = 90;
 
 fn s<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
     v.pointer(ptr)
@@ -146,6 +151,9 @@ fn check(
         if !defined {
             return Err(invalid(format!("recipe has no profile `{p}`")));
         }
+    }
+    if let Some(msg) = catalog::dependency_error(model) {
+        return Err(("missing_speech_codec", msg));
     }
     if let Some(w) = s(model, "/spec/workload")
         && !WORKLOADS.contains(&w)
@@ -369,6 +377,8 @@ struct Run<'a> {
     nodes: &'a [Value],
     model: &'a Value,
     recipe_hash: String,
+    /// Weights the loaders must list before a replica starts (see `Run::gaps`).
+    pins: Vec<Pin>,
     now: i64,
 }
 
@@ -387,6 +397,8 @@ struct Verdict {
     message: Option<String>,
     endpoint: Option<String>,
     progress: Option<Progress>,
+    /// Pins a loader has not listed yet (`Run::gaps`); becomes the replica's `catalogWait`.
+    waiting: Vec<Value>,
 }
 
 fn verdict(state: &'static str) -> Verdict {
@@ -396,10 +408,103 @@ fn verdict(state: &'static str) -> Verdict {
         message: None,
         endpoint: None,
         progress: None,
+        waiting: vec![],
     }
 }
 
+fn wait_message(gaps: &[Value]) -> String {
+    let shown: Vec<&str> = gaps
+        .iter()
+        .take(3)
+        .filter_map(|g| g["message"].as_str())
+        .collect();
+    let more = gaps.len().saturating_sub(3);
+    let tail = if more > 0 {
+        format!("; and {more} more")
+    } else {
+        String::new()
+    };
+    format!(
+        "waiting for the model-loader catalog: {}{tail}",
+        shown.join("; ")
+    )
+}
+
+/// No pod is created yet. Nothing was started, so no restart attempt is spent.
+fn waiting(gaps: Vec<Value>) -> Verdict {
+    Verdict {
+        reason: Some(WAITING),
+        message: Some(wait_message(&gaps)),
+        waiting: gaps,
+        ..verdict("pending")
+    }
+}
+
+/// A live replica keeps serving while its spec update waits for the loaders.
+fn held(mut v: Verdict, gaps: Vec<Value>) -> Verdict {
+    v.message = Some(format!("update held, {}", wait_message(&gaps)));
+    v.waiting = gaps;
+    v
+}
+
 impl Run<'_> {
+    /// What stops a new replica on `assigned` from starting: for each node, the agent report that
+    /// is missing, stale or says the loader is unreachable, or else every needed pin the loader
+    /// catalog does not list yet. Each entry has `node`, `phase` (`agent`, `loader` or
+    /// `catalog`), `reason`, `message` and, for a pin, `repo` and `revision`. Empty when all
+    /// loaders listed the pins (the weights themselves are fetched lazily by ranges).
+    fn gaps(&self, assigned: &[String]) -> Vec<Value> {
+        assigned
+            .iter()
+            .flat_map(|node| self.node_gaps(node))
+            .collect()
+    }
+
+    fn node_gaps(&self, node: &str) -> Vec<Value> {
+        if self.pins.is_empty() {
+            return vec![];
+        }
+        let c = self
+            .node(node)
+            .map_or(&Value::Null, |k| &k["status"]["catalog"]);
+        let report = |phase: &str, reason: &str, msg: String| {
+            vec![json!({"node": node, "phase": phase, "reason": reason,
+                "message": format!("node {node}: {msg}")})]
+        };
+        if c.is_null() {
+            return report(
+                "agent",
+                "report_missing",
+                "the node agent has not reported the loader catalog (agent older than the operator?)".into(),
+            );
+        }
+        if parse_ts(c, "/observedAt").is_none_or(|t| self.now - t > REPORT_STALE_SECS) {
+            return report(
+                "agent",
+                "report_stale",
+                format!("the node agent report is older than {REPORT_STALE_SECS} s"),
+            );
+        }
+        if let Some(e) = s(c, "/error") {
+            return report(
+                "loader",
+                "loader_unreachable",
+                format!("the node agent cannot read the loader catalog ({e})"),
+            );
+        }
+        let listed = array(&c["pins"]);
+        self.pins
+            .iter()
+            .filter(|p| !listed.iter().any(|h| h == p.hash.as_str()))
+            .map(|p| {
+                let short = &p.revision[..p.revision.len().min(12)];
+                json!({"node": node, "repo": p.repo, "revision": p.revision,
+                    "phase": "catalog", "reason": "catalog_missing",
+                    "message": format!("node {node}: the loader catalog does not list {}@{short} yet", p.repo)})
+            })
+            .collect()
+    }
+
     fn node(&self, node: &str) -> Option<&Value> {
         self.nodes.iter().find(|k| name(k) == node)
     }
@@ -517,6 +622,7 @@ fn advance(
                     "failedNodes",
                     "retryAt",
                     "healthySince",
+                    "catalogWait",
                 ],
             );
         }
@@ -594,7 +700,10 @@ fn replica(
     if assigned.len() != ranks as usize {
         kill_all(out, mine);
         // Placement owns state and reason of an unplaced replica (`pending`/`no_fit`, or the old failure).
-        del(&mut r, &["endpoint", "healthySince", "retryAt"]);
+        del(
+            &mut r,
+            &["endpoint", "healthySince", "retryAt", "catalogWait"],
+        );
         put(&mut r, "ranks", json!([]));
         if r["state"].is_null() {
             put(&mut r, "state", json!("pending"));
@@ -646,7 +755,7 @@ fn replica(
             put(v, "state", json!("failed"));
             del(v, &["pod", "progress"]);
         });
-        del(&mut r, &["endpoint"]);
+        del(&mut r, &["endpoint", "catalogWait"]);
         put(&mut r, "ranks", Value::Array(rank_vals));
         return r;
     }
@@ -674,7 +783,7 @@ fn replica(
             Some(p) => put(rv, "pod", json!(name(p))),
             None => del(rv, &["pod"]),
         }
-        let state = if k == 0 {
+        let state = if k == 0 || v.reason == Some(WAITING) {
             v.state
         } else {
             follower_state(v.state, pod.copied())
@@ -713,6 +822,11 @@ fn replica(
             Some(x) => put(&mut r, k, json!(x)),
             None => del(&mut r, &[k]),
         }
+    }
+    if v.waiting.is_empty() {
+        del(&mut r, &["catalogWait"]);
+    } else {
+        put(&mut r, "catalogWait", json!(v.waiting));
     }
     r
 }
@@ -773,15 +887,21 @@ fn single(
         };
     };
     let want = mp::pod(&run.input(node, i, 0, 1, 0, 0, ""));
+    let gaps = run.gaps(assigned);
     let Some(p) = keep.first() else {
+        if !gaps.is_empty() {
+            return waiting(gaps);
+        }
         out.create.push(want);
         return verdict("fetching");
     };
     if deleting(p) {
         return verdict("pending");
     }
+    // A spec update restarts a healthy replica only once its new weights are listed.
+    let stale = ann(p, mp::ANN_HASH) != ann(&want, mp::ANN_HASH);
     let outdated = ann(p, mp::ANN_START_SEQ) != Some(&start_seq.to_string())
-        || (ann(p, mp::ANN_HASH) != ann(&want, mp::ANN_HASH) && roll.allow());
+        || (stale && gaps.is_empty() && roll.allow());
     if outdated || matches!(phase(p), "Failed" | "Succeeded") {
         out.delete
             .push((name(p).to_string(), !run.node_ok(&assigned[0])));
@@ -799,6 +919,9 @@ fn single(
     let mut v = head_verdict(p, obs);
     if !run.node_ok(&assigned[0]) && v.state != "running" {
         v.message = Some(format!("node {} is not ready", assigned[0]));
+    }
+    if stale && !gaps.is_empty() {
+        v = held(v, gaps);
     }
     v
 }
@@ -916,7 +1039,9 @@ fn multi(
         .iter()
         .enumerate()
         .any(|(k, p)| p.is_some_and(|p| stale(k, p)));
-    if seq_changed || (hash_changed && roll.allow()) {
+    // A spec update restarts a healthy replica only once every rank's loader lists its weights.
+    let gaps = run.gaps(assigned);
+    if seq_changed || (hash_changed && gaps.is_empty() && roll.allow()) {
         kill_all(out);
         return verdict("pending");
     }
@@ -961,12 +1086,18 @@ fn multi(
             return verdict("pending");
         }
         del(r, &["retryAt"]);
+        // All ranks start together or none does: a rank created alone would be lost to its peers.
+        // Ranks that already exist are completed regardless, so none is orphaned.
+        if !gaps.is_empty() {
+            del(r, &["healthySince"]);
+            return waiting(gaps);
+        }
     }
     for k in (0..ranks).filter(|k| by_rank[*k].is_none()) {
         out.create.push(render(k, attempts));
     }
     let head = by_rank[0];
-    let v = match head {
+    let mut v = match head {
         Some(p) => head_verdict(p, obs),
         None => verdict("fetching"),
     };
@@ -981,6 +1112,9 @@ fn multi(
     } else {
         del(r, &["healthySince"]);
     }
+    if hash_changed && !gaps.is_empty() {
+        v = held(v, gaps);
+    }
     v
 }
 
@@ -993,7 +1127,7 @@ fn foreign(status: &Value) -> Vec<Value> {
         .filter(|c| {
             !matches!(
                 c["type"].as_str(),
-                Some("Ready" | "Placed" | "NotInPortal" | "Conflict")
+                Some("Ready" | "Placed" | "CatalogReady" | "NotInPortal" | "Conflict")
             )
         })
         .cloned()
@@ -1059,6 +1193,25 @@ fn finished(model: &Value, replicas: Vec<Value>, ranks: u32, generation: Option<
         "Placed",
         placed,
         if placed { "placed" } else { "unplaced" },
+    ));
+    let wait: Vec<Value> = replicas
+        .iter()
+        .flat_map(|r| array(&r["catalogWait"]).to_vec())
+        .collect();
+    conds.push(with_message(
+        condition(
+            status,
+            "CatalogReady",
+            wait.is_empty(),
+            wait.first()
+                .and_then(|g| g["reason"].as_str())
+                .unwrap_or("listed"),
+        ),
+        &if wait.is_empty() {
+            String::new()
+        } else {
+            wait_message(&wait)
+        },
     ));
     put(&mut st, "replicas", Value::Array(replicas));
     put(&mut st, "readyReplicas", json!(running));
@@ -1150,7 +1303,20 @@ pub async fn reconcile(
         let generation = model
             .pointer("/metadata/generation")
             .and_then(Value::as_i64);
-        let status = match (&checks[k], conflicted.contains(&k)) {
+        // Storage is prepared only for a model that will run: a scaled-to-zero model whose claim
+        // is gone must still reach `advance` to remove its pods.
+        let stored: Option<Reject> = match (&checks[k], conflicted.contains(&k)) {
+            (Ok(_), false)
+                if model["catalogConflict"] != true && spec_u32(model, "replicas", 1) > 0 =>
+            {
+                crate::storage::prepare(ctx, cluster, model)
+                    .await
+                    .err()
+                    .map(|e| ("storage_unavailable", e.to_string()))
+            }
+            _ => None,
+        };
+        let status = match (&checks[k], conflicted.contains(&k), &stored) {
             _ if model["catalogConflict"] == true => rejected(
                 model,
                 &(
@@ -1159,8 +1325,8 @@ pub async fn reconcile(
                 ),
                 generation,
             ),
-            (Err(rej), _) => rejected(model, rej, generation),
-            (Ok(_), true) => rejected(
+            (Err(rej), ..) => rejected(model, rej, generation),
+            (Ok(_), true, _) => rejected(
                 model,
                 &(
                     "name_conflict",
@@ -1168,7 +1334,8 @@ pub async fn reconcile(
                 ),
                 generation,
             ),
-            (Ok(_), false) => {
+            (Ok(_), false, Some(rej)) => rejected(model, rej, generation),
+            (Ok(recipe), false, None) => {
                 // Only pods this model controls are ever deleted.
                 let mine: Vec<Value> = pods
                     .iter()
@@ -1181,6 +1348,7 @@ pub async fn reconcile(
                     nodes,
                     model,
                     recipe_hash: hash(&model["spec"]["recipe"]["toml"]),
+                    pins: catalog::pins(model, recipe.pinned_repos.clone()),
                     now,
                 };
                 match apply_model(ctx, &run, &mine, &mut ports).await {
@@ -1276,6 +1444,7 @@ mod tests {
             nodes: ns,
             model: m,
             recipe_hash: hash(&m["spec"]["recipe"]["toml"]),
+            pins: vec![],
             now,
         }
     }
@@ -1649,6 +1818,193 @@ mod tests {
                 .delete
                 .iter()
                 .all(|(p, _)| p != "demo-0-0")
+        );
+    }
+
+    fn pin(repo: &str) -> Pin {
+        Pin {
+            repo: repo.into(),
+            revision: "a".repeat(40),
+            hash: format!("hash-{repo}"),
+        }
+    }
+
+    /// Node `name` reports a fresh catalog that lists `pins` (by hash).
+    fn report(ns: &mut [Value], name: &str, pins: &[&str]) {
+        let k = ns.iter_mut().find(|k| super::name(k) == name).unwrap();
+        k["status"]["catalog"] = json!({"observedAt": ts(NOW - 5), "pins": pins});
+    }
+
+    fn gated<'a>(m: &'a Value, c: &'a Value, ns: &'a [Value]) -> Run<'a> {
+        Run {
+            pins: vec![pin("org/w")],
+            ..run(m, c, ns, NOW)
+        }
+    }
+
+    #[test]
+    fn gaps_name_the_node_repo_phase_and_reason() {
+        let (c, mut ns, m) = (cluster(), nodes(), model(json!({})));
+        let reasons = |ns: &[Value]| -> Vec<(String, String, String)> {
+            gated(&m, &c, ns)
+                .gaps(&["a".into()])
+                .iter()
+                .map(|g| {
+                    let f = |k: &str| g[k].as_str().unwrap_or_default().to_string();
+                    (f("phase"), f("reason"), f("repo"))
+                })
+                .collect()
+        };
+        let one = |p: &str, r: &str, repo: &str| vec![(p.into(), r.into(), repo.into())];
+        // An agent that never reported (older than the operator).
+        assert_eq!(reasons(&ns), one("agent", "report_missing", ""));
+        // The loader lacks the pin.
+        report(&mut ns, "a", &[]);
+        assert_eq!(reasons(&ns), one("catalog", "catalog_missing", "org/w"));
+        let gaps = gated(&m, &c, &ns).gaps(&["a".into()]);
+        let g = &gaps[0];
+        assert!(
+            g["message"]
+                .as_str()
+                .unwrap()
+                .contains("org/w@aaaaaaaaaaaa")
+        );
+        assert_eq!(g["node"], "a");
+        // The agent cannot reach the loader.
+        ns[0]["status"]["catalog"] =
+            json!({"observedAt": ts(NOW - 5), "error": "loader_unreachable"});
+        assert_eq!(reasons(&ns), one("loader", "loader_unreachable", ""));
+        // A report that stopped updating is not trusted.
+        ns[0]["status"]["catalog"] = json!({"observedAt": ts(NOW - 91), "pins": ["hash-org/w"]});
+        assert_eq!(reasons(&ns), one("agent", "report_stale", ""));
+        report(&mut ns, "a", &["hash-org/w", "other"]);
+        assert!(reasons(&ns).is_empty());
+        // No pins, nothing to wait for.
+        assert!(run(&m, &c, &nodes(), NOW).gaps(&["a".into()]).is_empty());
+    }
+
+    #[test]
+    fn single_box_starts_only_after_its_loader_lists_the_pins() {
+        let (c, mut ns, m) = (cluster(), nodes(), model(json!({})));
+        report(&mut ns, "a", &[]);
+        let out = adv(&gated(&m, &c, &ns), &[], &HashMap::new());
+        assert!(out.create.is_empty() && out.delete.is_empty());
+        let rep = &out.replicas[0];
+        assert_eq!(
+            (rep["state"].as_str(), rep["reason"].as_str()),
+            (Some("pending"), Some(WAITING))
+        );
+        assert_eq!(rep["catalogWait"][0]["repo"], "org/w");
+        assert!(rep["message"].as_str().unwrap().contains("node a"));
+        report(&mut ns, "a", &["hash-org/w"]);
+        let out = adv(&gated(&m, &c, &ns), &[], &HashMap::new());
+        assert_eq!(out.create.len(), 1);
+        assert!(out.replicas[0].get("catalogWait").is_none());
+        assert_eq!(out.replicas[0]["state"], "fetching");
+    }
+
+    #[test]
+    fn healthy_replica_keeps_running_while_its_update_waits_for_the_catalog() {
+        let (c, mut ns) = (cluster(), nodes());
+        let m0 = model(json!({}));
+        let pod = live(&run(&m0, &c, &ns, NOW), 0, 0, 1, 0, 0, "Running", true, 700);
+        let m1 = model(json!({"extraArgs": ["--x"]}));
+        report(&mut ns, "a", &[]);
+        let out = adv(
+            &gated(&m1, &c, &ns),
+            std::slice::from_ref(&pod),
+            &HashMap::new(),
+        );
+        assert!(out.delete.is_empty() && out.create.is_empty());
+        let rep = &out.replicas[0];
+        assert_eq!(rep["state"], "running");
+        assert!(rep["message"].as_str().unwrap().starts_with("update held"));
+        assert_eq!(rep["catalogWait"][0]["reason"], "catalog_missing");
+        // The same pod is left alone when the spec did not change, whatever the catalog says.
+        let out = adv(
+            &gated(&m0, &c, &ns),
+            std::slice::from_ref(&pod),
+            &HashMap::new(),
+        );
+        assert!(out.delete.is_empty() && out.replicas[0].get("message").is_none());
+        // Once listed, the update rolls.
+        report(&mut ns, "a", &["hash-org/w"]);
+        let out = adv(&gated(&m1, &c, &ns), &[pod], &HashMap::new());
+        assert_eq!(out.delete.len(), 1);
+    }
+
+    #[test]
+    fn multi_box_creates_no_rank_until_every_loader_lists_the_pins() {
+        let (c, mut ns, mut m) = (cluster(), nodes(), multi_model());
+        m["status"] = json!({"replicas": [{"index": 0, "startSeq": 1, "peerPort": 29500,
+            "attempts": 2, "retryAt": ts(NOW - 1)}]});
+        report(&mut ns, "a", &["hash-org/w"]);
+        report(&mut ns, "b", &[]);
+        let out = adv(&gated(&m, &c, &ns), &[], &HashMap::new());
+        assert!(out.create.is_empty() && out.delete.is_empty());
+        let rep = &out.replicas[0];
+        assert_eq!(rep["reason"], WAITING);
+        // Waiting costs no restart attempt and names only the loader that lags.
+        assert_eq!(rep["attempts"], 2);
+        assert_eq!(rep["catalogWait"].as_array().unwrap().len(), 1);
+        assert_eq!(rep["catalogWait"][0]["node"], "b");
+        report(&mut ns, "b", &["hash-org/w"]);
+        let out = adv(&gated(&m, &c, &ns), &[], &HashMap::new());
+        assert_eq!(out.create.len(), 2);
+        assert_eq!(out.replicas[0]["attempts"], 2);
+    }
+
+    #[test]
+    fn multi_box_completes_ranks_it_already_started() {
+        let (c, mut ns, mut m) = (cluster(), nodes(), multi_model());
+        m["status"] = json!({"replicas": [{"index": 0, "startSeq": 1, "peerPort": 29500}]});
+        report(&mut ns, "a", &["hash-org/w"]);
+        report(&mut ns, "b", &[]);
+        let r = gated(&m, &c, &ns);
+        let head = live(&r, 0, 0, 2, 0, 29500, "Pending", false, 3);
+        let out = adv(&r, &[head], &HashMap::new());
+        assert_eq!((out.create.len(), out.delete.len()), (1, 0));
+        assert_eq!(out.create[0]["metadata"]["name"], "demo-0-1");
+        assert!(out.replicas[0].get("catalogWait").is_none());
+    }
+
+    #[test]
+    fn catalog_ready_condition_reports_what_the_replicas_wait_for() {
+        let m = model(json!({}));
+        let wait =
+            json!([{"node": "a", "reason": "catalog_missing", "message": "node a: lagging"}]);
+        let st = finished(
+            &m,
+            vec![json!({"state": "pending", "reason": WAITING, "catalogWait": wait, "ranks": []})],
+            1,
+            None,
+        );
+        let cond = |st: &Value, ty: &str| {
+            array(&st["conditions"])
+                .iter()
+                .find(|c| c["type"] == ty)
+                .cloned()
+                .unwrap()
+        };
+        let c = cond(&st, "CatalogReady");
+        assert_eq!(
+            (c["status"].as_str(), c["reason"].as_str()),
+            (Some("False"), Some("catalog_missing"))
+        );
+        assert!(c["message"].as_str().unwrap().contains("node a: lagging"));
+        assert_eq!(cond(&st, "Ready")["reason"], WAITING);
+        let st = finished(&m, vec![json!({"state": "running", "ranks": []})], 1, None);
+        assert_eq!(cond(&st, "CatalogReady")["status"], "True");
+        // Rewriting the status does not duplicate the condition.
+        let mut again = m.clone();
+        again["status"] = st;
+        let st = finished(&again, vec![], 1, None);
+        assert_eq!(
+            array(&st["conditions"])
+                .iter()
+                .filter(|c| c["type"] == "CatalogReady")
+                .count(),
+            1
         );
     }
 }

@@ -887,6 +887,63 @@ spec:
                 required:
                 - tokenSecretRef
                 type: object
+              storage:
+                default:
+                  modelData: null
+                properties:
+                  modelData:
+                    description: Persistent application data, separate from cached weights and compiled kernels.
+                    nullable: true
+                    properties:
+                      accessModes:
+                        default:
+                        - ReadWriteMany
+                        items:
+                          type: string
+                        type: array
+                      bindings:
+                        additionalProperties:
+                          properties:
+                            existingClaim:
+                              type: string
+                          required:
+                          - existingClaim
+                          type: object
+                        default: {}
+                        description: Keys are portal-<deployment ID> or model-<manual model UID>.
+                        type: object
+                      enabled:
+                        default: false
+                        type: boolean
+                      retentionPolicy:
+                        default: Retain
+                        enum:
+                        - Retain
+                        - DeleteWithCluster
+                        type: string
+                      size:
+                        default: 1Gi
+                        type: string
+                      storageClassName:
+                        description: Absent selects the default StorageClass. An empty string disables dynamic provisioning.
+                        nullable: true
+                        type: string
+                      workloads:
+                        default:
+                        - speech
+                        description: Workloads that get a claim automatically. An explicit binding also enables a model.
+                        items:
+                          enum:
+                          - llm
+                          - embed
+                          - image
+                          - transcribe
+                          - diarize
+                          - speech
+                          type: string
+                        type: array
+                    type: object
+                type: object
             type: object
           status:
             nullable: true
