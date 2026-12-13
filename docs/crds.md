@@ -35,7 +35,7 @@ The operator reconciles only the object named `default`; any other gets conditio
 | `mentat.universe` | `default` | `MENTAT_UNIVERSE`. |
 | `mentat.secretRef` | none | Mesh key `{name, key}`; a 64-hex key is generated into Secret `kindling-mentat` when absent. |
 | `mentat.announcePort` | `6382` | `0` disables UDP announce. |
-| `engine.image` | `ghcr.io/kindlingai/tessera:0.7.2` | Default engine of every `KindlingModel`. |
+| `engine.image` | `ghcr.io/kindlingai/tessera:0.7.6` | Default engine of every `KindlingModel`. |
 | `nodeAgent.image` | `ghcr.io/kindlingai/kindling-node-agent:<operator version>` | |
 | `gateway.image`, `.replicas`, `.serviceType` | chart version, `2`, `ClusterIP` | Portal mode only; the gateway ships from 0.2.0 ([releases.md](releases.md)). |
 | `encoder.repository` | `ghcr.io/kindlingai/exlr8enc` | Donate and contribution workloads (portal mode). |

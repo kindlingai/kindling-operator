@@ -94,7 +94,7 @@ fn flag_at(v: &Value, ptr: &str) -> bool {
 pub fn image(model: &Value, cluster: &Value) -> String {
     str_at(model, "/spec/image")
         .or_else(|| str_at(cluster, "/spec/engine/image"))
-        .unwrap_or("ghcr.io/kindlingai/tessera:0.7.2")
+        .unwrap_or("ghcr.io/kindlingai/tessera:0.7.6")
         .to_string()
 }
 

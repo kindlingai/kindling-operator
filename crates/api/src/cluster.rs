@@ -470,7 +470,7 @@ fn d_announce_port() -> u16 {
     6382
 }
 fn d_engine_image() -> String {
-    "ghcr.io/kindlingai/tessera:0.7.2".into()
+    "ghcr.io/kindlingai/tessera:0.7.6".into()
 }
 fn d_gateway_replicas() -> u32 {
     2

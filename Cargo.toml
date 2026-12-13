@@ -10,7 +10,7 @@ repository = "https://github.com/kindlingai/kindling-operator"
 
 [workspace.dependencies]
 kindling-api = { path = "crates/api" }
-kindling = { git = "https://github.com/kindlingai/cli", rev = "91829559c616ae943588feb5a9516e8efb3be3c4" }
+kindling = { git = "https://github.com/kindlingai/cli", tag = "v0.4.6" }
 kube = { version = "5.3", features = ["derive", "runtime"] }
 k8s-openapi = { version = "0.29", features = ["v1_33", "schemars"] }
 schemars = "1"
