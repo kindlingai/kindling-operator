@@ -94,6 +94,8 @@ Set `imagePullSecrets: [{name: regcred}]`. It applies to the operator and every 
 
 Changing `modelStore.image`, `mentat.image` or node class fields rolls the matching DaemonSets. Mentat is the exception: its DaemonSet uses `OnDelete`, and the operator replaces mentat pods one at a time, only on nodes that host no multi-box rank, so a running multi-box model is never cut. Nodes that wait carry the condition `MentatUpdatePending`.
 
+Changes to model pod settings such as the engine image or pull secrets replace one replica at a time across the cluster. A single-replica service is unavailable while it reloads. If an update stalls, check `status.replicas[].updating` on the KindlingModels and fix or roll back the affected settings before the next service rolls.
+
 ## Uninstall
 
 ```sh
