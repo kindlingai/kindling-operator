@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.3](https://github.com/kindlingai/kindling-operator/compare/v0.3.2...v0.3.3) (2026-12-13)
+
+
+### Bug Fixes
+
+* **operator:** roll shared pod changes one model replica at a time ([#18](https://github.com/kindlingai/kindling-operator/issues/18)) ([2274886](https://github.com/kindlingai/kindling-operator/commit/2274886ee2747eb37c12ffb783cd371d55fca599))
+
 ## [0.3.2](https://github.com/kindlingai/kindling-operator/compare/v0.3.1...v0.3.2) (2026-12-13)
 
 
