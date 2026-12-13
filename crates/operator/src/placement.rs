@@ -135,6 +135,8 @@ struct Req {
     budget: u64,
     ranks: usize,
     rdma: bool,
+    /// Exact `KindlingNode` class; `None` accepts every class.
+    node_class: Option<String>,
     matcher: Value,
     min_tesserax: Option<semver::Version>,
     engine: Option<semver::Version>,
@@ -157,6 +159,10 @@ impl Req {
             budget,
             ranks: model["spec"]["ranks"].as_u64().unwrap_or(1).max(1) as usize,
             rdma: ann(REQUIRES_RDMA) == Some("true"),
+            node_class: model["spec"]["placement"]["nodeClass"]
+                .as_str()
+                .filter(|c| !c.is_empty())
+                .map(String::from),
             matcher: ann(MATCH)
                 .and_then(|m| serde_json::from_str(m).ok())
                 .unwrap_or(Value::Null),
@@ -170,6 +176,11 @@ impl Req {
 
     fn pod_key(&self, replica: usize, rank: usize) -> String {
         format!("{}/{}-{replica}-{rank}", self.ns, self.model)
+    }
+
+    /// Whether the node's class is the one the model asks for.
+    fn class_ok(&self, class: &str) -> bool {
+        self.node_class.as_deref().is_none_or(|c| c == class)
     }
 
     /// Whether the node's hardware satisfies the portal's `match`, ignoring memory in use.
@@ -287,7 +298,10 @@ pub fn place(
         let Some(req) = Req::new(spec, model) else {
             continue;
         };
-        todo.extend(sync_replicas(model, mi, req.ranks, &node_lost));
+        // A replica on a node of another class moves, as one on a lost node does.
+        let misplaced =
+            |n: &str| node_lost(n) || idx.get(n).is_some_and(|&i| !req.class_ok(&infos[i].class));
+        todo.extend(sync_replicas(model, mi, req.ranks, &misplaced));
         reqs.insert(mi, req);
     }
 
@@ -372,8 +386,9 @@ pub fn place(
 }
 
 /// Reconciles `status.replicas` of an Auto model with `spec.replicas`: creates missing entries,
-/// drops surplus ones and unplaces replicas that lost a node, changed `ranks` or crashed on
-/// their node. Returns the replicas that need nodes.
+/// drops surplus ones and unplaces replicas that lost a node (`node_lost`, which also covers a
+/// node of the wrong class), changed `ranks` or crashed on their node. Returns the replicas that
+/// need nodes.
 fn sync_replicas(
     model: &mut Value,
     mi: usize,
@@ -491,7 +506,12 @@ fn fits(req: &Req, n: &Node, replica: usize) -> bool {
         return false;
     };
     let need = req.budget.saturating_add(n.headroom);
-    if !n.usable || !req.hardware_ok(n) || n.alloc.saturating_add(need) > total || need > free {
+    if !n.usable
+        || !req.class_ok(&n.class)
+        || !req.hardware_ok(n)
+        || n.alloc.saturating_add(need) > total
+        || need > free
+    {
         return false;
     }
     if n.resource.is_empty() {
@@ -1021,6 +1041,49 @@ mod tests {
         models[0]["status"] = Value::Null;
         run(&mut nodes, &mut models, &[], &[]);
         assert_eq!(node_of(&models[0], 0, 0), None);
+    }
+
+    #[test]
+    fn node_class_limits_new_and_existing_assignments() {
+        let mut cluster = cluster();
+        cluster["spec"]["nodeClasses"] = json!([
+            {"name": "c", "gpu": {"access": "Runtime"}, "headroomBytes": 0},
+            {"name": "d", "gpu": {"access": "Runtime"}, "headroomBytes": 0},
+        ]);
+        let mut nodes = vec![node("a", 120, "10.0.0.1"), node("b", 60, "10.0.0.2")];
+        nodes[1]["status"]["nodeClass"] = json!("d");
+        let mut m = model("m", 40, 1);
+        m["spec"]["placement"]["nodeClass"] = json!("d");
+        let mut models = vec![m];
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW);
+        assert_eq!(
+            node_of(&models[0], 0, 0).as_deref(),
+            Some("b"),
+            "a is freer but class c"
+        );
+
+        // The class changes on a running deployment: the replica leaves its node of the old class.
+        models[0]["status"]["replicas"][0]["ranks"][0]["instanceId"] = "abc123def456".into();
+        models[0]["status"]["replicas"][0]["state"] = "running".into();
+        models[0]["spec"]["placement"]["nodeClass"] = json!("c");
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("a"));
+        assert_eq!(nodes[1]["status"]["allocatedBytes"], 0);
+
+        // Nothing else of that class: pending without a fit, not placed on the other class.
+        models[0]["spec"]["placement"]["nodeClass"] = json!("e");
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW);
+        assert_eq!(node_of(&models[0], 0, 0), None);
+        assert_eq!(models[0]["status"]["replicas"][0]["reason"], "no_fit");
+
+        // No class asked: replicas stay where they are, whatever the node's class.
+        models[0]["spec"]["placement"] = json!({"mode": "Auto"});
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW);
+        let first = node_of(&models[0], 0, 0);
+        assert!(first.is_some());
+        models[0]["spec"]["placement"]["nodeClass"] = json!("");
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW);
+        assert_eq!(node_of(&models[0], 0, 0), first);
     }
 
     #[test]

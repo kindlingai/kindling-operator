@@ -44,6 +44,12 @@ spec:
                 default: false
                 description: Run `tesserax compact-memory` before each start.
                 type: boolean
+              defaultThinkingBudget:
+                description: Pass `tesserax --default-thinking-budget`, 1..=2147483647 tokens. `llm` only.
+                format: uint32
+                minimum: 0.0
+                nullable: true
+                type: integer
               env:
                 default: []
                 items:
@@ -128,6 +134,10 @@ spec:
                 items:
                   type: string
                 type: array
+              guided:
+                default: false
+                description: Pass `tesserax --guided`. `llm` only.
+                type: boolean
               image:
                 default: ''
                 description: 'Default: the cluster engine image.'
@@ -165,6 +175,15 @@ spec:
                 minimum: 0.0
                 nullable: true
                 type: integer
+              memoryPolicy:
+                default: Enforced
+                description: |-
+                  `Reservation` keeps `memoryBytes` for placement only: no engine memory cap and no pod
+                  memory request or limit derived from it.
+                enum:
+                - Enforced
+                - Reservation
+                type: string
               mentatShape:
                 default: mesh
                 enum:
@@ -181,6 +200,10 @@ spec:
                     enum:
                     - Manual
                     - Auto
+                    type: string
+                  nodeClass:
+                    description: Only nodes of this `KindlingNode` class host the model.
+                    nullable: true
                     type: string
                   nodes:
                     default: []
@@ -201,6 +224,10 @@ spec:
                 format: uint32
                 minimum: 0.0
                 type: integer
+              realtime:
+                default: false
+                description: The model streams audio over `/v1/realtime`. `transcribe` only.
+                type: boolean
               recipe:
                 properties:
                   toml:

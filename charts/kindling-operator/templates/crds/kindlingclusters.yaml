@@ -196,8 +196,18 @@ spec:
                 type: object
               engine:
                 default:
+                  allowPortalCompaction: false
+                  allowReservationOnly: false
                   image: ghcr.io/kindlingai/tessera:0.7.2
                 properties:
+                  allowPortalCompaction:
+                    default: false
+                    description: Allow portal workloads to compact host memory before starting.
+                    type: boolean
+                  allowReservationOnly:
+                    default: false
+                    description: Allow portal workloads to reserve capacity without imposing a runtime limit.
+                    type: boolean
                   image:
                     default: ghcr.io/kindlingai/tessera:0.7.2
                     type: string

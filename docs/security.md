@@ -16,6 +16,8 @@ The operator sets `pod-security.kubernetes.io/enforce: privileged` on the releas
 
 Prefer `Resource` access plus a device plugin: model pods then need no privilege at all. The operator Deployment itself runs as non-root with a read-only root filesystem and all capabilities dropped.
 
+Portal deployments cannot request privileged host compaction or reservation-only memory accounting unless you set `cluster.engine.allowPortalCompaction` or `cluster.engine.allowReservationOnly`, respectively. Both default to `false`. Reservation does not prevent a model from exhausting node memory. Use measured peak budgets and leave room for other processes.
+
 ## What the operator can do
 
 The operator ServiceAccount can, cluster-wide: list RuntimeClasses, get, list and watch Nodes and Pods, patch Nodes (it only sets the label `kindlingai.dev/node-class`), patch the release namespace, and do anything with the four `kindlingai.dev` CRDs. In the release namespace only: full access to Pods, Services, ConfigMaps, Secrets, DaemonSets and Deployments. Anyone who can create a `KindlingModel` or `KindlingWeights` there can therefore run a privileged-namespace pod (through `extraArgs`, `env` and `image`) and read the cluster's weights. Restrict create access to these kinds with RBAC as you would for Pods in the namespace.
@@ -46,6 +48,8 @@ The chart ships NetworkPolicies (`networkPolicy.enabled`, default true; needs a 
 | `kindling-encoder` | `9090` from the operator only |
 
 `hostNetwork` pods are outside NetworkPolicy on most CNIs: the node agent, mentat (`6379`, `6380`, UDP `6382`), multi-box rank pods and loaders when `discovery: Mentat`. Restrict those ports on the nodes themselves (host firewall or cloud security group) to the cluster's node addresses.
+
+`monitoring.podMonitor.enabled` requires the Prometheus Operator CRD. With network policies enabled, set `monitoring.podMonitor.ingressFrom` to the Prometheus peers. For direct access to a named model, set `networkPolicy.modelExposures.<model>` to a list of peers. Use both namespace and pod selectors in the same peer to restrict access. These rules allow the full HTTP API on port 8080, not just `/metrics`. They do not apply to host-network ranks. Prefer the authenticated gateway for inference.
 
 ## Secrets
 

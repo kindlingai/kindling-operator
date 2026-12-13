@@ -65,6 +65,10 @@ or, when `applied_generation != generation`:
 
 `ranks` is the model's node count; `keys` are the account's live API keys as `{id, sha256}` (never plaintext); `mentat_secret` derives from the cluster, so every operator of that cluster agrees on it. `donate` and `contributions` belong to the encoder stage and are `null` and empty until then.
 
+`execution_control` in the request advertises execution settings and reports the cluster policy as `allow_portal_compaction` and `allow_reservation_only` booleans. A deployment may specify `execution` with `guided`, `default_thinking_budget`, `memory_policy` (`enforced` or `reservation`), `compact_memory`, `node_class`, `mentat_shape` (`mesh` or `ring`) and `realtime`. The operator checks policy and workload before starting the model. No field accepts arbitrary command arguments.
+
+`replicas` counts independent copies. Each copy needs `ranks` nodes. A ring needs two to four ranks per copy. A stopped deployment stays in the portal but not in `desired.deployments`.
+
 Machine ids returned in `nodes` are stored in `KindlingNode.status.machineId`.
 
 ## Applying desired state

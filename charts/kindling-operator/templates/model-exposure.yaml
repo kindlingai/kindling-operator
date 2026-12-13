@@ -1,0 +1,23 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- range $model, $from := .Values.networkPolicy.modelExposures }}
+# Direct ingress to one model's pods; additive to kindling-model. The gateway stays the default path.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kindling-exposure-{{ $model }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-model-exposure" "ctx" $) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      kindlingai.dev/model: {{ $model | quote }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        {{- toYaml $from | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: 8080}
+{{- end }}
+{{- end }}

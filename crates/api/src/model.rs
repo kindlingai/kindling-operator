@@ -50,6 +50,19 @@ pub struct ModelSpec {
     /// Run `tesserax compact-memory` before each start.
     #[serde(default)]
     pub compact_memory: bool,
+    /// Pass `tesserax --guided`. `llm` only.
+    #[serde(default)]
+    pub guided: bool,
+    /// Pass `tesserax --default-thinking-budget`, 1..=2147483647 tokens. `llm` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thinking_budget: Option<u32>,
+    /// `Reservation` keeps `memoryBytes` for placement only: no engine memory cap and no pod
+    /// memory request or limit derived from it.
+    #[serde(default)]
+    pub memory_policy: MemoryPolicy,
+    /// The model streams audio over `/v1/realtime`. `transcribe` only.
+    #[serde(default)]
+    pub realtime: bool,
     /// Raise to restart every replica.
     #[serde(default = "one64")]
     pub start_seq: u64,
@@ -98,10 +111,21 @@ pub struct Knobs {
     pub default_reasoning_effort: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub enum MemoryPolicy {
+    #[default]
+    Enforced,
+    Reservation,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct Placement {
     #[serde(default)]
     pub mode: PlacementMode,
+    /// Only nodes of this `KindlingNode` class host the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_class: Option<String>,
     /// `Manual`: one list per replica, `ranks` node names each, the first is the head.
     #[serde(default)]
     pub nodes: Vec<Vec<String>>,
@@ -201,4 +225,35 @@ fn one() -> u32 {
 }
 fn one64() -> u64 {
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execution_fields_default_off_and_round_trip_camel_case() {
+        let m: ModelSpec = serde_json::from_str(r#"{"recipe":{"toml":"x"}}"#).unwrap();
+        assert!(!m.guided && !m.realtime && !m.compact_memory);
+        assert_eq!(m.default_thinking_budget, None);
+        assert_eq!(m.memory_policy, MemoryPolicy::Enforced);
+        assert_eq!(m.placement.node_class, None);
+        let v = serde_json::to_value(&m).unwrap();
+        assert!(v.get("defaultThinkingBudget").is_none());
+        assert!(v["placement"].get("nodeClass").is_none());
+
+        let m: ModelSpec = serde_json::from_str(
+            r#"{"recipe":{"toml":"x"},"guided":true,"defaultThinkingBudget":2048,
+                "memoryPolicy":"Reservation","realtime":true,"placement":{"nodeClass":"dgx"}}"#,
+        )
+        .unwrap();
+        let v = serde_json::to_value(&m).unwrap();
+        assert_eq!(v["defaultThinkingBudget"], 2048);
+        assert_eq!(v["memoryPolicy"], "Reservation");
+        assert_eq!(v["placement"]["nodeClass"], "dgx");
+        assert_eq!(
+            (v["guided"].as_bool(), v["realtime"].as_bool()),
+            (Some(true), Some(true))
+        );
+    }
 }
