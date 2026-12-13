@@ -1148,26 +1148,52 @@ mod tests {
 
         // Both CPU-only classes share one `.cpu.` DaemonSet without NVIDIA env or runtimeClassName.
         assert_eq!(cpu_a["metadata"]["name"], cpu_b["metadata"]["name"]);
-        assert_eq!(cpu_a["metadata"]["annotations"][CLASSES_ANNOTATION], "cpu-a,cpu-b");
-        assert!(cpu_a["spec"]["template"]["spec"].get("runtimeClassName").is_none());
+        assert_eq!(
+            cpu_a["metadata"]["annotations"][CLASSES_ANNOTATION],
+            "cpu-a,cpu-b"
+        );
+        assert!(
+            cpu_a["spec"]["template"]["spec"]
+                .get("runtimeClassName")
+                .is_none()
+        );
         let cpu_env = cpu_a["spec"]["template"]["spec"]["containers"][0]["env"]
             .as_array()
             .unwrap();
-        assert!(!cpu_env.iter().any(|e| e["name"] == "NVIDIA_VISIBLE_DEVICES"));
+        assert!(
+            !cpu_env
+                .iter()
+                .any(|e| e["name"] == "NVIDIA_VISIBLE_DEVICES")
+        );
 
         // GPU classes remain completely separate from CPU-only classes and keep NVIDIA env.
         assert_ne!(cpu_a["metadata"]["name"], gpu_def["metadata"]["name"]);
         assert_ne!(cpu_a["metadata"]["name"], gpu_rt["metadata"]["name"]);
         assert_ne!(gpu_def["metadata"]["name"], gpu_rt["metadata"]["name"]);
-        assert_eq!(gpu_def["metadata"]["annotations"][CLASSES_ANNOTATION], "gpu-default");
-        assert_eq!(gpu_rt["metadata"]["annotations"][CLASSES_ANNOTATION], "gpu-runtime");
-        assert_eq!(gpu_rt["spec"]["template"]["spec"]["runtimeClassName"], "nvidia");
+        assert_eq!(
+            gpu_def["metadata"]["annotations"][CLASSES_ANNOTATION],
+            "gpu-default"
+        );
+        assert_eq!(
+            gpu_rt["metadata"]["annotations"][CLASSES_ANNOTATION],
+            "gpu-runtime"
+        );
+        assert_eq!(
+            gpu_rt["spec"]["template"]["spec"]["runtimeClassName"],
+            "nvidia"
+        );
         for ds in [gpu_def, gpu_rt] {
             let env = ds["spec"]["template"]["spec"]["containers"][0]["env"]
                 .as_array()
                 .unwrap();
-            assert!(env.iter().any(|e| e["name"] == "NVIDIA_VISIBLE_DEVICES" && e["value"] == "all"));
-            assert!(env.iter().any(|e| e["name"] == "NVIDIA_DRIVER_CAPABILITIES"));
+            assert!(
+                env.iter()
+                    .any(|e| e["name"] == "NVIDIA_VISIBLE_DEVICES" && e["value"] == "all")
+            );
+            assert!(
+                env.iter()
+                    .any(|e| e["name"] == "NVIDIA_DRIVER_CAPABILITIES")
+            );
         }
 
         // Loaders with identical paths still share one DaemonSet across CPU and GPU classes.
