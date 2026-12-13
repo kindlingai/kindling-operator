@@ -8,29 +8,26 @@ Licensed AGPL-3.0-only (see [LICENSE](LICENSE)).
 
 ## What it does
 
-- **Nodes.** You describe hardware once as *node classes* (label selector, GPU access mode, store path). Every matching Node gets a `KindlingNode`, a node agent, a model-loader and a mentat pod.
+- **Nodes.** Kindling finds GPU workers. You select which ones join. Every joined Node gets a `KindlingNode`, a node agent, a model-loader and a mentat pod.
 - **Model store.** Weights are declared as `KindlingWeights` and fetched by model-loader. With a shared NAS (`modelStore.seed`) one root pod mirrors origin to the NAS and every node reads it read-only.
 - **Models.** A `KindlingModel` is a Tessera recipe plus replicas. The operator renders one pod per replica and rank on the nodes you choose and restarts multi-box replicas as a unit.
 - **Portal mode.** Choose a model and replica count. Kindling finds nodes with enough free memory, replaces failed replicas and balances requests through an API gateway.
 
 ## Install
 
-Use Kubernetes 1.29 or newer and a dedicated namespace that allows privileged workloads. Save the example below as `values.yaml`, adjusting the selector and GPU resource to match your nodes.
+Use Kubernetes 1.29 or newer and a dedicated namespace that allows privileged workloads. Save the example below as `values.yaml`, adjusting the selector to match the workers you want to use.
 
 ```sh
 helm install kindling-operator oci://ghcr.io/kindlingai/charts/kindling-operator \
   --namespace kindling-system --create-namespace -f values.yaml
 ```
 
-A minimal `values.yaml` (offline mode, one NVIDIA node class):
+A minimal `values.yaml` (offline mode, GPU workers you label `kindlingai.dev/inference=true`):
 
 ```yaml
 cluster:
-  nodeClasses:
-    - name: gpu
-      selector: {matchLabels: {node.kubernetes.io/instance-type: dgx-spark}}
-      gpu: {access: Resource, resourceName: nvidia.com/gpu}
-      storeHostPath: /var/lib/model-loader
+  discovery:
+    inferenceSelector: {matchLabels: {kindlingai.dev/inference: "true"}}
 ```
 
 Then `kubectl get kindlingnodes`. The full walkthrough, with the portal mode, is in [docs/install.md](docs/install.md).

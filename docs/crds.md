@@ -20,6 +20,7 @@ The operator reconciles only the object named `default`; any other gets conditio
 | `portal.url` | `https://app.kindlingai.dev` | Absent `portal` = offline mode. |
 | `portal.tokenSecretRef` | | `{name, key}` of the cluster token Secret. Required with `portal`. |
 | `portal.reportManualModels` | `false` | Also report hand-written `KindlingModel`s to the portal, read-only: name, workload, replicas, memory budget and each rank's node, state and resident bytes. No recipes, arguments, environment, secrets or logs. |
+| `discovery` | Inventory only | `enabled`, `inferenceSelector`, `donationSelector`, `excludeSelector`, `storeHostPath` and `profiles`. See [hardware discovery](node-classes.md#hardware-discovery). |
 | `nodeClasses[]` | `[]` | `name`, `selector`, `tolerations`, `gpu`, `rdma`, `storeHostPath`, `stateHostPath`, `diskBudget`, `minFree`, `headroomBytes`, `mentatAnnounceIfaces`. See [node-classes.md](node-classes.md). |
 | `modelStore.image` | `ghcr.io/kindlingai/model-loader:0.3.1` | |
 | `modelStore.hfTokenSecretRef` | none | `{name, key}`. |
@@ -41,7 +42,7 @@ The operator reconciles only the object named `default`; any other gets conditio
 | `imagePullSecrets` | `[]` | `[{name}]`. |
 | `failoverAfterSeconds` | `120` | How long a Node may be not Ready before its replicas are re-placed. |
 
-Status: `mode` (`Portal` or `Offline`), `portal` (`clusterId`, `generation`, `appliedGeneration`, `lastSyncTime`, `lastAttemptTime`, `consecutiveFailures`, `error`), `nodes.joined`, `nodes.ready`, conditions `Ready`, `PortalLinked`, `MeshReady`, `ModelStoreReady`. `kubectl get kindlingcluster` prints mode, joined and ready.
+Status: `mode` (`Portal` or `Offline`), `portal` (`clusterId`, `generation`, `appliedGeneration`, `lastSyncTime`, `lastAttemptTime`, `consecutiveFailures`, `error`), `discoveredNodes` (hardware and enrollment decisions), `nodes.joined`, `nodes.ready`, conditions `Ready`, `PortalLinked`, `MeshReady`, `ModelStoreReady`. `kubectl get kindlingcluster` prints mode, joined and ready.
 
 ## Persistent model data
 
@@ -111,6 +112,8 @@ A model that fails validation gets `Ready=False` and creates nothing. Reasons:
 | `invalid_recipe` | Bad recipe, knobs, profile or workload; `Manual` node lists not matching `replicas` x `ranks` or repeating a node; a named node that is not a joined `KindlingNode`; `ranks > 1` with mentat disabled; `ranks > 16`; ring outside 2 to 4 ranks; `Auto` without `memoryBytes`. |
 | `storage_unavailable` | Check the model condition, claim, access modes and storage class. |
 | `missing_speech_codec` | Pin the Qwen3-TTS tokenizer in `weights.extra.codec_path`. |
+| `node_not_joined` | A previously assigned manual node left the cluster. Its replica waits for it to rejoin. |
+| `node_cordoned` | A manual replica is waiting for the node to accept new pods. |
 | `waiting_for_catalog` | Check `status.replicas[].catalogWait` for the node, missing pin or loader error. |
 | `placement_requires_portal` | `Auto` on an object the portal does not own. |
 | `name_conflict` | Two models with one served name placed on one node. |

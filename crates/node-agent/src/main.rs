@@ -3,16 +3,17 @@
 
 mod catalog;
 mod donate;
+mod hw;
 mod status;
 
 use anyhow::{Context, Result};
 use kindling::machine::{
-    MachineProbe, disk_free_bytes, get_hostname, host_available_bytes, parse_machine_json,
+    MachineProbe, detect_backend_native, disk_free_bytes, host_available_bytes, parse_machine_json,
 };
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, Patch, PatchParams};
 use serde_json::Value;
 use status::{Live, Sent, Snapshot};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
@@ -20,12 +21,12 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
 const FIELD_MANAGER: &str = "kindling-node-agent";
-const STORE: &str = "/store";
+const STORE_DEFAULT: &str = "/store";
 const INTERVAL: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `tesserax machine` with the pod's own environment (GPU variables, `FAKE_MACHINE` in e2e).
-async fn probe() -> Result<MachineProbe> {
+async fn probe(node: &str) -> Result<MachineProbe> {
     let mut cmd = Command::new("tesserax");
     cmd.arg("machine")
         .stdin(std::process::Stdio::null())
@@ -39,7 +40,7 @@ async fn probe() -> Result<MachineProbe> {
         "tesserax machine exited with {}",
         out.status
     );
-    parse_machine_json(&String::from_utf8_lossy(&out.stdout), get_hostname())
+    parse_machine_json(&String::from_utf8_lossy(&out.stdout), node.to_owned())
 }
 
 /// `tesserax --version` prints `tesserax <semver>`.
@@ -73,7 +74,8 @@ async fn main() -> Result<()> {
     );
     let params = PatchParams::apply(FIELD_MANAGER).force();
 
-    let loader = catalog::client(Path::new(STORE))?;
+    let store = PathBuf::from(std::env::var("STORE_PATH").unwrap_or_else(|_| STORE_DEFAULT.into()));
+    let loader = catalog::client(&store)?;
     let version = tesserax_version().await;
     let mut sent = Sent::default();
     let mut inventory: Option<Value> = None;
@@ -88,7 +90,7 @@ async fn main() -> Result<()> {
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
         }
-        let live = match probe().await {
+        let live = match probe(&node).await {
             Ok(p) => {
                 if gate.is_none() {
                     gate = Some(tokio::spawn(donate::run(
@@ -99,11 +101,16 @@ async fn main() -> Result<()> {
                         stop_rx.clone(),
                     )));
                 }
-                inventory = Some(status::inventory(&p, &version));
+                inventory = Some(status::inventory(
+                    &p,
+                    &version,
+                    detect_backend_native(),
+                    hw::disk(&store),
+                ));
                 Some(Live {
                     host_available_bytes: host_available_bytes(),
                     device_free_bytes: p.device_free_bytes,
-                    disk_free_bytes: disk_free_bytes(Path::new(STORE)),
+                    disk_free_bytes: disk_free_bytes(&store),
                 })
             }
             Err(e) => {
@@ -118,7 +125,11 @@ async fn main() -> Result<()> {
         let snap = Snapshot {
             inventory,
             live,
-            net: status::net(&kindling::net::to_net_inventory()),
+            net: status::net(
+                &kindling::net::to_net_inventory(),
+                Path::new("/sys"),
+                Path::new("/dev"),
+            ),
             catalog: catalog::pins(&loader).await,
             encoder: shared.encoder.lock().unwrap().clone(),
         };

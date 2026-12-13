@@ -20,21 +20,14 @@ Offline mode needs no account and makes no outbound calls beyond what model-load
 
 ## Offline
 
-Write a `values.yaml` with at least one node class (see [node-classes.md](node-classes.md)). A Node that matches no class does not join.
+Pick the GPU workers to use. For example, run `kubectl label node worker-1 kindlingai.dev/inference=true` and save the following as `values.yaml`. Without an inference selector or a [manual class](node-classes.md), Kindling lists hardware in `KindlingCluster.status.discoveredNodes` but does not join workers.
 
 ```yaml
 cluster:
-  nodeClasses:
-    - name: dgx-spark
-      selector: {matchLabels: {node.kubernetes.io/instance-type: dgx-spark}}
-      tolerations: [{key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}]
-      gpu: {access: Resource, resourceName: nvidia.com/gpu}
-      rdma: {resourceName: rdma/spark_roce}        # optional, multi-box runs
-      storeHostPath: /var/mnt/models/model-loader
-  modelStore:
-    hfTokenSecretRef: {name: model-loader-hf-token, key: token}   # gated Hugging Face repos
-  mentat:
-    secretRef: {name: mentatd, key: MENTAT_SECRET}                 # optional, else generated
+  discovery:
+    inferenceSelector: {matchLabels: {kindlingai.dev/inference: "true"}}
+  # modelStore:
+  #   hfTokenSecretRef: {name: model-loader-hf-token, key: token}   # gated Hugging Face repos
 ```
 
 ```sh

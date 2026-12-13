@@ -238,7 +238,9 @@ pub fn pod(i: &PodIn) -> Value {
             Some(r) => {
                 limits.insert(r.into(), json!(1));
             }
-            None => privileged = true,
+            // Only manual classes can opt into the legacy host-device fallback.
+            None if i.class.get("_nodes").is_none() => privileged = true,
+            None => {}
         }
     }
     if privileged {
@@ -624,6 +626,24 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--head", "10.0.0.9"]));
         assert!(a.windows(2).any(|w| w == ["--mentat-shape", "ring"]));
         assert!(a.windows(2).any(|w| w == ["--join-timeout", "900"]));
+    }
+
+    #[test]
+    fn discovered_rank_without_rdma_resource_does_not_get_host_devices() {
+        let model = json!({"metadata":{"name":"m"},"spec":{"recipe":{"toml":"x"}}});
+        let mut cl = class(json!({"resourceName":"nvidia.com/gpu"}));
+        cl["_nodes"] = json!(["n"]);
+        let p = pod(&input(&model, &cluster(), &cl, &node("n", true), 1, 2));
+        let c = &p["spec"]["containers"][0];
+        assert_ne!(c["securityContext"]["privileged"], true);
+        assert_eq!(c["resources"]["limits"]["nvidia.com/gpu"], 1);
+        assert!(
+            !p["spec"]["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["hostPath"]["path"] == "/dev")
+        );
     }
 
     #[test]

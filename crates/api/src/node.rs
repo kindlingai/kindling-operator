@@ -106,8 +106,36 @@ pub struct Inventory {
     pub device_memory_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_bytes: Option<u64>,
+    /// `unified` (GPU and CPU share one memory pool), `discrete` or `none` (no device memory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_topology: Option<String>,
+    /// Whether `backend` is one the engine can run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_supported: Option<bool>,
+    /// Backend the agent's own `/dev` and `/sys` show; differs from `backend` when the GPU
+    /// runtime is not wired into the pod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_detected: Option<String>,
+    /// The model store's filesystem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<StoreDisk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tesserax_version: Option<String>,
+}
+
+/// Static facts of the filesystem under the node agent's `STORE_PATH`; free space is
+/// `live.diskFreeBytes`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
+pub struct StoreDisk {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub total_bytes: u64,
+    /// For example `xfs`; absent when the mount table does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_type: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
@@ -148,6 +176,38 @@ pub struct Net {
     pub interfaces: Vec<NetInterface>,
     #[serde(default)]
     pub memlock_unlimited: bool,
+    /// Every RDMA device the agent sees, including ones no interface claims.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rdma_devices: Vec<RdmaDevice>,
+    /// `/dev/infiniband/uverbs*` is visible, so RDMA can be opened from a pod.
+    #[serde(default)]
+    pub rdma_uverbs: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
+pub struct RdmaDevice {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub ports: Vec<RdmaPort>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
+pub struct RdmaPort {
+    #[serde(default)]
+    pub port: u32,
+    /// Kernel port state: `ACTIVE`, `DOWN`, `INIT`, ...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// `Ethernet` (RoCE) or `InfiniBand`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_mbps: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
@@ -163,6 +223,9 @@ pub struct NetInterface {
     /// RDMA device names on this interface.
     #[serde(default)]
     pub rdma: Vec<String>,
+    /// Link speed from sysfs; absent for virtual or down links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_mbps: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]

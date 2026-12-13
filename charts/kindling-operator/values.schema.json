@@ -30,6 +30,40 @@
             "reportManualModels": {"type": "boolean"}
           }
         },
+        "discovery": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "inferenceSelector": {"$ref": "#/definitions/nodeSelector"},
+            "donationSelector": {"$ref": "#/definitions/nodeSelector"},
+            "excludeSelector": {"$ref": "#/definitions/nodeSelector"},
+            "storeHostPath": {"type": "string", "pattern": "^/"},
+            "profiles": {
+              "type": "object", "additionalProperties": false,
+              "patternProperties": {
+                "^(dgx-spark|amd-strix-halo|nvidia|amd)$": {
+                  "type": "object", "additionalProperties": false,
+                  "properties": {
+                    "name": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", "maxLength": 30},
+                    "gpu": {
+                      "type": "object", "additionalProperties": false,
+                      "properties": {
+                        "resourceName": {"type": "string", "minLength": 1},
+                        "runtimeClassName": {"type": "string"},
+                        "supplementalGroups": {"type": "array", "items": {"type": "integer", "minimum": 0}}
+                      }
+                    },
+                    "rdma": {"type": "object", "additionalProperties": false, "properties": {"resourceName": {"type": "string"}}},
+                    "storeHostPath": {"type": "string", "pattern": "^/"},
+                    "diskBudget": {"type": "string"},
+                    "minFree": {"type": "string"},
+                    "mentatAnnounceIfaces": {"type": "string"}
+                  }
+                }
+              }
+            }
+          }
+        },
         "nodeClasses": {
           "type": "array",
           "items": {
@@ -166,6 +200,27 @@
     }
   },
   "definitions": {
+    "nodeSelector": {
+      "type": "object", "minProperties": 1, "additionalProperties": false,
+      "properties": {
+        "matchLabels": {"type": "object", "minProperties": 1, "additionalProperties": {"type": "string"}},
+        "matchExpressions": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["key", "operator"],
+            "properties": {
+              "key": {"type": "string", "minLength": 1},
+              "operator": {"enum": ["In", "NotIn", "Exists", "DoesNotExist"]},
+              "values": {"type": "array", "items": {"type": "string"}}
+            },
+            "oneOf": [
+              {"properties": {"operator": {"enum": ["In", "NotIn"]}, "values": {"minItems": 1}}, "required": ["values"]},
+              {"properties": {"operator": {"enum": ["Exists", "DoesNotExist"]}, "values": {"maxItems": 0}}}
+            ]
+          }
+        }
+      }
+    },
     "secretRef": {
       "type": "object",
       "required": ["name", "key"],

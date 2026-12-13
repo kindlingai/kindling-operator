@@ -27,6 +27,20 @@ pub fn matches(selector: &Value, labels: &Value) -> bool {
         })
 }
 
+fn node_class<'a>(spec: &'a Value, node: &Value) -> Option<&'a Value> {
+    let id = &node["metadata"]["name"];
+    if array(&spec["_excludedNodes"]).contains(id) {
+        return None;
+    }
+    array(&spec["nodeClasses"]).iter().find(|class| {
+        if let Some(names) = class.get("_nodes") {
+            array(names).contains(id)
+        } else {
+            matches(&class["selector"], &node["metadata"]["labels"])
+        }
+    })
+}
+
 pub async fn join(ctx: &Context, spec: &Value, kube_nodes: &[Value]) -> Result<Vec<Value>> {
     let mut known: HashMap<_, _> = ctx
         .list("KindlingNode")
@@ -38,9 +52,7 @@ pub async fn join(ctx: &Context, spec: &Value, kube_nodes: &[Value]) -> Result<V
     for n in kube_nodes {
         let id = name(n);
         let labels = &n["metadata"]["labels"];
-        let class = array(&spec["nodeClasses"])
-            .iter()
-            .find(|c| matches(&c["selector"], labels));
+        let class = node_class(spec, n);
         let label = class.map(|c| &c["name"]).unwrap_or(&Value::Null);
         if labels[LABEL_NODE_CLASS] != *label {
             ctx.patch(
@@ -93,6 +105,10 @@ pub async fn join(ctx: &Context, spec: &Value, kube_nodes: &[Value]) -> Result<V
                 "StaleTelemetry"
             }
         )]);
+        // A kubelet cordon must not overwrite the administrator's KindlingNode setting.
+        if n["spec"]["unschedulable"] == true {
+            obj["spec"]["schedulable"] = false.into();
+        }
         nodes.push(obj);
     }
     Ok(nodes)
@@ -289,6 +305,21 @@ fn loader_disk_becomes_live_cache() {
     );
     assert_eq!(cache(&json!({"budget_bytes":10,"used_bytes":7})), None);
     assert_eq!(cache(&Value::Null), None);
+}
+
+#[test]
+fn auto_classes_only_join_listed_nodes_and_exclusion_wins() {
+    let spec = json!({"nodeClasses":[
+        {"name":"manual","selector":{"matchLabels":{"pool":"manual"}}},
+        {"name":"auto","selector":{},"_nodes":["worker","blocked"]}
+    ],"_excludedNodes":["blocked"]});
+    let node = |id, pool| json!({"metadata":{"name":id,"labels":{"pool":pool}}});
+    assert_eq!(
+        node_class(&spec, &node("worker", "")).unwrap()["name"],
+        "auto"
+    );
+    assert!(node_class(&spec, &node("other", "")).is_none());
+    assert!(node_class(&spec, &node("blocked", "manual")).is_none());
 }
 
 #[test]

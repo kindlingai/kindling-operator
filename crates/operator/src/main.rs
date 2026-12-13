@@ -1,4 +1,5 @@
 mod catalog;
+mod discovery;
 mod encoder;
 mod gateway;
 mod infra;
@@ -110,10 +111,29 @@ async fn reconcile(
     }
     spec["clusterDomain"] =
         json!(std::env::var("CLUSTER_DOMAIN").unwrap_or_else(|_| "cluster.local".into()));
+    let (kube_nodes, pods) = tokio::try_join!(ctx.list("Node"), ctx.list("Pod"))?;
+    let runtimes = if spec["discovery"]["enabled"] == true {
+        ctx.list("RuntimeClass").await?
+    } else {
+        vec![]
+    };
+    let discovered = match discovery::expand(&mut spec, &kube_nodes, &runtimes) {
+        Ok(inventory) => inventory,
+        Err(error) => {
+            ctx.status(
+                cluster,
+                json!({"conditions":[
+                    condition(&cluster["status"],"Ready",false,"InvalidDiscovery")
+                ]}),
+            )
+            .await?;
+            return Err(error);
+        }
+    };
+    let mut nodes = nodes::join(ctx, &spec, &kube_nodes).await?;
+    infra::prefer_seed(&mut spec, &nodes);
     cluster["spec"] = spec;
     let spec = &cluster["spec"];
-    let (kube_nodes, pods) = tokio::try_join!(ctx.list("Node"), ctx.list("Pod"))?;
-    let mut nodes = nodes::join(ctx, spec, &kube_nodes).await?;
     reports.refresh(ctx, &mut nodes, &pods, spec).await;
     let mut models = ctx.list("KindlingModel").await?;
     if portal
@@ -188,6 +208,7 @@ async fn reconcile(
             "portal": portal.status(),
             "observedGeneration": cluster["metadata"]["generation"],
             "nodes": {"joined":nodes.len(), "ready":count},
+            "discoveredNodes": discovered,
             "conditions": [
                 condition(status,"Ready",ok,if ok{"Available"}else{"Progressing"}),
                 condition(status,"MeshReady",mesh,"PeerDiscovery"),

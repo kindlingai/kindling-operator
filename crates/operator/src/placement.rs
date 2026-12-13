@@ -77,8 +77,15 @@ impl Node {
             .map_or(0, |k| {
                 quantity(&k["status"]["allocatable"][resource.as_str()])
             });
+        // An auto-discovered class (`_nodes`) without an RDMA resource gets no `/dev/infiniband`
+        // fallback, so its ranks cannot use the fabric whatever the hardware reports.
+        let no_rdma = cls["_nodes"].is_array()
+            && cls["rdma"]["resourceName"]
+                .as_str()
+                .is_none_or(str::is_empty);
         let rdma_net = status["net"]["interfaces"]
             .as_array()
+            .filter(|_| !no_rdma)
             .and_then(|ifs| ifs.iter().find(|i| !array(&i["rdma"]).is_empty()))
             .map(|i| {
                 i["addrs"]
@@ -884,6 +891,118 @@ mod tests {
         run(&mut nodes, &mut models, &[], &[]);
         assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("b"));
         assert_eq!(node_of(&models[0], 0, 1).as_deref(), Some("c"));
+    }
+
+    fn rdma_pair() -> (Vec<Value>, Vec<Value>) {
+        let mut nodes = vec![node("a", 100, "10.0.0.1"), node("b", 100, "10.0.0.2")];
+        for n in &mut nodes {
+            n["status"]["net"] = json!({"interfaces": [{"name": "e", "addrs": ["192.168.1.1/24"], "rdma": ["mlx5_0"]}]});
+        }
+        let mut m = model("m", 40, 1);
+        m["spec"]["ranks"] = 2.into();
+        m["metadata"]["annotations"] = json!({REQUIRES_RDMA: "true"});
+        (nodes, vec![m])
+    }
+
+    #[test]
+    fn auto_class_without_an_rdma_resource_never_offers_rdma() {
+        let placed = |class: Value| {
+            let mut cluster = cluster();
+            cluster["spec"]["nodeClasses"] = json!([class]);
+            let (mut nodes, mut models) = rdma_pair();
+            place(&cluster, &mut nodes, &mut models, &[], &[], NOW);
+            node_of(&models[0], 0, 1)
+        };
+        let base = json!({"name": "c", "gpu": {"access": "Runtime"}, "headroomBytes": 0});
+        let with = |extra: Value| {
+            let mut c = base.clone();
+            c.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            c
+        };
+        assert_eq!(placed(with(json!({"_nodes": ["a", "b"]}))), None);
+        assert_eq!(
+            placed(with(
+                json!({"_nodes": ["a", "b"], "rdma": {"resourceName": ""}})
+            )),
+            None
+        );
+        assert!(
+            placed(with(
+                json!({"_nodes": ["a", "b"], "rdma": {"resourceName": "rdma/x"}})
+            ))
+            .is_some()
+        );
+        // manual classes keep the privileged `/dev/infiniband` path
+        assert!(placed(base.clone()).is_some());
+    }
+
+    #[test]
+    fn multi_rank_replica_moves_as_a_unit_when_one_node_is_revoked() {
+        let all = |names: &[&str]| -> Vec<Value> {
+            names
+                .iter()
+                .zip(["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"])
+                .map(|(n, ip)| node(n, 100, ip))
+                .collect()
+        };
+        let mut m = model("m", 40, 1);
+        m["spec"]["ranks"] = 2.into();
+        let mut models = vec![m];
+        let mut nodes = all(&["a", "b", "c"]);
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("a"));
+        assert_eq!(node_of(&models[0], 0, 1).as_deref(), Some("b"));
+        let r = &mut models[0]["status"]["replicas"][0];
+        r["state"] = "running".into();
+        r["endpoint"] = "10.1.1.1:8080".into();
+        r["ranks"][0]["instanceId"] = "id0".into();
+        r["ranks"][1]["instanceId"] = "id1".into();
+
+        // b is revoked (no longer joined): both ranks move, instance ids follow their rank
+        let mut nodes = all(&["a", "c"]);
+        run(&mut nodes, &mut models, &[], &[]);
+        let r = &models[0]["status"]["replicas"][0];
+        assert_eq!(r["state"], "pending");
+        assert!(r["endpoint"].is_null());
+        assert_eq!(r["ranks"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            (
+                r["ranks"][0]["instanceId"].as_str(),
+                r["ranks"][1]["instanceId"].as_str()
+            ),
+            (Some("id0"), Some("id1"))
+        );
+        let placed: HashSet<_> = (0..2).filter_map(|k| node_of(&models[0], 0, k)).collect();
+        assert_eq!(placed, HashSet::from(["a".to_string(), "c".to_string()]));
+
+        // too few nodes left: the replica waits with no ranks and nothing stays allocated
+        let mut nodes = all(&["a"]);
+        run(&mut nodes, &mut models, &[], &[]);
+        let r = &models[0]["status"]["replicas"][0];
+        assert_eq!(
+            (r["state"].as_str(), r["reason"].as_str()),
+            (Some("pending"), Some("no_fit"))
+        );
+        assert_eq!(r["ranks"], json!([]));
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 0);
+
+        // consent comes back: the replica is placed again
+        let mut nodes = all(&["a", "b"]);
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(node_of(&models[0], 0, 1).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn cordoned_nodes_take_no_new_replicas() {
+        let mut nodes = vec![node("a", 120, "10.0.0.1"), node("b", 60, "10.0.0.2")];
+        nodes[0]["spec"]["schedulable"] = false.into();
+        let mut models = vec![model("m", 40, 2)];
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("b"));
+        assert_eq!(models[0]["status"]["replicas"][1]["reason"], "no_fit");
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 0);
     }
 
     #[test]

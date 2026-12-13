@@ -41,7 +41,18 @@ cluster:
   #   tokenSecretRef: {name: kindling-portal, key: token}
   #   reportManualModels: false     # true: also show hand-written KindlingModels in the portal
 
-  # First matching class wins; a Node matching none does not join.
+  # Inventory only until you select GPU workers. Donation also needs a portal grant.
+  discovery:
+    enabled: true
+    # inferenceSelector: {matchLabels: {kindlingai.dev/inference: "true"}}
+    # donationSelector: {matchLabels: {kindlingai.dev/donation: "true"}}
+    # excludeSelector: {matchLabels: {kindlingai.dev/exclude: "true"}}
+    # storeHostPath: /var/lib/model-loader
+    # profiles:
+    #   amd-strix-halo:
+    #     gpu: {resourceName: squat.ai/amdgpu, supplementalGroups: [44]}
+
+  # Manual classes take precedence over hardware profiles. First matching class wins.
   nodeClasses: []
   # - name: dgx-spark
   #   selector: {matchLabels: {node.kubernetes.io/instance-type: dgx-spark}}

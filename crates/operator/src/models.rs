@@ -33,6 +33,10 @@ const WORKLOADS: [&str; 6] = ["llm", "embed", "image", "transcribe", "diarize", 
 const BUSY: [&str; 3] = ["fetching", "armed", "loading"];
 /// Replica reason while a rank's loader has not listed a weights pin the replica needs.
 const WAITING: &str = "waiting_for_catalog";
+/// Replica reason while a node of a `Manual` replica is not joined (revoked, excluded or gone).
+const NOT_JOINED: &str = "node_not_joined";
+/// Replica reason while a `Manual` replica waits to start on a cordoned node.
+const CORDONED: &str = "node_cordoned";
 /// A node agent report older than this counts as missing: the agent reports at least every 30 s.
 const REPORT_STALE_SECS: i64 = 90;
 
@@ -201,7 +205,18 @@ fn check(
         if names.iter().collect::<BTreeSet<_>>().len() != names.len() {
             return Err(invalid(format!("placement.nodes[{i}] repeats a node")));
         }
-        if let Some(missing) = names.iter().find(|x| !nodes.iter().any(|k| name(k) == **x)) {
+        // A node that left after the model ran on it stops the replica (see `single`/`multi`);
+        // only a node the model never ran on is a typo.
+        let ran_on = |x: &str| {
+            array(&model["status"]["replicas"])
+                .iter()
+                .flat_map(|r| array(&r["ranks"]))
+                .any(|k| k["node"] == x)
+        };
+        if let Some(missing) = names
+            .iter()
+            .find(|x| !nodes.iter().any(|k| name(k) == **x) && !ran_on(x))
+        {
             return Err(invalid(format!(
                 "node `{missing}` is not a joined KindlingNode"
             )));
@@ -512,6 +527,15 @@ impl Run<'_> {
 
     fn node_ok(&self, node: &str) -> bool {
         self.node(node).is_some_and(ready)
+    }
+
+    /// The first of `assigned` whose `KindlingNode` is cordoned (`spec.schedulable: false`):
+    /// it takes no new pods, while the ones it already runs are left alone.
+    fn cordoned<'a>(&self, assigned: &'a [String]) -> Option<&'a str> {
+        assigned.iter().map(String::as_str).find(|a| {
+            self.node(a)
+                .is_some_and(|k| k["spec"]["schedulable"] == false)
+        })
     }
 
     fn failover(&self) -> i64 {
@@ -894,13 +918,22 @@ fn single(
         keep.iter()
             .for_each(|p| out.delete.push((name(p).to_string(), true)));
         return Verdict {
+            reason: Some(NOT_JOINED),
             message: Some(format!("node {} is not joined", assigned[0])),
             ..verdict("pending")
         };
     };
     let want = mp::pod(&run.input(node, i, 0, 1, 0, 0, ""));
     let gaps = run.gaps(assigned);
+    let cordoned = run.cordoned(assigned);
     let Some(p) = keep.first() else {
+        if let Some(c) = cordoned {
+            return Verdict {
+                reason: Some(CORDONED),
+                message: Some(format!("node {c} is cordoned")),
+                ..verdict("pending")
+            };
+        }
         if !gaps.is_empty() {
             return waiting(gaps);
         }
@@ -913,7 +946,7 @@ fn single(
     // A spec update restarts a healthy replica only once its new weights are listed.
     let stale = ann(p, mp::ANN_HASH) != ann(&want, mp::ANN_HASH);
     let outdated = ann(p, mp::ANN_START_SEQ) != Some(&start_seq.to_string())
-        || (stale && gaps.is_empty() && roll.allow());
+        || (stale && gaps.is_empty() && cordoned.is_none() && roll.allow());
     if outdated || matches!(phase(p), "Failed" | "Succeeded") {
         out.delete
             .push((name(p).to_string(), !run.node_ok(&assigned[0])));
@@ -934,6 +967,8 @@ fn single(
     }
     if stale && !gaps.is_empty() {
         v = held(v, gaps);
+    } else if let (true, Some(c)) = (stale, cordoned) {
+        v.message = Some(format!("update held, node {c} is cordoned"));
     }
     v
 }
@@ -1006,6 +1041,14 @@ fn multi(
     put(r, "peerPort", json!(peer));
     put(r, "attempts", json!(attempts));
 
+    if let Some(gone) = assigned.iter().find(|a| run.node(a).is_none()) {
+        kill_all(out);
+        return Verdict {
+            reason: Some(NOT_JOINED),
+            message: Some(format!("node {gone} is not joined")),
+            ..verdict("pending")
+        };
+    }
     let Some(head_addr) = run
         .node(&assigned[0])
         .and_then(|k| s(k, "/status/address"))
@@ -1018,13 +1061,6 @@ fn multi(
         };
     };
     let nodes: Vec<&Value> = assigned.iter().filter_map(|a| run.node(a)).collect();
-    if nodes.len() != ranks {
-        kill_all(out);
-        return Verdict {
-            message: Some("a rank node is not joined".into()),
-            ..verdict("pending")
-        };
-    }
 
     // Pods are immutable: compare each against the pod it would be rendered as today.
     let render = |k: usize, attempt: u32| {
@@ -1053,7 +1089,8 @@ fn multi(
         .any(|(k, p)| p.is_some_and(|p| stale(k, p)));
     // A spec update restarts a healthy replica only once every rank's loader lists its weights.
     let gaps = run.gaps(assigned);
-    if seq_changed || (hash_changed && gaps.is_empty() && roll.allow()) {
+    let cordoned = run.cordoned(assigned);
+    if seq_changed || (hash_changed && gaps.is_empty() && cordoned.is_none() && roll.allow()) {
         kill_all(out);
         return verdict("pending");
     }
@@ -1097,6 +1134,13 @@ fn multi(
         if parse_ts(r, "/retryAt").is_some_and(|t| t > now) {
             return verdict("pending");
         }
+        if let Some(c) = cordoned {
+            return Verdict {
+                reason: Some(CORDONED),
+                message: Some(format!("node {c} is cordoned")),
+                ..verdict("pending")
+            };
+        }
         del(r, &["retryAt"]);
         // All ranks start together or none does: a rank created alone would be lost to its peers.
         // Ranks that already exist are completed regardless, so none is orphaned.
@@ -1126,6 +1170,8 @@ fn multi(
     }
     if hash_changed && !gaps.is_empty() {
         v = held(v, gaps);
+    } else if let (true, Some(c)) = (hash_changed, cordoned) {
+        v.message = Some(format!("update held, node {c} is cordoned"));
     }
     v
 }
@@ -1257,6 +1303,24 @@ fn model_nodes(model: &Value) -> Vec<String> {
     }
 }
 
+// Invalid recipes and storage conflicts normally leave pods untouched. Consent still wins.
+fn withdrawn<'a>(model: &Value, pods: &'a [Value], excluded: &[Value]) -> Vec<&'a str> {
+    if excluded.is_empty() {
+        return vec![];
+    }
+    let mine = pods.iter().filter(|p| owned(p, model));
+    let revoked: BTreeSet<_> = mine
+        .clone()
+        .filter(|p| excluded.contains(&p["metadata"]["annotations"][mp::ANN_NODE]))
+        .filter_map(|p| label(p, mp::LABEL_REPLICA))
+        .collect();
+    mine.filter(|p| {
+        !deleting(p) && label(p, mp::LABEL_REPLICA).is_some_and(|r| revoked.contains(r))
+    })
+    .map(name)
+    .collect()
+}
+
 pub async fn reconcile(
     ctx: &Context,
     cluster: &Value,
@@ -1381,6 +1445,11 @@ pub async fn reconcile(
                 }
             }
         };
+        if actions.is_none() {
+            for pod in withdrawn(model, &pods, array(&cluster["spec"]["_excludedNodes"])) {
+                ctx.delete("Pod", pod, false).await?;
+            }
+        }
         // Persist the slot before deleting a pod, or a restart could roll a second service.
         if let Err(e) = ctx.status(model, status.clone()).await {
             first_err.get_or_insert(e);
@@ -1815,6 +1884,166 @@ mod tests {
         let mut full: BTreeSet<u16> = (29500..29600).collect();
         let rep = &advance(&r, &[], &HashMap::new(), &mut full).replicas[0];
         assert_eq!(rep["reason"], "no_free_port");
+    }
+
+    #[test]
+    fn withdrawal_on_rejected_model_only_removes_the_affected_owned_replica() {
+        let model = json!({"metadata":{"uid":"mine"}});
+        let pod = |id, owner, replica, node| {
+            json!({"metadata":{"name":id,
+            "ownerReferences":[{"controller":true,"uid":owner}],
+            "labels":{mp::LABEL_REPLICA:replica},"annotations":{mp::ANN_NODE:node}}})
+        };
+        let pods = [
+            pod("head", "mine", "0", "a"),
+            pod("rank", "mine", "0", "b"),
+            pod("other", "mine", "1", "c"),
+            pod("foreign", "theirs", "0", "b"),
+        ];
+        assert_eq!(withdrawn(&model, &pods, &[json!("b")]), ["head", "rank"]);
+        assert!(withdrawn(&model, &pods, &[json!("d")]).is_empty());
+    }
+
+    #[test]
+    fn manual_replica_stops_when_its_node_leaves_and_resumes_when_it_rejoins() {
+        let (c, ns) = (cluster(), nodes());
+        let mut m = model(json!({}));
+        m["status"] = json!({"replicas": [{"index": 0, "startSeq": 1, "state": "running",
+            "endpoint": "10.1.1.1:8080", "ranks": [{"rank": 0, "node": "a", "instanceId": "keep"}]}]});
+        let pod = live(&run(&m, &c, &ns, NOW), 0, 0, 1, 0, 0, "Running", true, 100);
+
+        // `a` is revoked: the model stays valid, the pod is force-deleted and the status says why
+        let left = ns[1..].to_vec();
+        assert_eq!(validate(&m, &c, &left, &Value::Null).err(), None);
+        let out = adv(&run(&m, &c, &left, NOW), &[pod], &HashMap::new());
+        assert_eq!(out.delete, [("demo-0-0".to_string(), true)]);
+        assert!(out.create.is_empty());
+        let r = &out.replicas[0];
+        assert_eq!(
+            (r["state"].as_str(), r["reason"].as_str()),
+            (Some("pending"), Some(NOT_JOINED))
+        );
+        assert!(r["endpoint"].is_null());
+        assert_eq!(r["ranks"][0]["instanceId"], "keep");
+
+        // consent returns: the pod is created again
+        m["status"] = json!({"replicas": [out.replicas[0].clone()]});
+        let out = adv(&run(&m, &c, &ns, NOW), &[], &HashMap::new());
+        assert_eq!(out.create.len(), 1);
+
+        // a node the model never ran on is still a typo
+        let typo = model(json!({"placement": {"nodes": [["zzz"]]}}));
+        assert_eq!(
+            validate(&typo, &c, &left, &Value::Null).err(),
+            Some("invalid_recipe")
+        );
+        let mut moved = model(json!({"placement": {"nodes": [["zzz"]]}}));
+        moved["status"] = m["status"].clone();
+        assert_eq!(
+            validate(&moved, &c, &left, &Value::Null).err(),
+            Some("invalid_recipe")
+        );
+    }
+
+    #[test]
+    fn multi_box_replica_stops_every_rank_when_one_node_leaves() {
+        let (c, ns, mut m) = (cluster(), nodes(), multi_model());
+        m["status"] = json!({"replicas": [{"index": 0, "startSeq": 1, "peerPort": 29500, "state": "running",
+            "endpoint": "10.1.1.1:29600", "ranks": [{"rank": 0, "node": "a"}, {"rank": 1, "node": "b"}]}]});
+        let full = run(&m, &c, &ns, NOW);
+        let pods = [
+            live(&full, 0, 0, 2, 0, 29500, "Running", true, 700),
+            live(&full, 0, 1, 2, 0, 29500, "Running", true, 700),
+        ];
+        let left = vec![ns[0].clone(), ns[2].clone()];
+        let out = adv(&run(&m, &c, &left, NOW), &pods, &HashMap::new());
+        let mut deleted = out.delete.clone();
+        deleted.sort();
+        assert_eq!(
+            deleted,
+            [
+                ("demo-0-0".to_string(), false),
+                ("demo-0-1".to_string(), true)
+            ]
+        );
+        assert!(out.create.is_empty());
+        let r = &out.replicas[0];
+        assert_eq!(
+            (r["state"].as_str(), r["reason"].as_str()),
+            (Some("pending"), Some(NOT_JOINED))
+        );
+        assert!(r["endpoint"].is_null());
+        assert_eq!(
+            r["attempts"], 0,
+            "a revoked node does not spend restart attempts"
+        );
+    }
+
+    #[test]
+    fn cordoned_node_takes_no_new_pods_but_keeps_its_running_ones() {
+        let (c, mut ns) = (cluster(), nodes());
+        let m = model(json!({}));
+        let pod = live(&run(&m, &c, &ns, NOW), 0, 0, 1, 0, 0, "Running", true, 700);
+        ns[0]["spec"] = json!({"schedulable": false});
+
+        let out = adv(&run(&m, &c, &ns, NOW), &[], &HashMap::new());
+        assert!(out.create.is_empty());
+        assert_eq!(out.replicas[0]["reason"], CORDONED);
+
+        let out = adv(
+            &run(&m, &c, &ns, NOW),
+            std::slice::from_ref(&pod),
+            &HashMap::new(),
+        );
+        assert!(out.create.is_empty() && out.delete.is_empty());
+        assert_eq!(out.replicas[0]["state"], "running");
+
+        // an edited spec waits for the uncordon instead of taking the replica down
+        let edited = model(json!({"extraArgs": ["--x"]}));
+        let out = adv(
+            &run(&edited, &c, &ns, NOW),
+            std::slice::from_ref(&pod),
+            &HashMap::new(),
+        );
+        assert!(out.delete.is_empty());
+        assert_eq!(out.replicas[0]["state"], "running");
+        assert!(
+            out.replicas[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("cordoned")
+        );
+        ns[0]["spec"] = json!({"schedulable": true});
+        let out = adv(&run(&edited, &c, &ns, NOW), &[pod], &HashMap::new());
+        assert_eq!(out.delete.len(), 1);
+    }
+
+    #[test]
+    fn cordoned_rank_node_holds_a_multi_box_start_but_completes_started_ranks() {
+        let (c, mut ns, mut m) = (cluster(), nodes(), multi_model());
+        m["status"] = json!({"replicas": [{"index": 0, "startSeq": 1, "peerPort": 29500}]});
+        ns[1]["spec"] = json!({"schedulable": false});
+        let out = adv(&run(&m, &c, &ns, NOW), &[], &HashMap::new());
+        assert!(out.create.is_empty());
+        assert_eq!(out.replicas[0]["reason"], CORDONED);
+
+        let head = live(
+            &run(&m, &c, &nodes(), NOW),
+            0,
+            0,
+            2,
+            0,
+            29500,
+            "Pending",
+            false,
+            3,
+        );
+        let out = adv(&run(&m, &c, &ns, NOW), &[head], &HashMap::new());
+        assert_eq!(
+            out.create.len(),
+            1,
+            "the missing rank of a started replica is still created"
+        );
     }
 
     #[test]

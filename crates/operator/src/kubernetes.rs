@@ -58,6 +58,7 @@ fn resource(kind: &str) -> ApiResource {
     let (group, version) = match kind {
         "Deployment" | "DaemonSet" => ("apps", "v1"),
         "NetworkPolicy" => ("networking.k8s.io", "v1"),
+        "RuntimeClass" => ("node.k8s.io", "v1"),
         k if k.starts_with("Kindling") => ("kindlingai.dev", "v1alpha1"),
         _ => ("", "v1"),
     };
@@ -71,7 +72,7 @@ fn resource(kind: &str) -> ApiResource {
 fn scoped(kind: &str) -> bool {
     !matches!(
         kind,
-        "Node" | "Namespace" | "KindlingNode" | "KindlingCluster"
+        "Node" | "Namespace" | "KindlingNode" | "KindlingCluster" | "RuntimeClass"
     )
 }
 

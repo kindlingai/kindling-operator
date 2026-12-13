@@ -76,9 +76,37 @@ wait_for 60 "invalid_recipe condition" \
   "[[ \$(mq e2e-invalid '.status.conditions[] | select(.type==\"Ready\") | .status + \"/\" + .reason') == False/invalid_recipe ]]"
 [[ -z $(k get pods -o name | grep '^pod/e2e-invalid-' || true) ]] || die "invalid model created pods"
 
+log "5. excluding the follower stops both ranks without stopping the single-box service"
+wait_for 90 "recreated single-box model has finished loading" "serves e2e-single fake-single"
+single_uid=$(pod_uid e2e-single-0-0)
+kc patch kindlingcluster default --type=merge -p '{"spec":{"discovery":{"excludeSelector":{"matchLabels":{"kindlingai.dev/excluded":"true"}}}}}'
+kc label node "$w3" kindlingai.dev/excluded=true --overwrite
+wait_for 120 "worker excluded" "! kc get kindlingnode $w3"
+wait_for 120 "both ranks stopped" "[[ -z \$(k get pod -l kindlingai.dev/model=e2e-multi -o name) ]]"
+[[ $(pod_uid e2e-single-0-0) == "$single_uid" ]] || die "exclusion restarted the single-box model"
+serves e2e-single fake-single || die "exclusion affected an unrelated service"
+
 log "cleanup"
 k delete kindlingmodel e2e-single e2e-multi e2e-invalid --wait=true >/dev/null
 wait_for 120 "model pods gone" "[[ -z \$(k get pods -o name | grep -E '^pod/e2e-(single|multi|invalid)-' || true) ]]"
 k get pvc "$claim" >/dev/null || die "model data not retained"
 k delete pvc "$claim" >/dev/null
+
+log "6. discover an advertised GPU, then opt in and withdraw consent"
+kc label node "$w3" kindlingai.dev/e2e- kindlingai.dev/excluded-
+kc patch node "$w3" --subresource=status --type=merge -p '{"status":{"capacity":{"nvidia.com/gpu":"1"}}}'
+wait_for 90 "inventory without enrollment" \
+  "kc get kindlingcluster default -o json | jq -e 'any(.status.discoveredNodes[]; .name == \"$w3\" and .joined == false)'"
+[[ -z $(kc get kindlingnode "$w3" --ignore-not-found -o name) ]] || die "unexpected automatic enrollment"
+kc patch kindlingcluster default --type=merge -p '{"spec":{"discovery":{"inferenceSelector":{"matchLabels":{"kindlingai.dev/consent":"true"}}}}}'
+kc label node "$w3" kindlingai.dev/consent=true
+wait_for 180 "discovered worker ready" \
+  "kc get kindlingnode $w3 -o json | jq -e '.status.nodeClass == \"nvidia\" and any(.status.conditions[]; .type == \"Ready\" and .status == \"True\")'"
+kc label node "$w3" kindlingai.dev/consent-
+wait_for 120 "consent withdrawn" "! kc get kindlingnode $w3"
+wait_for 120 "discovered agent removed" "! k get ds kindling-node-agent-nvidia"
+kc patch node "$w3" --subresource=status --type=merge -p '{"status":{"capacity":{"nvidia.com/gpu":null}}}'
+kc patch kindlingcluster default --type=merge -p '{"spec":{"discovery":{"excludeSelector":null,"inferenceSelector":null}}}'
+kc label node "$w3" kindlingai.dev/e2e=true
+wait_for 180 "manual class restored" "kc wait kindlingnode/$w3 --for=condition=Ready --timeout=1s"
 log "Phase 2 e2e passed"

@@ -24,7 +24,10 @@ pub struct ClusterSpec {
     /// Absent means offline mode.
     #[serde(default)]
     pub portal: Option<PortalSpec>,
-    /// First match wins; a Node matching none does not join.
+    /// Inventory by default. Joining a GPU worker requires an inference selector or a manual class.
+    #[serde(default)]
+    pub discovery: HardwareDiscovery,
+    /// First match wins. Manual classes take precedence over hardware profiles.
     #[serde(default)]
     pub node_classes: Vec<NodeClass>,
     #[serde(default)]
@@ -46,6 +49,48 @@ pub struct ClusterSpec {
     pub image_pull_secrets: Vec<LocalObjectReference>,
     #[serde(default = "d_failover")]
     pub failover_after_seconds: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryGpu {
+    pub resource_name: Option<String>,
+    pub runtime_class_name: Option<String>,
+    pub supplemental_groups: Option<Vec<i64>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareProfile {
+    pub name: Option<String>,
+    pub gpu: Option<DiscoveryGpu>,
+    pub rdma: Option<RdmaSpec>,
+    pub store_host_path: Option<String>,
+    pub disk_budget: Option<String>,
+    pub min_free: Option<String>,
+    pub mentat_announce_ifaces: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareDiscovery {
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    /// Select GPU workers to join. Absent means no automatic joins.
+    pub inference_selector: Option<LabelSelector>,
+    /// Also require a separate donation grant for each selected worker.
+    pub donation_selector: Option<LabelSelector>,
+    /// Takes precedence over both inference and manual classes.
+    pub exclude_selector: Option<LabelSelector>,
+    pub store_host_path: Option<String>,
+    #[serde(default)]
+    pub profiles: std::collections::BTreeMap<String, HardwareProfile>,
+}
+
+impl Default for HardwareDiscovery {
+    fn default() -> Self {
+        serde_json::from_str("{}").expect("all fields default")
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]

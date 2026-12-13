@@ -1,9 +1,11 @@
 //! Builds the `KindlingNode.status` fields owned by the agent (camelCase, as the CRD spells them)
 //! and decides when a new snapshot is worth a patch.
 
-use kindling::machine::MachineProbe;
-use kindling::proto::NetInventory;
+use crate::hw;
+use kindling::machine::{MachineProbe, is_supported_backend};
+use kindling::proto::{MachineInventory, NetInventory};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 const GIB: u64 = 1 << 30;
@@ -26,9 +28,30 @@ pub struct Live {
     pub disk_free_bytes: u64,
 }
 
-pub fn inventory(probe: &MachineProbe, tesserax_version: &str) -> Value {
+/// `unified` (GPU and CPU share one pool), `discrete` (dedicated device memory) or `none` (no
+/// device memory: CPU-only host or a failed GPU probe).
+fn memory_topology(i: &MachineInventory) -> &'static str {
+    if i.shares_host_memory || i.backend == "metal" {
+        "unified"
+    } else if i.device_memory_bytes > 0 {
+        "discrete"
+    } else {
+        "none"
+    }
+}
+
+/// `detected_backend` is what the pod's own `/dev` and `/sys` show (`detect_backend_native`); next
+/// to `backend` (what `tesserax machine` runs) it exposes a GPU runtime that is not wired into the
+/// pod. `disk` is `hw::disk` of the store.
+pub fn inventory(
+    probe: &MachineProbe,
+    tesserax_version: &str,
+    detected_backend: &str,
+    disk: Option<Value>,
+) -> Value {
     let i = &probe.inventory;
-    json!({
+    let mut v = json!({
+        "hostname": i.hostname,
         "os": i.os,
         "arch": i.arch,
         "device": i.device,
@@ -38,19 +61,40 @@ pub fn inventory(probe: &MachineProbe, tesserax_version: &str) -> Value {
         "sharesHostMemory": i.shares_host_memory,
         "deviceMemoryBytes": i.device_memory_bytes,
         "hostMemoryBytes": i.host_memory_bytes,
+        "memoryTopology": memory_topology(i),
+        "backendSupported": is_supported_backend(&i.backend),
+        "backendDetected": detected_backend,
         "tesseraxVersion": tesserax_version,
-    })
+    });
+    if let Some(d) = disk {
+        v["disk"] = d;
+    }
+    v
 }
 
-pub fn net(n: &NetInventory) -> Value {
+/// `sys` and `dev` are `/sys` and `/dev`.
+pub fn net(n: &NetInventory, sys: &Path, dev: &Path) -> Value {
+    let interfaces: Vec<Value> = n
+        .interfaces
+        .iter()
+        .map(|i| {
+            let mut v = json!({
+                "name": i.name,
+                "addrs": i.addrs,
+                "defaultRoute": i.default_route,
+                "rdma": i.rdma,
+            });
+            if let Some(s) = hw::speed_mbps(sys, &i.name) {
+                v["speedMbps"] = s.into();
+            }
+            v
+        })
+        .collect();
     json!({
-        "interfaces": n.interfaces.iter().map(|i| json!({
-            "name": i.name,
-            "addrs": i.addrs,
-            "defaultRoute": i.default_route,
-            "rdma": i.rdma,
-        })).collect::<Vec<_>>(),
+        "interfaces": interfaces,
         "memlockUnlimited": n.memlock_unlimited,
+        "rdmaDevices": hw::rdma_devices(sys),
+        "rdmaUverbs": hw::rdma_uverbs(dev),
     })
 }
 
@@ -121,6 +165,78 @@ impl Sent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hw::tests::{put, temp};
+    use kindling::proto::NetInterface;
+
+    fn machine(backend: &str, shares: bool, device_mem: u64) -> MachineProbe {
+        MachineProbe {
+            inventory: MachineInventory {
+                hostname: "h".into(),
+                os: "linux".into(),
+                arch: "aarch64".into(),
+                device: "d".into(),
+                backend: backend.into(),
+                device_arch: String::new(),
+                driver: String::new(),
+                shares_host_memory: shares,
+                device_memory_bytes: device_mem,
+                host_memory_bytes: 1,
+            },
+            device_free_bytes: None,
+            host_available_bytes: 0,
+            supported: true,
+        }
+    }
+
+    #[test]
+    fn inventory_names_topology_runtime_and_disk() {
+        let disk = json!({"path": "/store", "totalBytes": 9, "fsType": "xfs"});
+        let v = inventory(&machine("cuda", true, 8), "1", "cuda", Some(disk.clone()));
+        assert_eq!(v["memoryTopology"], "unified");
+        assert_eq!(v["backendSupported"], true);
+        assert_eq!(v["backendDetected"], "cuda");
+        assert_eq!(v["hostname"], "h");
+        assert_eq!(v["disk"], disk);
+        let v = inventory(&machine("rocm", false, 8), "1", "host", None);
+        assert_eq!(v["memoryTopology"], "discrete");
+        assert_eq!(v["backendDetected"], "host");
+        assert!(v.get("disk").is_none());
+        // Metal is unified even if the probe forgot the flag; no GPU memory is `none`.
+        assert_eq!(
+            inventory(&machine("metal", false, 8), "1", "metal", None)["memoryTopology"],
+            "unified"
+        );
+        let v = inventory(&machine("host", false, 0), "1", "host", None);
+        assert_eq!(v["memoryTopology"], "none");
+        assert_eq!(v["backendSupported"], false);
+    }
+
+    #[test]
+    fn net_adds_link_speed_only_when_known_and_rdma_ports() {
+        let sys = temp("net-sys");
+        let dev = temp("net-dev");
+        put(&sys, "class/net/eth0/speed", "10000\n");
+        put(&sys, "class/net/eth1/speed", "-1\n");
+        put(&sys, "class/infiniband/mlx5_0/ports/1/state", "4: ACTIVE\n");
+        put(&dev, "infiniband/uverbs0", "");
+        let iface = |name: &str| NetInterface {
+            name: name.into(),
+            addrs: vec!["10.0.0.1/24".into()],
+            default_route: name == "eth0",
+            rdma: vec![],
+        };
+        let n = NetInventory {
+            interfaces: vec![iface("eth0"), iface("eth1")],
+            memlock_unlimited: true,
+        };
+        let v = net(&n, &sys, &dev);
+        assert_eq!(v["interfaces"][0]["speedMbps"], 10000);
+        assert_eq!(v["interfaces"][0]["defaultRoute"], true);
+        assert!(v["interfaces"][1].get("speedMbps").is_none());
+        assert_eq!(v["rdmaDevices"][0]["ports"][0]["state"], "ACTIVE");
+        assert_eq!(v["rdmaUverbs"], true);
+        assert_eq!(v["memlockUnlimited"], true);
+    }
 
     fn snap(host: u64) -> Snapshot {
         Snapshot {
