@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.7](https://github.com/kindlingai/kindling-operator/compare/v0.3.6...v0.3.7) (2026-12-13)
+
+
+### Bug Fixes
+
+* use origin-form WebSocket targets in the inference gateway ([#26](https://github.com/kindlingai/kindling-operator/issues/26)) ([d1758cd](https://github.com/kindlingai/kindling-operator/commit/d1758cd37a05b895944345862f4bcac58db5622f))
+
 ## [0.3.6](https://github.com/kindlingai/kindling-operator/compare/v0.3.5...v0.3.6) (2026-12-13)
 
 
