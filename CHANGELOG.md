@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.8](https://github.com/kindlingai/kindling-operator/compare/v0.3.7...v0.3.8) (2026-12-13)
+
+
+### Bug Fixes
+
+* **chart:** let Argo CD track the cluster and operator workloads ([#29](https://github.com/kindlingai/kindling-operator/issues/29)) ([297c657](https://github.com/kindlingai/kindling-operator/commit/297c6578bc979e78bce0e4475f2fa6469f2cb9aa))
+
 ## [0.3.7](https://github.com/kindlingai/kindling-operator/compare/v0.3.6...v0.3.7) (2026-12-13)
 
 
