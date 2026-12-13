@@ -41,7 +41,7 @@ Upgrading 0.1.0 to 0.2.0 is a `helm upgrade`; nothing in a 0.1.0 install has to 
 
 | Component | Default | Notes |
 |---|---|---|
-| model-loader | `0.3.0` | Needs `--seed-store`, per-pass availability refresh and catalog hot reload, all in 0.3.0. |
+| model-loader | `0.3.1` | Supports `--min-free` and reports evicted bytes. |
 | mentatd | `0.29.0` | |
 | Tessera (engine) | `0.7.2` | Uses the legacy `--api-key` flag. Newer and unversioned images must support `--api-key-file` when `apiKeySecretRef` is set. |
 | exlr8enc | `<commit>` from the portal | The ROCm image uses the `-rocm` suffix. Private images require an image pull secret. |

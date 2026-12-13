@@ -58,7 +58,8 @@ mod tests {
         assert_eq!(c.failover_after_seconds, 120);
         assert_eq!(c.gateway.replicas, 2);
         assert_eq!(c.mentat.announce_port, 6382);
-        assert_eq!(c.model_store.image, "ghcr.io/kindlingai/model-loader:0.3.0");
+        let class: NodeClass = serde_json::from_str(r#"{"name":"gpu"}"#).unwrap();
+        assert_eq!(class.disk_budget, "70%");
         let m: ModelSpec = serde_json::from_str(r#"{"recipe":{"toml":"x"}}"#).unwrap();
         assert_eq!((m.replicas, m.ranks, m.start_seq), (1, 1, 1));
         assert_eq!(m.placement.mode, PlacementMode::Manual);

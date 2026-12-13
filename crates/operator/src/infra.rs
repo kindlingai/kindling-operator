@@ -287,7 +287,7 @@ fn loader_container(
 ) -> Value {
     json!({
         "name": "model-loader",
-        "image": str_at(spec, "/modelStore/image").unwrap_or("ghcr.io/kindlingai/model-loader:0.3.0"),
+        "image": str_at(spec, "/modelStore/image").unwrap_or(kindling_api::DEFAULT_LOADER_IMAGE),
         "args": args,
         "env": env,
         "securityContext": {"runAsUser": 0, "runAsGroup": 1000},
@@ -332,10 +332,22 @@ fn loader_peer(spec: &Value, class: &Value, ns: &str) -> Value {
     } else {
         env.extend(hf_token_env(spec));
     }
-    if let Some(b) = str_at(class, "/diskBudget") {
-        args.push(format!("--disk-budget={b}"));
+    let extra = strings_at(spec, "/modelStore/extraArgs");
+    // An upgrade may see the previous release's image until the Helm hook updates the CR.
+    let reserve = class["minFree"].as_str().or_else(|| {
+        (spec["modelStore"]["image"] == kindling_api::DEFAULT_LOADER_IMAGE).then_some("15%")
+    });
+    for (flag, value) in [
+        ("--disk-budget", class["diskBudget"].as_str()),
+        ("--min-free", reserve),
+    ] {
+        if let Some(value) = value.filter(|v| !v.is_empty())
+            && !extra.iter().any(|arg| arg.split('=').next() == Some(flag))
+        {
+            args.push(format!("{flag}={value}"));
+        }
     }
-    args.extend(strings_at(spec, "/modelStore/extraArgs"));
+    args.extend(extra);
     let container = loader_container(
         spec,
         args,
@@ -573,6 +585,38 @@ mod tests {
             .iter()
             .map(|a| a.as_str().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn cache_limits_apply_only_to_local_stores() {
+        let mut spec = serde_json::to_value(
+            serde_json::from_value::<kindling_api::ClusterSpec>(
+                json!({"nodeClasses":[{"name":"gpu"}],"modelStore":{"seed":{"claimName":"nas"}}}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let flags = |spec: &Value| {
+            let objects = render(spec, "ns", &[]);
+            assert!(
+                !args(find(&objects, "Deployment", ROOT_NAME))
+                    .iter()
+                    .any(|a| a.starts_with("--min-free") || a.starts_with("--disk-budget"))
+            );
+            args(find(&objects, "DaemonSet", "kindling-model-loader-gpu"))
+                .into_iter()
+                .filter(|a| a.starts_with("--min-free") || a.starts_with("--disk-budget"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(flags(&spec), ["--disk-budget=70%", "--min-free=15%"]);
+        spec["modelStore"]["image"] = json!("custom");
+        spec["modelStore"]["extraArgs"] = json!(["--disk-budget=1G"]);
+        assert_eq!(flags(&spec), ["--disk-budget=1G"]);
+        spec["modelStore"]["extraArgs"] = json!([]);
+        spec["nodeClasses"][0]["diskBudget"] = json!("");
+        spec["nodeClasses"][0]["minFree"] = json!("");
+        assert!(flags(&spec).is_empty());
     }
 
     #[test]

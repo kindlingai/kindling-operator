@@ -127,7 +127,7 @@ spec:
                   extraArgs: []
                   hfTokenSecretRef: null
                   hostNetwork: false
-                  image: ghcr.io/kindlingai/model-loader:0.3.0
+                  image: ghcr.io/kindlingai/model-loader:0.3.1
                   mentatPreferTags: []
                   seed: null
                 properties:
@@ -160,7 +160,7 @@ spec:
                     description: Forced on when discovery is `Mentat`.
                     type: boolean
                   image:
-                    default: ghcr.io/kindlingai/model-loader:0.3.0
+                    default: ghcr.io/kindlingai/model-loader:0.3.1
                     type: string
                   mentatPreferTags:
                     default: []
@@ -172,6 +172,8 @@ spec:
                     nullable: true
                     properties:
                       claimName:
+                        description: Existing RWX claim. Mutually exclusive with provisioning fields.
+                        nullable: true
                         type: string
                       mirror:
                         default: OnDemand
@@ -724,11 +726,20 @@ spec:
                             description: 'Requests describes the minimum amount of compute resources required. If Requests is omitted for a container, it defaults to Limits if that is explicitly specified, otherwise to an implementation-defined value. Requests cannot exceed Limits. More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/'
                             type: object
                         type: object
+                      size:
+                        description: Request a retained RWX claim of this size.
+                        nullable: true
+                        type: string
+                      storageClassName:
+                        nullable: true
+                        type: string
                       subPath:
                         default: ''
                         type: string
-                    required:
-                    - claimName
+                      volumeName:
+                        description: Pre-bind a static seed volume instead of provisioning dynamically.
+                        nullable: true
+                        type: string
                     type: object
                 type: object
               nodeAgent:
@@ -746,8 +757,8 @@ spec:
                 items:
                   properties:
                     diskBudget:
-                      default: ''
-                      description: Passed as `--disk-budget` when non-empty.
+                      default: 70%
+                      description: Limit the local cache. An empty string disables this limit.
                       type: string
                     gpu:
                       default:
@@ -786,6 +797,10 @@ spec:
                     mentatAnnounceIfaces:
                       default: ''
                       description: '`MENTAT_ANNOUNCE_IFACES`.'
+                      type: string
+                    minFree:
+                      description: Reserve free space on the store filesystem. Defaults to 15% with the bundled loader.
+                      nullable: true
                       type: string
                     name:
                       type: string

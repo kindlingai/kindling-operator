@@ -52,6 +52,7 @@
               "storeHostPath": {"type": "string"},
               "stateHostPath": {"type": "string"},
               "diskBudget": {"type": "string"},
+              "minFree": {"type": "string"},
               "headroomBytes": {"type": ["integer", "null"], "minimum": 0},
               "mentatAnnounceIfaces": {"type": "string"}
             }
@@ -99,13 +100,30 @@
             "seed": {
               "type": ["object", "null"],
               "properties": {
-                "claimName": {"type": "string"},
+                "claimName": {"type": "string", "minLength": 1},
+                "size": {"type": "string", "minLength": 1},
+                "storageClassName": {"type": "string"},
+                "volumeName": {"type": "string", "minLength": 1},
+                "nfs": {
+                  "type": "object", "additionalProperties": false, "required": ["server", "share"],
+                  "properties": {
+                    "server": {"type": "string", "minLength": 1},
+                    "share": {"type": "string", "pattern": "^/"},
+                    "mountOptions": {"type": "array", "items": {"type": "string"}}
+                  }
+                },
                 "subPath": {"type": "string"},
                 "mirror": {"enum": ["OnDemand", "All"]},
                 "rootAffinity": {"type": "object"},
                 "rootExtraArgs": {"type": "array", "items": {"type": "string"}},
                 "rootResources": {"type": "object"}
-              }
+              },
+              "additionalProperties": false,
+              "oneOf": [
+                {"type": "null"},
+                {"type": "object", "required": ["claimName"], "not": {"anyOf": [{"required": ["size"]}, {"required": ["storageClassName"]}, {"required": ["volumeName"]}, {"required": ["nfs"]}]}},
+                {"type": "object", "required": ["size"], "not": {"anyOf": [{"required": ["claimName"]}, {"required": ["nfs", "volumeName"]}, {"required": ["nfs", "storageClassName"]}]}}
+              ]
             }
           }
         },

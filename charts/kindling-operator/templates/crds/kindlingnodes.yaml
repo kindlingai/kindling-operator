@@ -93,6 +93,39 @@ spec:
                   modelLoader:
                     nullable: true
                     properties:
+                      cache:
+                        description: Absent when the node loader has no current disk report.
+                        nullable: true
+                        properties:
+                          budgetBytes:
+                            format: uint64
+                            minimum: 0.0
+                            type: integer
+                          evictableBytes:
+                            description: What eviction could free now.
+                            format: uint64
+                            minimum: 0.0
+                            type: integer
+                          evictedBytes:
+                            format: uint64
+                            minimum: 0.0
+                            nullable: true
+                            type: integer
+                          minFreeBytes:
+                            format: uint64
+                            minimum: 0.0
+                            nullable: true
+                            type: integer
+                          usedBytes:
+                            format: uint64
+                            minimum: 0.0
+                            type: integer
+                        required:
+                        - budgetBytes
+                        - evictableBytes
+                        - usedBytes
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
                       state:
                         nullable: true
                         type: string

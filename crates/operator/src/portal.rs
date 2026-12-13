@@ -31,6 +31,8 @@ const INTERNAL_KEY_FIELD: &str = "api-key";
 // Same annotations the placement reads.
 const MIN_TESSERAX: &str = "kindlingai.dev/min-tesserax";
 const REQUIRES_RDMA: &str = "kindlingai.dev/requires-rdma";
+/// The retained model data (by claim UID) a deployment restarts from; read by `storage`.
+pub const RESTORE_CLAIM_UID: &str = "kindlingai.dev/restore-claim-uid";
 const PROTOCOL_VERSION: &str = kindling::PROTOCOL_VERSION;
 /// How long the Secrets the link maintains are trusted before they are read again.
 const VERIFY_EVERY: Duration = Duration::from_secs(60);
@@ -332,10 +334,15 @@ impl Portal {
             "kube_version": kube_version,
             "applied_generation": self.applied,
             "hf_token_set": hf_token_set(ctx, cluster).await,
+            "cache_control": true,
             "nodes": nodes_report(nodes, Utc::now()),
             "replicas": replicas_report(cluster, models, &self.desired),
             "buckets": serde_json::to_value(buckets.as_deref().unwrap_or_default())?,
         });
+        match crate::storage::retained(ctx, cluster, &self.desired["retained_data"]).await {
+            Ok(r) => body["retained_data"] = r,
+            Err(e) => warn!("retained data: {e:#}"),
+        }
         // Absent when not opted in: the portal then drops what it had.
         if cluster["spec"]["portal"]["reportManualModels"] == true {
             body["manual_models"] = json!(manual_models_report(models));
@@ -573,7 +580,7 @@ fn nodes_report(nodes: &[Value], now: DateTime<Utc>) -> Vec<Value> {
                     "device_memory_bytes": inv["deviceMemoryBytes"].as_u64().unwrap_or_default(),
                     "host_memory_bytes": inv["hostMemoryBytes"].as_u64().unwrap_or_default(),
                 },
-                "live": live_report(&n["status"]["live"], now),
+                "live": live_report(&n["status"], now),
                 "net": net_report(&n["status"]["net"]),
                 "encoder": crate::encoder::report(n),
             })
@@ -581,7 +588,8 @@ fn nodes_report(nodes: &[Value], now: DateTime<Utc>) -> Vec<Value> {
         .collect()
 }
 
-fn live_report(live: &Value, now: DateTime<Utc>) -> Value {
+fn live_report(status: &Value, now: DateTime<Utc>) -> Value {
+    let live = &status["live"];
     let fresh = live["observedAt"]
         .as_str()
         .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
@@ -589,13 +597,33 @@ fn live_report(live: &Value, now: DateTime<Utc>) -> Value {
     if !fresh {
         return Value::Null;
     }
-    json!({
+    let mut report = json!({
         "host_available_bytes": live["hostAvailableBytes"].as_u64().unwrap_or_default(),
         "device_free_bytes": live["deviceFreeBytes"].as_u64(),
         "disk_free_bytes": live["diskFreeBytes"].as_u64().unwrap_or_default(),
         "weights": {},
         "proxy_error": null,
-    })
+    });
+    if let Some(cache) = cache_report(&status["components"]["modelLoader"]["cache"]) {
+        report["cache"] = cache;
+    }
+    report
+}
+
+/// `live.cache`; absent unless used, budget and evictable bytes are all numbers.
+fn cache_report(cache: &Value) -> Option<Value> {
+    let size = |k: &str| cache[k].as_u64();
+    let mut out = json!({"used_bytes": size("usedBytes")?, "budget_bytes": size("budgetBytes")?,
+        "evictable_bytes": size("evictableBytes")?});
+    for (from, to) in [
+        ("minFreeBytes", "min_free_bytes"),
+        ("evictedBytes", "evicted_bytes"),
+    ] {
+        if let Some(v) = size(from) {
+            out[to] = json!(v);
+        }
+    }
+    Some(out)
 }
 
 fn net_report(net: &Value) -> Value {
@@ -836,6 +864,13 @@ fn render(d: &Value) -> Result<Value, String> {
     if d["requires_rdma"] == true {
         annotations.insert(REQUIRES_RDMA.into(), json!("true"));
     }
+    // The portal learned the UID from our own report. Storage checks it against the claim.
+    if let Some(uid) = d["restore_claim_uid"].as_str().filter(|u| !u.is_empty()) {
+        if uid.len() > 64 || !uid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err("restore_claim_uid is malformed".into());
+        }
+        annotations.insert(RESTORE_CLAIM_UID.into(), json!(uid));
+    }
     Ok(json!({
         "kind": "KindlingModel",
         "metadata": {
@@ -886,12 +921,17 @@ fn differs(live: &Value, want: &Value) -> bool {
         || [LABEL_OWNER, LABEL_DEPLOYMENT_ID]
             .iter()
             .any(|k| label(live, k) != label(want, k))
-        || [ANNOTATION_MATCH, MIN_TESSERAX, REQUIRES_RDMA]
-            .iter()
-            .any(|k| {
-                live["metadata"]["annotations"][k].as_str()
-                    != want["metadata"]["annotations"][k].as_str()
-            })
+        || [
+            ANNOTATION_MATCH,
+            MIN_TESSERAX,
+            REQUIRES_RDMA,
+            RESTORE_CLAIM_UID,
+        ]
+        .iter()
+        .any(|k| {
+            live["metadata"]["annotations"][k].as_str()
+                != want["metadata"]["annotations"][k].as_str()
+        })
 }
 
 #[derive(Debug, Default)]
@@ -1118,6 +1158,40 @@ mod tests {
     }
 
     #[test]
+    fn restore_claim_uid_is_an_annotation_that_tracks_drift() {
+        let uid = "0b6e6a4c-9f0e-4a39-8a55-3d1f8c2d7b10";
+        let mut d = deployment("d1", "qwen");
+        let plain = render(&d).unwrap();
+        assert!(
+            plain["metadata"]["annotations"]
+                .get(RESTORE_CLAIM_UID)
+                .is_none()
+        );
+        d["restore_claim_uid"] = json!(uid);
+        let want = render(&d).unwrap();
+        assert_eq!(want["metadata"]["annotations"][RESTORE_CLAIM_UID], uid);
+        assert!(differs(&plain, &want) && differs(&want, &plain));
+        // Empty means unset; anything that is not a UID-like token rejects the deployment.
+        d["restore_claim_uid"] = json!("");
+        assert!(
+            render(&d).unwrap()["metadata"]["annotations"]
+                .get(RESTORE_CLAIM_UID)
+                .is_none()
+        );
+        for bad in ["a/b", "x y", &"a".repeat(65)] {
+            d["restore_claim_uid"] = json!(bad);
+            assert!(render(&d).is_err(), "{bad}");
+        }
+        let p = plan(
+            &cluster(),
+            &[],
+            &json!({"deployments": [d, deployment("d2", "ok")]}),
+        );
+        assert_eq!(p.apply.len(), 1);
+        assert_eq!(p.notes.len(), 1);
+    }
+
+    #[test]
     fn profile_and_effort_are_rendered_and_cleared_on_drift() {
         let mut d = deployment("d1", "qwen");
         d["profile"] = json!("ctx-128k");
@@ -1238,6 +1312,18 @@ mod tests {
             n["encoder"],
             json!({"kind": "donate", "id": null, "state": "encoding", "active_s_total": 7})
         );
+
+        // Cache telemetry is optional and reported only when complete.
+        assert!(n["live"].get("cache").is_none());
+        let mut with = node();
+        with["status"]["components"]["modelLoader"]["cache"] = json!({"usedBytes": 5, "budgetBytes": 10,
+            "evictableBytes": 2, "minFreeBytes": 1});
+        assert_eq!(
+            nodes_report(&[with.clone()], now)[0]["live"]["cache"],
+            json!({"used_bytes": 5, "budget_bytes": 10, "evictable_bytes": 2, "min_free_bytes": 1})
+        );
+        with["status"]["components"]["modelLoader"]["cache"]["usedBytes"] = Value::Null;
+        assert!(nodes_report(&[with], now)[0]["live"].get("cache").is_none());
 
         // Live figures older than a minute are withheld rather than reported as current.
         let later = now + chrono::Duration::seconds(120);

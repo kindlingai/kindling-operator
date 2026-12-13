@@ -54,7 +54,8 @@ cluster:
   #   rdma: {resourceName: ""}        # e.g. rdma/spark_roce
   #   storeHostPath: /var/lib/model-loader
   #   stateHostPath: /var/lib/kindling
-  #   diskBudget: ""
+  #   diskBudget: "70%"               # "" disables the limit
+  #   minFree: "15%"                  # bundled loader; set explicitly with a custom image
   #   headroomBytes: null
   #   mentatAnnounceIfaces: ""
 
@@ -75,13 +76,14 @@ cluster:
       #   model-<manual model UID>: {existingClaim: my-model-data}
 
   modelStore:
-    image: ghcr.io/kindlingai/model-loader:0.3.0
+    image: ghcr.io/kindlingai/model-loader:0.3.1
     discovery: K8s                    # K8s | Mentat
     # hfTokenSecretRef: {name: model-loader-hf-token, key: token}
     # extraArgs: ["--dedup=copy"]
     # Shared read-only store (NAS) every node reads; the root mirrors origin -> NAS.
     # seed:
-    #   claimName: models-nas
+    #   size: 2Ti                      # retained RWX claim; use claimName instead to reuse one
+    #   storageClassName: shared        # or nfs: {server: nas.example.org, share: /models}
     #   subPath: model-loader
     #   mirror: OnDemand              # OnDemand | All
     #   rootAffinity: {}

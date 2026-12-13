@@ -5,10 +5,84 @@ use kindling_api::{
 };
 use serde_json::{Value, json};
 
-use crate::{Context, array, name, owned};
+use crate::{Context, array, name, owned, portal::RESTORE_CLAIM_UID};
+use futures::{StreamExt, TryStreamExt, stream};
 
 const ID: &str = "kindlingai.dev/model-data";
 const PVC: &str = "PersistentVolumeClaim";
+const SEED: &str = "kindling-seed";
+const SEED_CONFIG: &str = "kindlingai.dev/seed-config";
+
+fn seed_request(seed: &Value) -> Result<Option<Value>> {
+    if seed.is_null() {
+        return Ok(None);
+    }
+    if let Some(name) = seed["claimName"].as_str() {
+        ensure!(
+            !name.is_empty()
+                && seed["size"].is_null()
+                && seed["storageClassName"].is_null()
+                && seed["volumeName"].is_null(),
+            "seed.claimName requires an existing claim and excludes provisioning fields"
+        );
+        return Ok(None);
+    }
+    let size = seed["size"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .context("set seed.size or seed.claimName")?;
+    let mut spec =
+        json!({"accessModes":["ReadWriteMany"],"resources":{"requests":{"storage":size}}});
+    if let Some(volume) = seed["volumeName"].as_str() {
+        ensure!(!volume.is_empty(), "empty seed.volumeName");
+        spec["volumeName"] = json!(volume);
+        spec["storageClassName"] = json!("");
+    }
+    if let Some(class) = seed["storageClassName"].as_str() {
+        spec["storageClassName"] = json!(class);
+    }
+    Ok(Some(json!({"apiVersion":"v1","kind":PVC,"spec":spec,
+        "metadata":{"name":SEED,"labels":{LABEL_MANAGED_BY:MANAGED_BY_OPERATOR},
+            "annotations":{SEED_CONFIG:crate::hash(&spec)}}})))
+}
+
+fn check_seed(pvc: &Value, request: &Value) -> Result<()> {
+    let meta = &pvc["metadata"];
+    ensure!(
+        meta["labels"][LABEL_MANAGED_BY] == MANAGED_BY_OPERATOR
+            && array(&meta["ownerReferences"]).is_empty()
+            && meta["annotations"][SEED_CONFIG] == request["metadata"]["annotations"][SEED_CONFIG],
+        "refusing to adopt or reconfigure {SEED}; use claimName to select an existing seed"
+    );
+    ensure!(
+        meta["deletionTimestamp"].is_null()
+            && pvc["status"]["phase"] != "Lost"
+            && pvc["spec"]["volumeMode"] != "Block"
+            && array(&pvc["spec"]["accessModes"])
+                .iter()
+                .any(|m| m == "ReadWriteMany")
+            && ["volumeName", "storageClassName"]
+                .iter()
+                .all(|k| request["spec"][k].is_null() || request["spec"][k] == pvc["spec"][k]),
+        "seed claim {SEED} unavailable or incompatible"
+    );
+    Ok(())
+}
+
+pub async fn seed(ctx: &Context, seed: &mut Value) -> Result<()> {
+    let Some(request) = seed_request(seed)? else {
+        return Ok(());
+    };
+    if let Some(pvc) = ctx.get(PVC, SEED).await? {
+        check_seed(&pvc, &request)?;
+    } else {
+        ctx.api(PVC)
+            .create(&Default::default(), &serde_json::from_value(request)?)
+            .await?;
+    }
+    seed["claimName"] = json!(SEED);
+    Ok(())
+}
 
 struct Claim {
     key: String,
@@ -132,14 +206,74 @@ fn validate(pvc: &Value, cluster: &Value, model: &Value, claim: &Claim) -> Resul
     Ok(())
 }
 
+fn restorable(pvc: &Value, cluster: &Value, key: &str) -> bool {
+    let meta = &pvc["metadata"];
+    meta["labels"][LABEL_MANAGED_BY] == MANAGED_BY_OPERATOR
+        && meta["labels"][ID] == key
+        && meta["uid"].as_str().is_some_and(|s| !s.is_empty())
+        && meta["deletionTimestamp"].is_null()
+        && (array(&meta["ownerReferences"]).is_empty() || owned(pvc, cluster))
+        && pvc["spec"]["volumeMode"] != "Block"
+        && pvc["status"]["phase"] == "Bound"
+}
+
+pub async fn retained(ctx: &Context, cluster: &Value, candidates: &Value) -> Result<Value> {
+    let config = &cluster["spec"]["storage"]["modelData"];
+    if config["enabled"] != true {
+        return Ok(json!([]));
+    }
+    // Only GET derived names for this cluster's deleted deployments. No PVC list permission.
+    let ids = array(candidates)
+        .iter()
+        .take(100)
+        .filter_map(Value::as_str)
+        .filter(|id| {
+            id.len() == 12
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let found = stream::iter(ids.into_iter().map(|id| async move {
+        let key = format!("portal-{id}");
+        if config["bindings"][&key].is_null()
+            && let Some(pvc) = ctx.get(PVC, &format!("kindling-data-{key}")).await?
+            && restorable(&pvc, cluster, &key)
+        {
+            return Ok(Some(
+                json!({"deployment_id":id,"claim_uid":pvc["metadata"]["uid"]}),
+            ));
+        }
+        Ok::<_, anyhow::Error>(None)
+    }))
+    .buffered(8)
+    .try_filter_map(futures::future::ok)
+    .try_collect()
+    .await?;
+    Ok(Value::Array(found))
+}
+
 pub async fn prepare(ctx: &Context, cluster: &Value, model: &mut Value) -> Result<()> {
     let config = &cluster["spec"]["storage"]["modelData"];
+    let restore = &model["metadata"]["annotations"][RESTORE_CLAIM_UID];
     let Some(claim) = select(config, model)? else {
+        ensure!(
+            restore.is_null(),
+            "restore requires managed model data for this workload"
+        );
         return Ok(());
     };
     if let Some(pvc) = ctx.get(PVC, &claim.name).await? {
         validate(&pvc, cluster, model, &claim)?;
+        ensure!(
+            restore.is_null()
+                || (!claim.supplied
+                    && restorable(&pvc, cluster, &claim.key)
+                    && pvc["metadata"]["uid"] == *restore),
+            "retained model data changed or unavailable"
+        );
     } else {
+        ensure!(restore.is_null(), "retained model data is missing");
         ensure!(
             !claim.supplied,
             "existingClaim {} is missing in namespace {}",
@@ -162,6 +296,53 @@ pub async fn prepare(ctx: &Context, cluster: &Value, model: &mut Value) -> Resul
 mod tests {
     use super::*;
     use kindling_api::ModelDataSpec;
+
+    #[test]
+    fn seed_provisioning_is_explicit_and_retained() {
+        assert!(seed_request(&Value::Null).unwrap().is_none());
+        assert!(
+            seed_request(&json!({"claimName":"existing"}))
+                .unwrap()
+                .is_none()
+        );
+        for invalid in [
+            json!({}),
+            json!({"claimName":""}),
+            json!({"size":"1Gi","claimName":"existing"}),
+        ] {
+            assert!(seed_request(&invalid).is_err());
+        }
+        let request = seed_request(&json!({"size":"1Ti","storageClassName":"shared"}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(request["spec"]["storageClassName"], "shared");
+        assert!(request["metadata"]["ownerReferences"].is_null());
+        check_seed(&request, &request).unwrap();
+        let mut other = request.clone();
+        other["metadata"]["annotations"] = json!({});
+        assert!(check_seed(&other, &request).is_err());
+        let fixed = seed_request(&json!({"size":"1Ti","volumeName":"disk"}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fixed["spec"]["storageClassName"], "");
+        assert!(check_seed(&fixed, &request).is_err());
+    }
+
+    #[test]
+    fn recovery_only_offers_bound_managed_data_for_the_same_id() {
+        let mut pvc = provision(
+            &Value::Null,
+            &config(),
+            &select(&config(), &model()).unwrap().unwrap(),
+        );
+        let key = "portal-abc123def456";
+        pvc["metadata"]["uid"] = json!("volume-1");
+        pvc["status"]["phase"] = json!("Bound");
+        assert!(restorable(&pvc, &Value::Null, key));
+        assert!(!restorable(&pvc, &Value::Null, "portal-other"));
+        pvc["metadata"]["deletionTimestamp"] = json!("now");
+        assert!(!restorable(&pvc, &Value::Null, key));
+    }
 
     fn config() -> Value {
         serde_json::to_value(

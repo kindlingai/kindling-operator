@@ -83,7 +83,8 @@ cluster:
   modelStore:
     image: $MODEL_LOADER_IMAGE
     seed:
-      claimName: models-nas
+      size: 10Gi
+      volumeName: e2e-models-nas
       mirror: All
       rootExtraArgs: ["--listen=127.0.0.1:7762"]
   mentat: {enabled: true, image: $MENTAT_IMAGE}
@@ -153,7 +154,25 @@ cmd_test() {
   docker exec "$w3" test -s "/var/lib/model-loader/$path/one.bin" || die "e2e-b missing on $w3"
   [[ $(loader_pods) == "$before" ]] || die "loader pods restarted or changed: before=$before after=$(loader_pods)"
 
-  log "Phase 1 e2e passed"
+  log "6. disconnect the seed and fetch fresh weights directly"
+  local uid
+  uid=$(k get pvc kindling-seed -o jsonpath='{.metadata.uid}')
+  kc patch kindlingcluster default --type=merge -p '{"spec":{"modelStore":{"seed":null}}}'
+  wait_for 120 "seed root removed" "! k get deployment kindling-model-loader-root"
+  k rollout status ds/kindling-model-loader-e2e --timeout=180s
+  weights e2e-c c e2e3 "$w1"
+  k wait kindlingweights/e2e-c --for=condition=Ready --timeout=300s
+  path=$(k get kindlingweights e2e-c -o jsonpath='{.status.path}')
+  docker exec "$w1" test -s "/var/lib/model-loader/$path/one.bin" || die "no direct download"
+  [[ ! -e $NAS_DIR/$path/one.bin ]] || die "seed still active"
+
+  log "7. attach the retained claim by name"
+  kc patch kindlingcluster default --type=merge -p '{"spec":{"modelStore":{"seed":{"claimName":"kindling-seed"}}}}'
+  wait_for 120 "root restored" "k get deployment kindling-model-loader-root"
+  k rollout status ds/kindling-model-loader-e2e --timeout=180s
+  k rollout status deploy/kindling-model-loader-root --timeout=180s
+  [[ $(k get pvc kindling-seed -o jsonpath='{.metadata.uid}') == "$uid" ]] || die "seed replaced"
+  log "Infra e2e passed"
 }
 
 cmd_down() {

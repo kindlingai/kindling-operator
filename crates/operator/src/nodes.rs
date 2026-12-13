@@ -177,8 +177,28 @@ impl Reports {
                 .filter(|p| p["alive"] == true)
                 .count();
             n["status"]["components"] = json!({"modelLoader":{"state":if self.loaders.contains_key(name(n)){"ready"}else{"unknown"}},"mentat":{"state":if !mentat{"disabled"}else if m.is_some(){"ready"}else{"unknown"},"peersSeen":seen,"headNodeId":m.and_then(|s|s["head_node_id"].as_str()).unwrap_or_default()}});
+            if let Some(c) = self.loaders.get(name(n)).and_then(|l| cache(&l["disk"])) {
+                n["status"]["components"]["modelLoader"]["cache"] = c;
+            }
         }
     }
+}
+
+/// `status.components.modelLoader.cache` from `/status.disk`; `None` unless the three sizes are
+/// non-negative integers.
+fn cache(disk: &Value) -> Option<Value> {
+    let size = |k: &str| disk[k].as_u64();
+    let mut c = json!({"usedBytes":size("used_bytes")?,"budgetBytes":size("budget_bytes")?,
+        "evictableBytes":size("evictable_bytes")?});
+    for (from, to) in [
+        ("min_free_bytes", "minFreeBytes"),
+        ("evicted_bytes", "evictedBytes"),
+    ] {
+        if let Some(v) = size(from) {
+            c[to] = json!(v);
+        }
+    }
+    Some(c)
 }
 
 pub async fn save(ctx: &Context, nodes: &[Value]) -> Result<()> {
@@ -254,6 +274,21 @@ pub async fn roll(
         }
     }
     Ok(())
+}
+
+#[test]
+fn loader_disk_becomes_live_cache() {
+    let c = cache(&json!({"budget_bytes":10,"used_bytes":7,"evictable_bytes":3,"evicted_bytes":1}));
+    assert_eq!(
+        c,
+        Some(json!({"usedBytes":7,"budgetBytes":10,"evictableBytes":3,"evictedBytes":1}))
+    );
+    assert_eq!(
+        cache(&json!({"budget_bytes":10,"used_bytes":-1,"evictable_bytes":0})),
+        None
+    );
+    assert_eq!(cache(&json!({"budget_bytes":10,"used_bytes":7})), None);
+    assert_eq!(cache(&Value::Null), None);
 }
 
 #[test]

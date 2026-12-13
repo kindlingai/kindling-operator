@@ -96,6 +96,18 @@ async fn reconcile(
     let mut spec = serde_json::to_value(serde_json::from_value::<ClusterSpec>(
         cluster["spec"].take(),
     )?)?;
+    if let Err(error) = storage::seed(ctx, &mut spec["modelStore"]["seed"]).await {
+        let status = &cluster["status"];
+        ctx.status(
+            cluster,
+            json!({"conditions":[
+                condition(status,"Ready",false,"SeedUnavailable"),
+                condition(status,"ModelStoreReady",false,"SeedUnavailable")
+            ]}),
+        )
+        .await?;
+        return Err(error);
+    }
     spec["clusterDomain"] =
         json!(std::env::var("CLUSTER_DOMAIN").unwrap_or_else(|_| "cluster.local".into()));
     cluster["spec"] = spec;

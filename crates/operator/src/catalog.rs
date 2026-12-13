@@ -177,6 +177,70 @@ pub fn pins(model: &Value, all: Vec<(String, String)>) -> Vec<Pin> {
         .collect()
 }
 
+/// Catalog entries of one portal `prewarm` item, or `None` when its recipe is not one the
+/// operator would run: invalid, an undefined profile, or a missing Qwen3-TTS codec pin.
+fn prewarm_entries(p: &Value) -> Option<Vec<(Key, Value)>> {
+    let (id, toml) = (p["deployment_id"].as_str()?, p["recipe_toml"].as_str()?);
+    let all = kindling::recipe::validate_recipe(toml).ok()?.pinned_repos;
+    let profile = p["profile"].as_str().filter(|s| !s.is_empty());
+    if let Some(profile) = profile {
+        toml.parse::<toml::Table>()
+            .ok()?
+            .get("profile")?
+            .get(profile)?;
+    }
+    let model = json!({"metadata":{"name":id},"spec":{"profile":profile,"recipe":{"toml":toml}}});
+    if dependency_error(&model).is_some() {
+        return None;
+    }
+    Some(model_entries(&model, all))
+}
+
+/// Portal `prewarm`: whole selections of the pins each recipe needs, on the joined nodes it names
+/// only. Nothing is started; an explicit `KindlingWeights` selection of the same revision on a
+/// node, or a source that disagrees with the catalog so far, is left as it is. A pin leaves the
+/// selection once no item names it, which makes it evictable like any other cached weights.
+fn prewarm(
+    desired: &Value,
+    sources: &mut BTreeMap<Key, Value>,
+    selections: &mut BTreeMap<&str, Vec<Value>>,
+) {
+    for p in array(&desired["prewarm"]) {
+        let Some(entries) = prewarm_entries(p) else {
+            continue;
+        };
+        let mut nodes: Vec<&str> = array(&p["nodes"])
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|n| selections.contains_key::<str>(n))
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        for (key, e) in entries {
+            if sources
+                .get(&key)
+                .is_some_and(|s| s["source"] != e["source"])
+            {
+                continue;
+            }
+            let mut wanted = false;
+            for node in &nodes {
+                let list = selections.get_mut::<str>(node).expect("filtered above");
+                if !list
+                    .iter()
+                    .any(|s| s["model"] == key.0 && s["revision"] == key.1)
+                {
+                    list.push(json!({"model":key.0,"revision":key.1,"include":[],"exclude":[]}));
+                    wanted = true;
+                }
+            }
+            if wanted {
+                sources.entry(key).or_insert(e);
+            }
+        }
+    }
+}
+
 fn status_for(node: &str, loader: Option<&Value>, key: &Key) -> Value {
     let model = loader
         .and_then(|s| {
@@ -287,6 +351,7 @@ pub async fn sync(
             model["catalogConflict"] = json!(true);
         }
     }
+    prewarm(desired, &mut sources, &mut selections);
     let catalog = toml::to_string(&json!({"models":sources.into_values().collect::<Vec<_>>()}))?;
     let mut data = json!({});
     for (n, list) in selections {
@@ -426,6 +491,104 @@ mod tests {
             p[0].hash,
             kindling_api::catalog_pin_hash("org--w", &"a".repeat(40), "huggingface", "org/w")
         );
+    }
+
+    #[test]
+    fn prewarm_selects_validated_pins_on_named_nodes_only() {
+        let pin = |c: char| format!("org/{c}@{}", c.to_string().repeat(40));
+        let recipe = format!(
+            "name = \"m\"\n[weights]\nhf = \"{}\"\n[weights.extra]\ndraft = \"{}\"\n\
+             [profile.big.weights]\nhf = \"{}\"\n",
+            pin('a'),
+            pin('b'),
+            pin('c')
+        );
+        let item = |id: &str, profile: Value, nodes: Value| json!({"deployment_id":id,"recipe_toml":recipe,"profile":profile,"nodes":nodes});
+        let run = |items: Vec<Value>, mut sources: BTreeMap<Key, Value>| {
+            let mut sel: BTreeMap<&str, Vec<Value>> =
+                [("a", vec![]), ("b", vec![]), ("c", vec![])].into();
+            prewarm(&json!({"prewarm": items}), &mut sources, &mut sel);
+            (sources, sel)
+        };
+        let models = |l: &[Value]| {
+            let mut v: Vec<char> = l
+                .iter()
+                .map(|s| s["model"].as_str().unwrap().chars().last().unwrap())
+                .collect();
+            v.sort_unstable();
+            v.into_iter().collect::<String>()
+        };
+        // No profile: every profile's pins; unknown and duplicate node names are ignored.
+        let (sources, sel) = run(
+            vec![item("d1", json!(null), json!(["b", "b", "ghost"]))],
+            BTreeMap::new(),
+        );
+        assert_eq!(models(&sel["b"]), "abc");
+        assert!(sel["a"].is_empty() && sel["c"].is_empty());
+        assert_eq!(sources.len(), 3);
+        assert_eq!(sel["b"][0]["include"], json!([]));
+        // A profile narrows to its own pins.
+        assert_eq!(
+            models(
+                &run(
+                    vec![item("d1", json!("big"), json!(["a"]))],
+                    BTreeMap::new()
+                )
+                .1["a"]
+            ),
+            "bc"
+        );
+        // Invalid recipes, an undefined profile and nodeless items add nothing, and do not stop
+        // the valid item after them.
+        let mut bad = item("d0", json!(null), json!(["a"]));
+        bad["recipe_toml"] = json!("x = [");
+        let (sources, sel) = run(
+            vec![
+                bad,
+                item("d2", json!("nope"), json!(["a"])),
+                item("d3", json!(null), json!(["ghost"])),
+                item("d4", json!(null), json!(["c"])),
+            ],
+            BTreeMap::new(),
+        );
+        assert!(sel["a"].is_empty());
+        assert_eq!(models(&sel["c"]), "abc");
+        assert_eq!(sources.len(), 3);
+    }
+
+    #[test]
+    fn prewarm_never_overrides_explicit_selections_or_sources() {
+        let recipe = format!(
+            "name = \"m\"\n[weights]\nhf = \"org/a@{}\"\n",
+            "a".repeat(40)
+        );
+        let items =
+            json!({"prewarm":[{"deployment_id":"d","recipe_toml":recipe,"nodes":["a","b"]}]});
+        let (key, record) = entry(
+            &json!({"source":{"huggingFace":{"repo":"org/a"}},"revision":"a".repeat(40)}),
+            "w",
+        )
+        .unwrap();
+        let narrow = json!({"model":key.0,"revision":key.1,"include":["*.json"],"exclude":[]});
+        let mut sources: BTreeMap<Key, Value> = [(key.clone(), record)].into();
+        let mut sel: BTreeMap<&str, Vec<Value>> =
+            [("a", vec![narrow.clone()]), ("b", vec![])].into();
+        prewarm(&items, &mut sources, &mut sel);
+        // Node a keeps only the administrator's narrower selection; b gets the whole revision.
+        assert_eq!(sel["a"], vec![narrow]);
+        assert_eq!(sel["b"].len(), 1);
+        assert_eq!(sel["b"][0]["include"], json!([]));
+        // Running it again changes nothing.
+        let before = sel.clone();
+        prewarm(&items, &mut sources, &mut sel);
+        assert_eq!(sel, before);
+        // A source the catalog already has under this name and revision for another origin wins.
+        let mut other = sources[&key].clone();
+        other["source"] = json!({"type":"http","url":"https://example.com/w"});
+        let mut sources: BTreeMap<Key, Value> = [(key, other)].into();
+        let mut sel: BTreeMap<&str, Vec<Value>> = [("a", vec![]), ("b", vec![])].into();
+        prewarm(&items, &mut sources, &mut sel);
+        assert!(sel["a"].is_empty() && sel["b"].is_empty());
     }
 
     #[test]

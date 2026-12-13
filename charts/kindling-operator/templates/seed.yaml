@@ -1,0 +1,32 @@
+{{- if .Values.cluster.create }}
+{{- with .Values.cluster.modelStore.seed }}
+{{- if .nfs }}
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: {{ $.Release.Namespace }}-kindling-seed
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-seed" "ctx" $) | nindent 4 }}
+spec:
+  capacity: {storage: {{ .size | quote }}}
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef:
+    namespace: {{ $.Release.Namespace }}
+    name: kindling-seed
+  {{- with .nfs.mountOptions }}
+  mountOptions:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  csi:
+    driver: nfs.csi.k8s.io
+    volumeHandle: {{ printf "%s#%s##%s-kindling-seed" .nfs.server (trimPrefix "/" .nfs.share) $.Release.Namespace | quote }}
+    volumeAttributes:
+      server: {{ .nfs.server | quote }}
+      share: {{ .nfs.share | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
