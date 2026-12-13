@@ -42,7 +42,10 @@ spec:
                 description: Inventory by default. Joining a GPU worker requires an inference selector or a manual class.
                 properties:
                   donationSelector:
-                    description: Also require a separate donation grant for each selected worker.
+                    description: |-
+                      Restricts donation to the matching automatically joined GPU workers. Absent: a cluster
+                      created with this field available lets every such worker donate when the portal grants
+                      it, and an older cluster lets none. Donation always also needs a portal grant.
                     nullable: true
                     properties:
                       matchExpressions:
@@ -1162,6 +1165,13 @@ spec:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
                 type: array
+              donationDefault:
+                description: What automatically joined GPU workers may do about donation when no `donationSelector` is set.
+                enum:
+                - Portal
+                - Legacy
+                nullable: true
+                type: string
               mode:
                 enum:
                 - Portal

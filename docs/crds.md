@@ -20,7 +20,7 @@ The operator reconciles only the object named `default`; any other gets conditio
 | `portal.url` | `https://app.kindlingai.dev` | Absent `portal` = offline mode. |
 | `portal.tokenSecretRef` | | `{name, key}` of the cluster token Secret. Required with `portal`. |
 | `portal.reportManualModels` | `false` | Also report hand-written `KindlingModel`s to the portal, read-only: name, workload, replicas, memory budget and each rank's node, state and resident bytes. No recipes, arguments, environment, secrets or logs. |
-| `discovery` | Inventory only | `enabled`, `inferenceSelector`, `donationSelector`, `excludeSelector`, `storeHostPath` and `profiles`. See [hardware discovery](node-classes.md#hardware-discovery). |
+| `discovery` | Inventory only | `enabled`, `inferenceSelector`, `donationSelector` (see [donation](node-classes.md#donation)), `excludeSelector`, `storeHostPath` and `profiles`. See [hardware discovery](node-classes.md#hardware-discovery). |
 | `nodeClasses[]` | `[]` | `name`, `selector`, `tolerations`, `gpu`, `rdma`, `storeHostPath`, `stateHostPath`, `diskBudget`, `minFree`, `headroomBytes`, `mentatAnnounceIfaces`. See [node-classes.md](node-classes.md). |
 | `modelStore.image` | `ghcr.io/kindlingai/model-loader:0.3.1` | |
 | `modelStore.hfTokenSecretRef` | none | `{name, key}`. |
@@ -42,7 +42,7 @@ The operator reconciles only the object named `default`; any other gets conditio
 | `imagePullSecrets` | `[]` | `[{name}]`. |
 | `failoverAfterSeconds` | `120` | How long a Node may be not Ready before its replicas are re-placed. |
 
-Status: `mode` (`Portal` or `Offline`), `portal` (`clusterId`, `generation`, `appliedGeneration`, `lastSyncTime`, `lastAttemptTime`, `consecutiveFailures`, `error`), `discoveredNodes` (hardware and enrollment decisions), `nodes.joined`, `nodes.ready`, conditions `Ready`, `PortalLinked`, `MeshReady`, `ModelStoreReady`. `kubectl get kindlingcluster` prints mode, joined and ready.
+Status: `mode` (`Portal` or `Offline`), `portal` (`clusterId`, `generation`, `appliedGeneration`, `lastSyncTime`, `lastAttemptTime`, `consecutiveFailures`, `error`), `discoveredNodes` (hardware and enrollment decisions), `donationDefault` (`Portal` or `Legacy`, recorded once), `nodes.joined`, `nodes.ready`, conditions `Ready`, `PortalLinked`, `MeshReady`, `ModelStoreReady`. `kubectl get kindlingcluster` prints mode, joined and ready.
 
 ## Persistent model data
 

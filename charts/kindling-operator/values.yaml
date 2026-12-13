@@ -44,7 +44,10 @@ cluster:
   #   tokenSecretRef: {name: kindling-portal, key: token}
   #   reportManualModels: false     # true: also show hand-written KindlingModels in the portal
 
-  # Inventory only until you select GPU workers. Donation also needs a portal grant.
+  # Inventory only until you select GPU workers. Donation always needs a portal grant. A new
+  # cluster lets the portal grant it on every selected GPU worker. An existing cluster needs a
+  # donationSelector first. A nonempty donationSelector restricts donation on any cluster.
+  # See docs/node-classes.md#donation.
   discovery:
     enabled: true
     # inferenceSelector: {matchLabels: {kindlingai.dev/inference: "true"}}

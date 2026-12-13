@@ -78,7 +78,9 @@ pub struct HardwareDiscovery {
     pub enabled: bool,
     /// Select GPU workers to join. Absent means no automatic joins.
     pub inference_selector: Option<LabelSelector>,
-    /// Also require a separate donation grant for each selected worker.
+    /// Restricts donation to the matching automatically joined GPU workers. Absent: a cluster
+    /// created with this field available lets every such worker donate when the portal grants
+    /// it, and an older cluster lets none. Donation always also needs a portal grant.
     pub donation_selector: Option<LabelSelector>,
     /// Takes precedence over both inference and manual classes.
     pub exclude_selector: Option<LabelSelector>,
@@ -400,9 +402,21 @@ pub struct ClusterStatus {
     pub nodes: Option<NodeCounts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_generation: Option<i64>,
+    /// Recorded once, before the operator first acts on the cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donation_default: Option<DonationDefault>,
     /// `Ready`, `PortalLinked`, `MeshReady`, `ModelStoreReady`, `Ignored`, ...
     #[serde(default)]
     pub conditions: Vec<Condition>,
+}
+
+/// What automatically joined GPU workers may do about donation when no `donationSelector` is set.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub enum DonationDefault {
+    /// The portal decides per worker through its own donation grant.
+    Portal,
+    /// The cluster existed before this default: donation needs a `donationSelector`.
+    Legacy,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]

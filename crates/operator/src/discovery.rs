@@ -1,7 +1,7 @@
 //! Expand the administrator's policy into node classes for this reconciliation only.
 use crate::{array, hash, name, nodes::matches as selected};
 use anyhow::{Context, Result, bail};
-use kindling_api::{HardwareProfile, NodeClass};
+use kindling_api::{DonationDefault, HardwareProfile, NodeClass};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -250,17 +250,50 @@ struct Group {
     records: Vec<usize>,
 }
 
+/// The cluster's donation default: the recorded one, else `None` (nothing is recorded yet).
+/// An unreadable or unknown record is `Legacy`, which never grants more than before.
+pub fn recorded_default(status: &Value) -> Option<DonationDefault> {
+    match &status["donationDefault"] {
+        Value::Null => None,
+        v if v == "Portal" => Some(DonationDefault::Portal),
+        _ => Some(DonationDefault::Legacy),
+    }
+}
+
+/// Default for a cluster with no record: `Portal` only when no operator has written anything
+/// to its status and no `KindlingNode` exists. Leftover conditions or nodes mean it was
+/// observed before, so it stays `Legacy`.
+pub fn initial_default(status: &Value, kindling_nodes: &[Value]) -> DonationDefault {
+    let seen = status
+        .as_object()
+        .is_some_and(|s| s.keys().any(|k| k != "donationDefault"));
+    if seen || !kindling_nodes.is_empty() {
+        DonationDefault::Legacy
+    } else {
+        DonationDefault::Portal
+    }
+}
+
 /// The operator and only the operator may set internal membership and consent fields.
-pub fn expand(spec: &mut Value, kube_nodes: &[Value], runtime_classes: &[Value]) -> Result<Value> {
+pub fn expand(
+    spec: &mut Value,
+    kube_nodes: &[Value],
+    runtime_classes: &[Value],
+    default: DonationDefault,
+) -> Result<Value> {
     if let Some(c) = spec["nodeClasses"].as_array_mut() {
         c.retain(|c| c.get("_nodes").is_none());
     }
+    spec.as_object_mut().map(|s| s.remove("_donationPolicy"));
     let d = &spec["discovery"];
     validate(d)?;
     let enabled = d["enabled"] != false;
     let nvidia_runtime = runtime_classes.iter().any(|r| name(r) == "nvidia");
     let hit = |key: &str, labels: &Value| d[key].is_object() && selected(&d[key], labels);
-    let mut donations = json!({});
+    // An explicit selector always restricts. It was validated above, so an unreadable one
+    // never reads as absent.
+    let restricted = d["donationSelector"].is_object();
+    let mut policies = json!({});
     let mut excluded = vec![];
     let mut records = vec![];
     let mut groups: BTreeMap<(String, String), Group> = BTreeMap::new();
@@ -279,11 +312,36 @@ pub fn expand(spec: &mut Value, kube_nodes: &[Value], runtime_classes: &[Value])
         if revoked || (manual.is_none() && !inference) {
             excluded.push(id.to_owned());
         }
+        let auto = manual.is_none() && inference;
+        // A manual class keeps the portal grant as its only gate.
+        if manual.is_some() && !revoked {
+            policies[id] = "portal".into();
+        }
         let Some(p) = enabled.then(|| detect(n)).flatten() else {
             continue;
         };
-        let auto = manual.is_none() && inference;
-        let donation = auto && hit("donationSelector", labels);
+        // `blocked` and `legacy` apply to automatic joins only.
+        let policy = if revoked {
+            None
+        } else if manual.is_some() {
+            Some("portal")
+        } else if !auto {
+            None
+        } else if restricted {
+            Some(if hit("donationSelector", labels) {
+                "portal"
+            } else {
+                "blocked"
+            })
+        } else {
+            Some(match default {
+                DonationDefault::Portal => "portal",
+                DonationDefault::Legacy => "legacy",
+            })
+        };
+        if auto && let Some(p) = policy {
+            policies[id] = p.into();
+        }
         let (profile, joined, reason) = (
             p,
             !revoked && (manual.is_some() || auto),
@@ -309,13 +367,13 @@ pub fn expand(spec: &mut Value, kube_nodes: &[Value], runtime_classes: &[Value])
             "name": id, "profile": profile, "gpuResource": c.resource,
             "runtimeClassName": c.runtime, "rdmaResource": c.rdma,
             "joined": joined, "reason": reason,
-            "inference": inference, "donation": donation,
+            "inference": inference, "donation": auto && policy == Some("portal"),
+            "donationPolicy": policy,
             "capacity": qty(n, &c.resource),
             "product": label(n, "nvidia.com/gpu.product"),
             "class": manual,
         }));
         if auto {
-            donations[id] = donation.into();
             let base = o.name.unwrap_or_else(|| profile.into());
             let g = groups
                 .entry((base.clone(), c.body.to_string()))
@@ -366,7 +424,7 @@ pub fn expand(spec: &mut Value, kube_nodes: &[Value], runtime_classes: &[Value])
     }
     excluded.sort_unstable();
     spec["_excludedNodes"] = json!(excluded);
-    spec["_donationAllowed"] = donations;
+    spec["_donationPolicy"] = policies;
     records.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     Ok(Value::Array(records))
 }
@@ -418,9 +476,9 @@ mod tests {
     fn default_is_inventory_only() {
         let mut spec =
             json!({"nodeClasses":[{"name":"manual","selector":{"matchLabels":{"x":"y"}}}]});
-        let out = expand(&mut spec, &fleet(), &nvidia_rt()).unwrap();
+        let out = expand(&mut spec, &fleet(), &nvidia_rt(), DonationDefault::Legacy).unwrap();
         assert_eq!(array(&spec["nodeClasses"]).len(), 1);
-        assert_eq!(spec["_donationAllowed"], json!({}));
+        assert_eq!(spec["_donationPolicy"], json!({}));
         // Sorted, GPU nodes only, nobody joined.
         let names: Vec<_> = array(&out).iter().map(name_of).collect();
         assert_eq!(names, ["rtx", "spark-0", "strix-0"]);
@@ -437,7 +495,7 @@ mod tests {
     #[test]
     fn profiles_match_cluster_classes() {
         let mut spec = json!({"discovery":{"inferenceSelector":all()}});
-        let out = expand(&mut spec, &fleet(), &nvidia_rt()).unwrap();
+        let out = expand(&mut spec, &fleet(), &nvidia_rt(), DonationDefault::Legacy).unwrap();
         let spark = class(&spec, "dgx-spark");
         assert_eq!(spark["_nodes"], json!(["spark-0"]));
         assert_eq!(spark["selector"], json!({}));
@@ -463,7 +521,7 @@ mod tests {
         let mut nodes = fleet();
         nodes[0]["status"]["capacity"] = json!({}); // plugin restarting
         nodes[1]["status"]["capacity"] = json!({});
-        let out = expand(&mut spec, &nodes, &[]).unwrap();
+        let out = expand(&mut spec, &nodes, &[], DonationDefault::Legacy).unwrap();
         assert_eq!(class(&spec, "nvidia")["gpu"]["runtimeClassName"], "");
         assert_eq!(
             class(&spec, "amd-strix-halo")["gpu"]["resourceName"],
@@ -472,7 +530,7 @@ mod tests {
         assert_eq!(out[0]["joined"], true);
         assert_eq!(out[0]["capacity"], 0);
         assert_eq!(out[0]["donation"], true);
-        assert_eq!(spec["_donationAllowed"]["rtx"], true);
+        assert_eq!(spec["_donationPolicy"]["rtx"], "portal");
         assert_eq!(spec["_excludedNodes"], json!([]));
     }
 
@@ -480,22 +538,22 @@ mod tests {
     fn inference_and_donation_are_separate() {
         let sel = |k: &str| json!({"matchLabels":{"node.kubernetes.io/instance-type":k}});
         let mut spec = json!({"discovery":{"inferenceSelector":sel("dgx-spark"),"donationSelector":sel("amd-strix-halo")}});
-        let out = expand(&mut spec, &fleet(), &nvidia_rt()).unwrap();
+        let out = expand(&mut spec, &fleet(), &nvidia_rt(), DonationDefault::Legacy).unwrap();
         assert_eq!(
             (out[1]["inference"].clone(), out[1]["donation"].clone()),
             (json!(true), json!(false))
         );
         assert_eq!(out[2]["joined"], false);
-        assert_eq!(spec["_donationAllowed"], json!({"spark-0":false}));
+        assert_eq!(spec["_donationPolicy"], json!({"spark-0":"blocked"}));
         assert!(array(&spec["_excludedNodes"]).contains(&json!("strix-0")));
         let mut only = json!({"discovery":{"donationSelector":all()}});
-        expand(&mut only, &fleet(), &[]).unwrap();
+        expand(&mut only, &fleet(), &[], DonationDefault::Legacy).unwrap();
         assert!(array(&only["nodeClasses"]).is_empty());
         spec["discovery"]["inferenceSelector"] = all();
-        expand(&mut spec, &fleet(), &[]).unwrap();
+        expand(&mut spec, &fleet(), &[], DonationDefault::Legacy).unwrap();
         assert_eq!(
-            spec["_donationAllowed"],
-            json!({"spark-0":false,"rtx":false,"strix-0":true})
+            spec["_donationPolicy"],
+            json!({"spark-0":"blocked","rtx":"blocked","strix-0":"portal"})
         );
     }
 
@@ -516,7 +574,7 @@ mod tests {
             "nodeClasses":[{"name":"all","selector":{"matchLabels":{"node.kubernetes.io/instance-type":"dgx-spark"}}}],
             "discovery":{"inferenceSelector":all(),"excludeSelector":{"matchLabels":{"kubernetes.io/os":"linux"}}}
         });
-        let out = expand(&mut spec, &nodes, &[]).unwrap();
+        let out = expand(&mut spec, &nodes, &[], DonationDefault::Legacy).unwrap();
         assert_eq!(spec["_excludedNodes"], json!(["cp", "rtx", "win"]));
         let by = |n: &str| {
             array(&out)
@@ -546,14 +604,14 @@ mod tests {
     fn collision_and_bad_input_are_rejected() {
         let mut spec = json!({"nodeClasses":[{"name":"nvidia","selector":{"matchLabels":{"x":"y"}}}],"discovery":{"inferenceSelector":all()}});
         assert!(
-            expand(&mut spec, &fleet(), &[])
+            expand(&mut spec, &fleet(), &[], DonationDefault::Legacy)
                 .unwrap_err()
                 .to_string()
                 .contains("collides")
         );
         // No auto class would be created, so the same name is fine.
         let mut spec = json!({"nodeClasses":[{"name":"nvidia","selector":{"matchLabels":{"x":"y"}}}],"discovery":{}});
-        expand(&mut spec, &fleet(), &[]).unwrap();
+        expand(&mut spec, &fleet(), &[], DonationDefault::Legacy).unwrap();
         for bad in [
             json!({"profiles":{"tpu":{}}}),
             json!({"profiles":{"nvidia":{"gpu":{"resourceName":""}}}}),
@@ -568,7 +626,7 @@ mod tests {
             json!({"inferenceSelector":{"matchExpressions":[{"key":"a","operator":"Exists","values":["x"]}]}}),
         ] {
             let mut spec = json!({"discovery":bad});
-            assert!(expand(&mut spec, &fleet(), &[]).is_err());
+            assert!(expand(&mut spec, &fleet(), &[], DonationDefault::Legacy).is_err());
         }
     }
 
@@ -584,7 +642,7 @@ mod tests {
             "enabled": true, "inferenceSelector":all(), "storeHostPath":"/store",
             "profiles":{"nvidia":{"name":"rtx2080","diskBudget":"64G","gpu":{"runtimeClassName":""}},
                         "dgx-spark":{"gpu":{"resourceName":"nvidia.com/gb10","supplementalGroups":[7]},"rdma":{"resourceName":""}}}}});
-        expand(&mut spec, &nodes, &nvidia_rt()).unwrap();
+        expand(&mut spec, &nodes, &nvidia_rt(), DonationDefault::Legacy).unwrap();
         let rtx = class(&spec, "rtx2080");
         assert_eq!(
             (rtx["diskBudget"].clone(), rtx["storeHostPath"].clone()),
@@ -608,7 +666,121 @@ mod tests {
                     && c["gpu"]["supplementalGroups"] == json!([]))
         );
         let before = spec["nodeClasses"].clone();
-        expand(&mut spec, &nodes, &nvidia_rt()).unwrap();
+        expand(&mut spec, &nodes, &nvidia_rt(), DonationDefault::Legacy).unwrap();
         assert_eq!(spec["nodeClasses"], before);
+    }
+
+    fn policies(spec: &Value) -> Value {
+        spec["_donationPolicy"].clone()
+    }
+
+    #[test]
+    fn unselected_donation_follows_the_recorded_default() {
+        let mut fresh = json!({"discovery":{"inferenceSelector":all()}});
+        expand(&mut fresh, &fleet(), &nvidia_rt(), DonationDefault::Portal).unwrap();
+        let portal = json!({"rtx":"portal","spark-0":"portal","strix-0":"portal"});
+        assert_eq!(policies(&fresh), portal);
+        let mut old = json!({"discovery":{"inferenceSelector":all()}});
+        let out = expand(&mut old, &fleet(), &nvidia_rt(), DonationDefault::Legacy).unwrap();
+        assert_eq!(
+            policies(&old),
+            json!({"rtx":"legacy","spark-0":"legacy","strix-0":"legacy"})
+        );
+        // The record decides, not whatever the spec held before.
+        assert_eq!(out[0]["donationPolicy"], "legacy");
+        assert_eq!(out[0]["donation"], false);
+    }
+
+    #[test]
+    fn explicit_selector_restricts_under_either_default() {
+        let spark = json!({"matchLabels":{"node.kubernetes.io/instance-type":"dgx-spark"}});
+        for default in [DonationDefault::Portal, DonationDefault::Legacy] {
+            let mut spec =
+                json!({"discovery":{"inferenceSelector":all(),"donationSelector":spark}});
+            expand(&mut spec, &fleet(), &nvidia_rt(), default).unwrap();
+            assert_eq!(
+                policies(&spec),
+                json!({"rtx":"blocked","spark-0":"portal","strix-0":"blocked"})
+            );
+        }
+    }
+
+    #[test]
+    fn exclusion_and_manual_classes_keep_their_meaning() {
+        let mut nodes = fleet();
+        nodes[0]["metadata"]["labels"]["x/exclude"] = json!("1");
+        let mut spec = json!({
+            "nodeClasses":[{"name":"hand","selector":{"matchLabels":{"node.kubernetes.io/instance-type":"dgx-spark"}}}],
+            "discovery":{"inferenceSelector":all(),"excludeSelector":{"matchLabels":{"x/exclude":"1"}}}});
+        expand(&mut spec, &nodes, &nvidia_rt(), DonationDefault::Portal).unwrap();
+        // A revoked node has no policy at all and a manual class stays gated by the portal grant.
+        assert!(policies(&spec).get("rtx").is_none());
+        assert_eq!(policies(&spec)["spark-0"], "portal");
+        assert_eq!(policies(&spec)["strix-0"], "portal");
+    }
+
+    #[test]
+    fn malformed_selectors_never_read_as_absent() {
+        for bad in [
+            json!({}),
+            json!({"matchLabel":{"a":"b"}}),
+            json!({"matchLabels":{}}),
+            json!({"matchExpressions":[]}),
+            json!("all"),
+            json!([]),
+            json!(0),
+        ] {
+            let mut spec = json!({"discovery":{"inferenceSelector":all(),"donationSelector":bad}});
+            assert!(expand(&mut spec, &fleet(), &[], DonationDefault::Portal).is_err());
+        }
+    }
+
+    #[test]
+    fn forged_policy_is_overwritten() {
+        let mut spec = json!({"_donationPolicy":{"rtx":"portal","ghost":"portal"},
+            "discovery":{"inferenceSelector":all()}});
+        expand(&mut spec, &fleet(), &nvidia_rt(), DonationDefault::Legacy).unwrap();
+        assert_eq!(policies(&spec)["rtx"], "legacy");
+        assert!(policies(&spec).get("ghost").is_none());
+        let mut off = json!({"_donationPolicy":{"x":"portal"},"discovery":{"enabled":false}});
+        expand(&mut off, &fleet(), &[], DonationDefault::Portal).unwrap();
+        assert_eq!(policies(&off), json!({}));
+    }
+
+    #[test]
+    fn the_default_is_recorded_once_and_never_widens() {
+        let node = json!({"metadata":{"name":"w"}});
+        for (status, nodes, want) in [
+            (Value::Null, vec![], DonationDefault::Portal),
+            (json!({}), vec![], DonationDefault::Portal),
+            // an old operator wrote anything, even error conditions only
+            (
+                json!({"conditions":[{"type":"Ready","status":"False"}]}),
+                vec![],
+                DonationDefault::Legacy,
+            ),
+            (json!({"mode":"Offline"}), vec![], DonationDefault::Legacy),
+            // leftover nodes with a wiped status
+            (Value::Null, vec![node], DonationDefault::Legacy),
+        ] {
+            assert_eq!(recorded_default(&status), None);
+            assert_eq!(initial_default(&status, &nodes), want, "{status}");
+        }
+        assert_eq!(
+            recorded_default(&json!({"donationDefault":"Portal","conditions":[]})),
+            Some(DonationDefault::Portal)
+        );
+        for odd in [
+            json!("Legacy"),
+            json!("portal"),
+            json!("Other"),
+            json!(7),
+            json!({}),
+        ] {
+            assert_eq!(
+                recorded_default(&json!({"donationDefault":odd})),
+                Some(DonationDefault::Legacy)
+            );
+        }
     }
 }
