@@ -137,9 +137,12 @@ pub struct NodeClass {
     pub store_host_path: String,
     #[serde(default = "d_state_path")]
     pub state_host_path: String,
-    /// Passed as `--disk-budget` when non-empty.
-    #[serde(default)]
+    /// Limit the local cache. An empty string disables this limit.
+    #[serde(default = "d_disk_budget")]
     pub disk_budget: String,
+    /// Reserve free space on the store filesystem. Defaults to 15% with the bundled loader.
+    #[serde(default)]
+    pub min_free: Option<String>,
     /// Default: `kindling::proto::default_headroom_bytes`.
     #[serde(default)]
     pub headroom_bytes: Option<u64>,
@@ -222,7 +225,17 @@ pub enum Discovery {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SeedSpec {
-    pub claim_name: String,
+    /// Existing RWX claim. Mutually exclusive with provisioning fields.
+    #[serde(default)]
+    pub claim_name: Option<String>,
+    /// Request a retained RWX claim of this size.
+    #[serde(default)]
+    pub size: Option<String>,
+    #[serde(default)]
+    pub storage_class_name: Option<String>,
+    /// Pre-bind a static seed volume instead of provisioning dynamically.
+    #[serde(default)]
+    pub volume_name: Option<String>,
     #[serde(default)]
     pub sub_path: String,
     #[serde(default)]
@@ -386,8 +399,13 @@ fn d_state_path() -> String {
 fn d_gpu_resource() -> String {
     "nvidia.com/gpu".into()
 }
+pub const DEFAULT_LOADER_IMAGE: &str = "ghcr.io/kindlingai/model-loader:0.3.1";
 fn d_loader_image() -> String {
-    "ghcr.io/kindlingai/model-loader:0.3.0".into()
+    DEFAULT_LOADER_IMAGE.into()
+}
+
+fn d_disk_budget() -> String {
+    "70%".into()
 }
 fn d_mentat_image() -> String {
     "ghcr.io/kindlingai/mentatd:0.29.0".into()

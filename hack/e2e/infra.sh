@@ -83,7 +83,8 @@ cluster:
   modelStore:
     image: $MODEL_LOADER_IMAGE
     seed:
-      claimName: models-nas
+      size: 10Gi
+      volumeName: e2e-models-nas
       mirror: All
       rootExtraArgs: ["--listen=127.0.0.1:7762"]
   mentat: {enabled: true, image: $MENTAT_IMAGE}
@@ -110,6 +111,14 @@ YAML
 loader_pods() { # name, uid, restartCount of node loaders (not the seed root)
   k get pods -o json | jq -c '[.items[] | select(.metadata.name | test("^kindling-model-loader-") and (test("-root-")|not))
     | {n: .metadata.name, uid: .metadata.uid, r: ([.status.containerStatuses[]?.restartCount] | add)}] | sort_by(.n)'
+}
+
+# Use the chart hook's field manager so switching modes removes the previous mode's fields.
+set_seed() {
+  kc get kindlingcluster default -o json |
+    jq --argjson seed "$1" '{apiVersion,kind,metadata:{name:.metadata.name,labels:.metadata.labels},spec}
+      | if $seed == null then del(.spec.modelStore.seed) else .spec.modelStore.seed = $seed end' |
+    kc apply --server-side --field-manager=helm-kindling-operator -f -
 }
 
 cmd_test() {
@@ -153,7 +162,25 @@ cmd_test() {
   docker exec "$w3" test -s "/var/lib/model-loader/$path/one.bin" || die "e2e-b missing on $w3"
   [[ $(loader_pods) == "$before" ]] || die "loader pods restarted or changed: before=$before after=$(loader_pods)"
 
-  log "Phase 1 e2e passed"
+  log "6. disconnect the seed and fetch fresh weights directly"
+  local uid
+  uid=$(k get pvc kindling-seed -o jsonpath='{.metadata.uid}')
+  set_seed null
+  wait_for 120 "seed root removed" "! k get deployment kindling-model-loader-root"
+  k rollout status ds/kindling-model-loader-e2e --timeout=180s
+  weights e2e-c c e2e3 "$w1"
+  k wait kindlingweights/e2e-c --for=condition=Ready --timeout=300s
+  path=$(k get kindlingweights e2e-c -o jsonpath='{.status.path}')
+  docker exec "$w1" test -s "/var/lib/model-loader/$path/one.bin" || die "no direct download"
+  [[ ! -e $NAS_DIR/$path/one.bin ]] || die "seed still active"
+
+  log "7. attach the retained claim by name"
+  set_seed '{"claimName":"kindling-seed"}'
+  wait_for 120 "root restored" "k get deployment kindling-model-loader-root"
+  k rollout status ds/kindling-model-loader-e2e --timeout=180s
+  k rollout status deploy/kindling-model-loader-root --timeout=180s
+  [[ $(k get pvc kindling-seed -o jsonpath='{.metadata.uid}') == "$uid" ]] || die "seed replaced"
+  log "Infra e2e passed"
 }
 
 cmd_down() {

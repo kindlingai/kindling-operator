@@ -79,7 +79,21 @@ cluster:
 
 The operator adds one Deployment `kindling-model-loader-root` (one replica, `Recreate`, the volume read-write, `--mode=root`, node id `kindling-root`) and starts node loaders in `--mode=peer` with `--seed-store=/seed` (the PVC mounted read-only). Node loaders read verified segments from the seed first, then from peers, and only the root (or a node without a seed) talks to the origin; `HF_TOKEN` goes to the root only.
 
-The seed requires model-loader 0.3.0 or newer. The PVC and its PersistentVolume are yours: the chart can install `csi-driver-nfs` (`csi-driver-nfs.enabled`) but never creates the volume.
+To provision a retained `kindling-seed` claim, replace `claimName` with `size: 2Ti` and `storageClassName: shared`. Choose a class that supports ReadWriteMany. Omit the class to use the default. For a preallocated volume, use `volumeName` with `size`. The operator leaves the claim in place when you disable the seed or remove the cluster. Creation settings must match on reinstall. To switch stores, use an existing `claimName`. Back up the store before deleting the namespace.
+
+For an existing NFS export, Helm can also create a static volume. Install the NFS CSI driver first or enable `csi-driver-nfs.enabled`. Point `subPath` at the directory that contains the loader store. Keep only one writer on that directory.
+
+```yaml
+cluster:
+  modelStore:
+    seed:
+      size: 2Ti
+      nfs: {server: nas.example.org, share: /models, mountOptions: [nfsvers=4.1]}
+      subPath: model-loader
+      mirror: OnDemand
+```
+
+The default `OnDemand` mode fetches weights as nodes request them. Cache limits apply to local loaders only. The shared store needs its own capacity monitoring.
 
 NFS caveat: nodes read files the root is still writing. A segment is marked held only after it is synced, and a reader that sees a held segment whose bytes are not yet visible fails the hash check and falls through to the next source. If that happens often, mount the volume with `actimeo=0` in the PV `mountOptions`.
 

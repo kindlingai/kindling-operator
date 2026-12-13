@@ -20,14 +20,14 @@ The operator reconciles only the object named `default`; any other gets conditio
 | `portal.url` | `https://app.kindlingai.dev` | Absent `portal` = offline mode. |
 | `portal.tokenSecretRef` | | `{name, key}` of the cluster token Secret. Required with `portal`. |
 | `portal.reportManualModels` | `false` | Also report hand-written `KindlingModel`s to the portal, read-only: name, workload, replicas, memory budget and each rank's node, state and resident bytes. No recipes, arguments, environment, secrets or logs. |
-| `nodeClasses[]` | `[]` | `name`, `selector`, `tolerations`, `gpu`, `rdma`, `storeHostPath`, `stateHostPath`, `diskBudget`, `headroomBytes`, `mentatAnnounceIfaces`. See [node-classes.md](node-classes.md). |
-| `modelStore.image` | `ghcr.io/kindlingai/model-loader:0.3.0` | |
+| `nodeClasses[]` | `[]` | `name`, `selector`, `tolerations`, `gpu`, `rdma`, `storeHostPath`, `stateHostPath`, `diskBudget`, `minFree`, `headroomBytes`, `mentatAnnounceIfaces`. See [node-classes.md](node-classes.md). |
+| `modelStore.image` | `ghcr.io/kindlingai/model-loader:0.3.1` | |
 | `modelStore.hfTokenSecretRef` | none | `{name, key}`. |
 | `modelStore.discovery` | `K8s` | `K8s` or `Mentat`. |
 | `modelStore.mentatPreferTags` | `[]` | With `Mentat` discovery. |
 | `modelStore.hostNetwork` | `false` | Forced on with `Mentat` discovery. |
 | `modelStore.extraArgs` | `[]` | Extra `model-loader serve` flags on node loaders. |
-| `modelStore.seed` | none | `claimName`, `subPath`, `mirror` (`OnDemand` or `All`), `rootAffinity`, `rootExtraArgs`, `rootResources`. See [model-store.md](model-store.md). |
+| `modelStore.seed` | none | `claimName` or `size` with optional `storageClassName` or `volumeName`, `subPath`, `mirror` (`OnDemand` or `All`), `rootAffinity`, `rootExtraArgs`, `rootResources`. See [model-store.md](model-store.md). |
 | `storage.modelData` | disabled | Per-deployment application files. See [persistent model data](#persistent-model-data). |
 | `mentat.enabled` | `true` | |
 | `mentat.image` | `ghcr.io/kindlingai/mentatd:0.29.0` | |
@@ -66,6 +66,8 @@ cluster:
 - Supply an existing filesystem claim in the release namespace or let the operator create `kindling-data-<key>`. Each binding must name a different claim. A missing supplied claim blocks startup instead of creating an empty store. Back up and copy any node-local files first. Remove conflicting environment overrides and exclude these pods from any admission rule adding the same mount before switching.
 - Omit `storageClassName` to use the default class. Choose a class that supports `ReadWriteMany` across nodes. `ReadWriteOnce` requires one replica and one rank. A pending claim may need a pod before it can bind. Check PVC events if it stays pending.
 - Creation settings apply only to new claims. `Retain` leaves them in the namespace after deployment or cluster removal. `DeleteWithCluster` makes the `KindlingCluster` the owner, so deleting it also deletes those claims. Supplied claims are never changed. Namespace deletion still deletes claims. The storage class reclaim policy controls the underlying data.
+
+To recover data after deleting a portal deployment, select its retained data when you deploy the same catalog model on the same cluster. The operator checks the bound claim's identity before mounting it. If the claim has disappeared or changed, startup fails. A new deployment without this selection gets fresh storage. Keep separate backups of application data. Cache eviction only applies to weights.
 
 ## KindlingNode
 

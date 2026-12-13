@@ -9,18 +9,9 @@ spec:
   persistentVolumeReclaimPolicy: Retain
   storageClassName: ""
   hostPath: {path: /nas, type: Directory}
-  claimRef: {namespace: "@NS@", name: models-nas}
+  claimRef: {namespace: "@NS@", name: kindling-seed}
 ---
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata: {name: models-nas, namespace: "@NS@"}
-spec:
-  accessModes: [ReadWriteMany]
-  storageClassName: ""
-  volumeName: e2e-models-nas
-  resources: {requests: {storage: 10Gi}}
----
-# HTTP origin for model-loader: /a and /b are two models of three random files plus manifest.json.
+# HTTP origin for model-loader: each model has three random files plus manifest.json.
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: e2e-fixture, namespace: "@NS@"}
@@ -37,7 +28,7 @@ spec:
             - sh
             - -ec
             - |
-              for m in a b; do
+              for m in a b c; do
                 d=/www/$m; mkdir -p $d
                 for f in one two three; do head -c 3145728 /dev/urandom > $d/$f.bin; done
                 {

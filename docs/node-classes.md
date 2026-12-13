@@ -16,7 +16,8 @@ cluster:
       rdma: {resourceName: ""}
       storeHostPath: /var/mnt/models/model-loader
       stateHostPath: /var/lib/kindling
-      diskBudget: ""
+      diskBudget: "70%"
+      minFree: "15%"
       headroomBytes: null
       mentatAnnounceIfaces: ""
 ```
@@ -29,7 +30,8 @@ cluster:
 | `rdma.resourceName` | Device-plugin resource that multi-box rank pods request (for example `rdma/spark_roce`). Empty: rank pods run privileged with hostPath `/dev/infiniband`. |
 | `storeHostPath` | model-loader store on the node (default `/var/lib/model-loader`). Model pods mount it read-write because the loader's socket lives there. Keep it unchanged when migrating so nothing is downloaded again. |
 | `stateHostPath` | Operator state: the kernel cache (`<path>/cache`) that survives pod restarts. |
-| `diskBudget` | Passed as `--disk-budget` to the node loader when set (for example `80%`). |
+| `diskBudget` | Local cache limit, for example `500G` or `70%` (default). `""` disables it. |
+| `minFree` | Space to keep free on the local store filesystem, including space used by other apps. The bundled loader defaults to `15%`. Set this explicitly with a custom image that supports `--min-free`. Use `""` to disable it. |
 | `headroomBytes` | Memory kept free per node for automatic placement. Default: `kindling::proto::default_headroom_bytes` for the device. |
 | `mentatAnnounceIfaces` | `MENTAT_ANNOUNCE_IFACES`, interface tags for RDMA island probing, for example `en*f*np*=connectx+rdma,enP7s7=lan`. |
 

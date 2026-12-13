@@ -26,6 +26,14 @@ imagePullSecrets:
 {{/* The KindlingCluster spec: every value under `cluster` except `create`. */}}
 {{- define "kindling.clusterSpec" -}}
 {{- $spec := omit .Values.cluster "create" -}}
+{{- with $spec.modelStore.seed }}
+{{- if .nfs }}
+{{- $store := deepCopy $spec.modelStore }}
+{{- $_ := unset $store.seed "nfs" }}
+{{- $_ := set $store.seed "volumeName" (printf "%s-kindling-seed" $.Release.Namespace) }}
+{{- $_ := set $spec "modelStore" $store }}
+{{- end }}
+{{- end }}
 {{- if and .Values.imagePullSecrets (not (hasKey $spec "imagePullSecrets")) -}}
 {{- $_ := set $spec "imagePullSecrets" .Values.imagePullSecrets -}}
 {{- end -}}
