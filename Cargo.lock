@@ -1504,12 +1504,14 @@ dependencies = [
 name = "kindling-api"
 version = "0.3.1"
 dependencies = [
+ "hex",
  "k8s-openapi",
  "kube",
  "schemars",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
 ]
 
 [[package]]
@@ -1550,7 +1552,9 @@ dependencies = [
  "chrono",
  "k8s-openapi",
  "kindling",
+ "kindling-api",
  "kube",
+ "reqwest",
  "serde_json",
  "tokio",
  "tracing",

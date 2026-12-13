@@ -57,6 +57,36 @@
             }
           }
         },
+        "storage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "modelData": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "workloads": {"type": "array", "uniqueItems": true, "items": {"enum": ["llm", "embed", "image", "transcribe", "diarize", "speech"]}},
+                "storageClassName": {"type": ["string", "null"]},
+                "size": {"type": "string", "minLength": 1},
+                "accessModes": {"enum": [["ReadWriteMany"], ["ReadWriteOnce"]]},
+                "retentionPolicy": {"enum": ["Retain", "DeleteWithCluster"]},
+                "bindings": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "patternProperties": {
+                    "^(portal|model)-[a-z0-9][-a-z0-9]*$": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["existingClaim"],
+                      "properties": {"existingClaim": {"type": "string", "minLength": 1, "maxLength": 253}}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "modelStore": {
           "type": "object",
           "properties": {

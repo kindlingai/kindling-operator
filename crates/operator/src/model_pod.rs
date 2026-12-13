@@ -199,6 +199,13 @@ pub fn pod(i: &PodIn) -> Value {
         json!({"name": "store", "mountPath": "/var/lib/model-loader"}),
         json!({"name": "cache", "mountPath": "/cache"}),
     ];
+    if let Some(claim) = str_at(i.model, "/modelDataClaim") {
+        volumes.push(json!({"name":"model-data","persistentVolumeClaim":{"claimName":claim}}));
+        mounts.push(json!({"name":"model-data","mountPath":"/model-data"}));
+        if i.model["spec"]["workload"] == "speech" {
+            env.push(json!({"name":"TESSERA_VOICES_DIR","value":"/model-data"}));
+        }
+    }
     let mut key_args: &[&str] = &[];
     if let Some(k) = key {
         // Tessera releases through 0.7.2 only accept a key via argv.
@@ -414,6 +421,47 @@ mod tests {
             .iter()
             .map(|a| a.as_str().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn model_data_follows_the_replica_and_only_speech_sets_the_voice_path() {
+        let c = cluster();
+        let gpu = class(json!({}));
+        let mut m = json!({"metadata":{"name":"reader"},"spec":{"workload":"speech"}});
+        let render = |m: &Value, n: &str| pod(&input(m, &c, &gpu, &node(n, true), 0, 1));
+        let before = render(&m, "a");
+        m["modelDataClaim"] = json!("data-reader");
+        for n in ["a", "b"] {
+            let p = render(&m, n);
+            let container = &p["spec"]["containers"][0];
+            assert!(
+                crate::array(&p["spec"]["volumes"])
+                    .iter()
+                    .any(|v| v["name"] == "model-data"
+                        && v["persistentVolumeClaim"]["claimName"] == "data-reader")
+            );
+            assert!(
+                crate::array(&container["volumeMounts"])
+                    .iter()
+                    .any(|v| v["name"] == "model-data" && v["mountPath"] == "/model-data")
+            );
+            assert!(
+                crate::array(&container["env"])
+                    .iter()
+                    .any(|v| v["name"] == "TESSERA_VOICES_DIR" && v["value"] == "/model-data")
+            );
+            assert_ne!(
+                p["metadata"]["annotations"][ANN_HASH],
+                before["metadata"]["annotations"][ANN_HASH]
+            );
+        }
+        m["spec"]["workload"] = json!("llm");
+        let p = render(&m, "b");
+        assert!(
+            crate::array(&p["spec"]["containers"][0]["env"])
+                .iter()
+                .all(|v| v["name"] != "TESSERA_VOICES_DIR")
+        );
     }
 
     #[test]

@@ -20,7 +20,7 @@ spec:
       name = "e2e-fake"
       [weights]
       hf = "kindlingai/e2e-fake@0123456789abcdef0123456789abcdef01234567"
-  workload: llm
+  workload: ${6:-llm}
   servedModelName: $2
   replicas: 1
   ranks: $3
@@ -34,7 +34,7 @@ mq() { k get kindlingmodel "$1" -o json | jq -r "$2"; }
 pod_uid() { k get pod "$1" -o jsonpath='{.metadata.uid}' 2>/dev/null; }
 
 log "1. single-box model on $w1: loading, then running, served through its Service"
-model e2e-single fake-single 1 "[[$w1]]" 30000
+model e2e-single fake-single 1 "[[$w1]]" 30000 speech
 wait_for 120 "e2e-single pod on $w1" "[[ \$(k get pod e2e-single-0-0 -o jsonpath='{.spec.nodeName}') == $w1 ]]"
 wait_for 120 "e2e-single state loading" "[[ \$(mq e2e-single '.status.replicas[0].state') == loading ]]"
 wait_for 300 "e2e-single state running" "[[ \$(mq e2e-single '.status.replicas[0].state') == running ]]"
@@ -43,6 +43,13 @@ serves() {
   in_cluster wget -T 3 -qO- "http://$1.$NS.svc:8080/v1/models" | jq -e --arg id "$2" '.data[0].id == $id'
 }
 wait_for 60 "e2e-single Service serves fake-single" "serves e2e-single fake-single"
+claim="kindling-data-model-$(mq e2e-single '.metadata.uid')"
+[[ $(k get pvc "$claim" -o jsonpath='{.status.phase}') == Bound ]] || die "model data not bound"
+k exec e2e-single-0-0 -- sh -ec 'test "$TESSERA_VOICES_DIR" = /model-data; echo saved > /model-data/asset'
+old=$(pod_uid e2e-single-0-0)
+k delete pod e2e-single-0-0 --wait=false >/dev/null
+wait_for 180 "recreated pod sees saved model data" \
+  "[[ \$(pod_uid e2e-single-0-0) != $old ]] && [[ \$(k exec e2e-single-0-0 -- cat /model-data/asset) == saved ]]"
 
 log "2. two-rank model on $w2,$w3: hostNetwork pods, only the head serves"
 model e2e-multi fake-multi 2 "[[$w2, $w3]]" 2000
@@ -72,4 +79,6 @@ wait_for 60 "invalid_recipe condition" \
 log "cleanup"
 k delete kindlingmodel e2e-single e2e-multi e2e-invalid --wait=true >/dev/null
 wait_for 120 "model pods gone" "[[ -z \$(k get pods -o name | grep -E '^pod/e2e-(single|multi|invalid)-' || true) ]]"
+k get pvc "$claim" >/dev/null || die "model data not retained"
+k delete pvc "$claim" >/dev/null
 log "Phase 2 e2e passed"

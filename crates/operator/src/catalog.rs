@@ -53,17 +53,30 @@ fn needed_pins(model: &Value, all: Vec<(String, String)>) -> Vec<(String, String
     else {
         return all;
     };
+    let (hf, extra) = resolve(&recipe, Some(profile));
+    let mut pins: Vec<(String, String)> = Vec::new();
+    for spec in hf.into_iter().chain(extra.into_values()) {
+        if let Some((repo, rev)) = kindling::recipe::parse_pinned_hf_parts(spec) {
+            let pin = (repo.to_string(), rev.to_string());
+            if !pins.contains(&pin) {
+                pins.push(pin);
+            }
+        }
+    }
+    pins
+}
+
+/// `hf` and `extra` of `[weights]`, overlaid per key by `[profile.<profile>.weights]`.
+fn resolve<'a>(
+    recipe: &'a toml::Table,
+    profile: Option<&str>,
+) -> (Option<&'a str>, BTreeMap<&'a str, &'a str>) {
     let base = recipe.get("weights");
-    let over = recipe
-        .get("profile")
-        .and_then(|p| p.get(profile))
-        .and_then(|p| p.get("weights"));
-    let mut specs: Vec<&str> = [over, base]
+    let over = profile.and_then(|p| recipe.get("profile")?.get(p)?.get("weights"));
+    let hf = [over, base]
         .into_iter()
         .flatten()
-        .find_map(|w| w.get("hf")?.as_str())
-        .into_iter()
-        .collect();
+        .find_map(|w| w.get("hf")?.as_str());
     let mut extra = BTreeMap::new();
     for w in [base, over].into_iter().flatten() {
         for (k, v) in w
@@ -75,17 +88,53 @@ fn needed_pins(model: &Value, all: Vec<(String, String)>) -> Vec<(String, String
             extra.insert(k.as_str(), v.as_str().unwrap_or_default());
         }
     }
-    specs.extend(extra.into_values());
-    let mut pins: Vec<(String, String)> = Vec::new();
-    for spec in specs {
-        if let Some((repo, rev)) = kindling::recipe::parse_pinned_hf_parts(spec) {
-            let pin = (repo.to_string(), rev.to_string());
-            if !pins.contains(&pin) {
-                pins.push(pin);
-            }
-        }
+    (hf, extra)
+}
+
+const TTS_TOKENIZER: &str = "Qwen/Qwen3-TTS-Tokenizer-12Hz";
+
+/// Weights a recipe needs besides its own `hf` that `validate_recipe` cannot know about:
+/// a Qwen3-TTS model decodes audio with the Qwen3-TTS tokenizer, which the recipe must pin as
+/// `[weights.extra] codec_path` (in `[weights]` or the `[profile.<name>.weights]` that is used).
+/// A profile named by `spec.profile` is checked alone; otherwise the base and every profile are,
+/// since any of them may be picked at start. Other models are not affected.
+pub fn dependency_error(model: &Value) -> Option<String> {
+    let recipe = model["spec"]["recipe"]["toml"]
+        .as_str()?
+        .parse::<toml::Table>()
+        .ok()?;
+    let profile = model["spec"]["profile"].as_str().filter(|p| !p.is_empty());
+    let mut sets = vec![(profile, "[weights]".to_string())];
+    if profile.is_none() {
+        sets.extend(
+            recipe
+                .get("profile")
+                .and_then(|p| p.as_table())
+                .into_iter()
+                .flatten()
+                .map(|(p, _)| (Some(p.as_str()), format!("[profile.{p}.weights]"))),
+        );
     }
-    pins
+    sets.into_iter().find_map(|(p, label)| {
+        let (hf, extra) = resolve(&recipe, p);
+        let repo = kindling::recipe::parse_pinned_hf_parts(hf?)?.0;
+        let lower = repo.rsplit('/').next()?.to_ascii_lowercase();
+        if !lower.contains("qwen3-tts") || lower.contains("tokenizer") {
+            return None;
+        }
+        let codec = extra
+            .get("codec_path")
+            .and_then(|s| kindling::recipe::parse_pinned_hf_parts(s));
+        match codec {
+            Some((r, _)) if r == TTS_TOKENIZER => None,
+            Some((r, _)) => Some(format!(
+                "{label} `extra.codec_path` is `{r}`; Qwen3-TTS needs `{TTS_TOKENIZER}@<commit>`"
+            )),
+            None => Some(format!(
+                "{label} serves a Qwen3-TTS model, which needs `extra.codec_path = \"{TTS_TOKENIZER}@<commit>\"`"
+            )),
+        }
+    })
 }
 
 fn model_entries(model: &Value, all: Vec<(String, String)>) -> Vec<(Key, Value)> {
@@ -96,6 +145,34 @@ fn model_entries(model: &Value, all: Vec<(String, String)>) -> Vec<(Key, Value)>
                 &json!({"source":{"huggingFace":{"repo":repo}},"revision":rev}),
                 name(model),
             )
+        })
+        .collect()
+}
+
+/// One weights repo revision a model needs in the loader catalog.
+pub struct Pin {
+    pub repo: String,
+    pub revision: String,
+    /// What `status.catalog.pins` of a node holds once its loader lists the entry.
+    pub hash: String,
+}
+
+/// The pins `model` needs (see `needed_pins`), with the hash of the entry written to the catalog.
+pub fn pins(model: &Value, all: Vec<(String, String)>) -> Vec<Pin> {
+    model_entries(model, all)
+        .into_iter()
+        .map(|(_, e)| {
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+            Pin {
+                repo: text(&e["source"]["repo"]),
+                revision: text(&e["revision"]),
+                hash: kindling_api::catalog_pin_hash(
+                    e["name"].as_str().unwrap_or_default(),
+                    e["revision"].as_str().unwrap_or_default(),
+                    "huggingface",
+                    e["source"]["repo"].as_str().unwrap_or_default(),
+                ),
+            }
         })
         .collect()
 }
@@ -268,6 +345,87 @@ mod tests {
         // The profile's `extra` entry replaces the base entry of the same key.
         assert_eq!(repos(json!("fast")), "ace");
         assert_eq!(repos(json!("plain")), "abc");
+    }
+
+    fn tts(extra: &str, profile: Value) -> Value {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let recipe = format!(
+            "name = \"t\"\n[weights]\nhf = \"org/qwen3-tts-1.7b@{a}\"\n{extra}\n\
+             [profile.fast.weights.extra]\ncodec_path = \"Qwen/Qwen3-TTS-Tokenizer-12Hz@{b}\"\n\
+             [profile.plain.serve]\nslots = 2\n"
+        );
+        validate_recipe(&recipe).unwrap();
+        json!({"metadata":{"name":"t"},"spec":{"recipe":{"toml":recipe},"profile":profile}})
+    }
+
+    #[test]
+    fn qwen3_tts_needs_its_tokenizer_pinned() {
+        let c = format!(
+            "[weights.extra]\ncodec_path = \"Qwen/Qwen3-TTS-Tokenizer-12Hz@{}\"",
+            "c".repeat(40)
+        );
+        // Base pin satisfies every profile.
+        assert_eq!(dependency_error(&tts(&c, json!(null))), None);
+        assert_eq!(dependency_error(&tts(&c, json!("plain"))), None);
+        // Without one, the base fails and so does a profile that does not add it.
+        let err = dependency_error(&tts("", json!(null))).unwrap();
+        assert!(
+            err.contains("[weights]") && err.contains("codec_path"),
+            "{err}"
+        );
+        assert!(dependency_error(&tts("", json!("plain"))).is_some());
+        // A profile's own pin is enough when only that profile is selected.
+        assert_eq!(dependency_error(&tts("", json!("fast"))), None);
+        // A pin to another repo is named in the message.
+        let other = format!(
+            "[weights.extra]\ncodec_path = \"org/other@{}\"",
+            "d".repeat(40)
+        );
+        assert!(
+            dependency_error(&tts(&other, json!(null)))
+                .unwrap()
+                .contains("org/other")
+        );
+    }
+
+    #[test]
+    fn other_models_have_no_extra_requirements() {
+        let recipe = format!(
+            "name = \"m\"\n[weights]\nhf = \"org/drama-3@{}\"\n",
+            "a".repeat(40)
+        );
+        let m = json!({"spec":{"recipe":{"toml":recipe}}});
+        assert_eq!(dependency_error(&m), None);
+        // The tokenizer repo itself, and a malformed recipe, are left to validate_recipe.
+        let tok = format!(
+            "name = \"m\"\n[weights]\nhf = \"Qwen/Qwen3-TTS-Tokenizer-12Hz@{}\"\n",
+            "a".repeat(40)
+        );
+        assert_eq!(
+            dependency_error(&json!({"spec":{"recipe":{"toml":tok}}})),
+            None
+        );
+        assert_eq!(
+            dependency_error(&json!({"spec":{"recipe":{"toml":"x = ["}}})),
+            None
+        );
+    }
+
+    #[test]
+    fn pins_carry_the_hash_the_agent_computes() {
+        let recipe = format!(
+            "name = \"m\"\n[weights]\nhf = \"org/w@{}\"\n",
+            "a".repeat(40)
+        );
+        let m = json!({"metadata":{"name":"m"},"spec":{"recipe":{"toml":recipe}}});
+        let all = validate_recipe(&recipe).unwrap().pinned_repos;
+        let p = pins(&m, all);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].repo.as_str(), p[0].revision.len()), ("org/w", 40));
+        assert_eq!(
+            p[0].hash,
+            kindling_api::catalog_pin_hash("org--w", &"a".repeat(40), "huggingface", "org/w")
+        );
     }
 
     #[test]

@@ -636,14 +636,54 @@ fn replicas_report(cluster: &Value, models: &[Value], desired: &Value) -> Vec<Va
         let Some(id) = label(m, LABEL_DEPLOYMENT_ID).filter(|id| ids.contains(id)) else {
             continue;
         };
-        for r in array(&m["status"]["replicas"]) {
+        let status = &m["status"];
+        let seq = m["spec"]["startSeq"].as_u64().unwrap_or(1);
+        // Rejections precede placement. Never send the condition message or a previous
+        // generation's ranks as evidence that the new start succeeded.
+        if status["observedGeneration"] == m["metadata"]["generation"]
+            && let Some(reason) = array(&status["conditions"])
+                .iter()
+                .find(|c| c["type"] == "Ready" && c["status"] == "False")
+                .and_then(|c| c["reason"].as_str())
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "invalid_recipe"
+                            | "missing_speech_codec"
+                            | "storage_unavailable"
+                            | "name_conflict"
+                            | "catalog_conflict"
+                    )
+                })
+        {
+            for i in 0..m["spec"]["replicas"].as_u64().unwrap_or(1) {
+                out.push(json!({"deployment_id": id, "replica": i, "start_seq": seq,
+                    "state": "failed", "reason": reason, "ranks": []}));
+            }
+            continue;
+        }
+        for r in array(&status["replicas"]) {
             let state = r["state"].as_str().unwrap_or("pending");
             let ranks: Vec<_> = array(&r["ranks"])
                 .iter()
                 .filter_map(|k| {
                     let instance = k["instanceId"].as_str().filter(|i| !i.is_empty())?;
                     let progress = &k["progress"];
+                    let reason = array(&r["catalogWait"])
+                        .iter()
+                        .find(|gap| gap["node"] == k["node"])
+                        .and_then(|gap| gap["reason"].as_str())
+                        .filter(|s| {
+                            matches!(
+                                *s,
+                                "report_missing"
+                                    | "report_stale"
+                                    | "loader_unreachable"
+                                    | "catalog_missing"
+                            )
+                        });
                     Some(json!({
+                        "reason": reason,
                         "rank": k["rank"].as_u64().unwrap_or_default(),
                         "node": k["node"],
                         "instance_id": instance,
@@ -659,7 +699,7 @@ fn replicas_report(cluster: &Value, models: &[Value], desired: &Value) -> Vec<Va
             out.push(json!({
                 "deployment_id": id,
                 "replica": r["index"].as_u64().unwrap_or_default(),
-                "start_seq": r["startSeq"].as_u64().unwrap_or(1),
+                "start_seq": r["startSeq"].as_u64().unwrap_or(seq),
                 "state": state,
                 "reason": r["reason"],
                 "ranks": ranks,
@@ -1214,6 +1254,30 @@ mod tests {
         assert_eq!(crate::encoder::report(&n)["kind"], "donate");
         n["status"]["encoder"]["state"] = Value::Null;
         assert!(crate::encoder::report(&n).is_null());
+    }
+
+    #[test]
+    fn reports_startup_blocks_without_cluster_details() {
+        let c = cluster();
+        let desired = json!({"deployments": [deployment("d1", "qwen")]});
+        let mut m = portal_model("d1", "qwen", "c1");
+        m["metadata"]["generation"] = json!(2);
+        m["status"] = json!({"observedGeneration": 2, "conditions": [
+            {"type":"Ready","status":"False","reason":"storage_unavailable","message":"private claim"}],
+            "replicas":[{"index":0,"state":"pending","reason":"waiting_for_catalog",
+                "catalogWait":[{"node":"a","reason":"catalog_missing","repo":"private repo"}],
+                "ranks":[{"rank":0,"node":"a","instanceId":"abc"}]}]});
+        let report = replicas_report(&c, std::slice::from_ref(&m), &desired);
+        assert_eq!(report.len(), 2);
+        assert_eq!(
+            report[1],
+            json!({"deployment_id":"d1","replica":1,"start_seq":2,
+            "state":"failed","reason":"storage_unavailable","ranks":[]})
+        );
+        m["metadata"]["generation"] = json!(3);
+        let report = replicas_report(&c, &[m], &desired);
+        assert_eq!(report[0]["ranks"][0]["reason"], "catalog_missing");
+        assert!(!json!(report).to_string().contains("private"));
     }
 
     #[test]

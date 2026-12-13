@@ -9,6 +9,34 @@ Loaders re-read both files every pass, so adding or editing a model never restar
 
 Two objects naming the same (name, revision) with different sources conflict: the later-created one gets condition `Conflict` and is left out.
 
+## Starting a model
+
+A new replica starts only after the loader on every node of its ranks lists the weights the recipe pins (`[weights] hf` and `[weights.extra]`, narrowed by `spec.profile` and its overlays). The loader re-reads the catalog ConfigMap on its own schedule, so a model created a moment ago can reach a node before the loader has seen it. Tessera then asks a loader that has not seen the model yet. The gate removes that race. It reads no weights: Tessera still fetches only the ranges it needs.
+
+Each node agent reads its loader's catalog through the local socket (`model-loader.sock` in the store directory, which the agent mounts) and writes `KindlingNode.status.catalog`:
+
+```yaml
+status:
+  catalog:
+    observedAt: "2026-12-12T10:00:00Z"
+    pins: ["0f3a9c2b7d41e865", ...]   # one hash per catalog entry, sorted
+```
+
+A hash covers name, revision and source, so the status carries no repository names or URLs. When the loader does not answer, `pins` is replaced by `error: loader_unreachable`.
+
+While a replica waits, it has `state: pending`, `reason: waiting_for_catalog`, and `catalogWait`, a list with `node`, `phase`, `reason`, `message` and, for a missing pin, `repo` and `revision`. The model gets the condition `CatalogReady` with the first reason and the message. Reasons by `phase`:
+
+| phase | reason | meaning |
+| --- | --- | --- |
+| `agent` | `report_missing` | the node agent has not reported a catalog (an agent older than the operator) |
+| `agent` | `report_stale` | the last report is older than 90 s |
+| `loader` | `loader_unreachable` | the agent cannot read the loader's socket |
+| `catalog` | `catalog_missing` | the loader does not list `repo@revision` yet |
+
+Waiting spends no restart attempt and creates no pod. A multi-node replica creates all its ranks in one pass or none. A running replica is never restarted by the gate: when a spec edit would restart it while a loader lags, it keeps serving with `catalogWait` and a message that starts with `update held`, and rolls once the loaders list the new pins.
+
+A Qwen3-TTS recipe must pin its tokenizer as `codec_path = "Qwen/Qwen3-TTS-Tokenizer-12Hz@<commit>"` under `[weights.extra]` or the selected `[profile.<name>.weights.extra]`. Without a `spec.profile`, the base and every profile are checked. A recipe that lacks it gets `missing_speech_codec`. Other recipes have no extra requirement.
+
 ## `KindlingWeights`
 
 For workloads the operator does not run (ComfyUI, hand-written Deployments, anything that waits on the loader), and to pre-seed weights before a model starts.

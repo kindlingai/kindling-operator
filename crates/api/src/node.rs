@@ -1,8 +1,22 @@
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::Condition;
+
+/// Hash that stands for one model-loader catalog entry in `status.catalog.pins`, so the report
+/// carries no repository names or source URLs. The node agent hashes what the loader's local
+/// `GET /catalog` lists; the operator hashes the entry it wrote. `kind` is the source type
+/// (`huggingface` or `http`) and `locator` its repo or URL. 16 hex characters.
+pub fn catalog_pin_hash(name: &str, revision: &str, kind: &str, locator: &str) -> String {
+    let mut h = Sha256::new();
+    for part in [name, revision, kind, locator] {
+        h.update(part.as_bytes());
+        h.update([0]);
+    }
+    hex::encode(&h.finalize()[..8])
+}
 
 /// One per joined Node, same name, created by the operator.
 #[derive(CustomResource, Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -28,8 +42,8 @@ impl Default for NodeSpec {
     }
 }
 
-/// Written by the operator and, for `inventory`, `live`, `net` and `encoder`, by the node
-/// agent (server-side apply, field managers `kindling-operator` and `kindling-node-agent`).
+/// Written by the operator and, for `inventory`, `live`, `net`, `encoder` and `catalog`, by the
+/// node agent (server-side apply, field managers `kindling-operator` and `kindling-node-agent`).
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
@@ -50,6 +64,9 @@ pub struct NodeStatus {
     pub net: Option<Net>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder: Option<Encoder>,
+    /// What the node's model-loader catalog names. Absent from agents that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<CatalogReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub components: Option<Components>,
     /// Sum of the budgets of replica ranks placed here.
@@ -141,6 +158,22 @@ pub struct Encoder {
     pub state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_seconds_total: Option<u64>,
+}
+
+/// The loader catalog as the node agent read it from the loader's local socket.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
+pub struct CatalogReport {
+    /// RFC 3339; when the agent last read the catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
+    /// Sorted `catalog_pin_hash` of every catalog entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<String>,
+    /// Set instead of `pins` when the catalog could not be read: `loader_unreachable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]

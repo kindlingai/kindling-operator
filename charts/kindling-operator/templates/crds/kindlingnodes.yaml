@@ -38,8 +38,8 @@ spec:
             type: object
           status:
             description: |-
-              Written by the operator and, for `inventory`, `live`, `net` and `encoder`, by the node
-              agent (server-side apply, field managers `kindling-operator` and `kindling-node-agent`).
+              Written by the operator and, for `inventory`, `live`, `net`, `encoder` and `catalog`, by the
+              node agent (server-side apply, field managers `kindling-operator` and `kindling-node-agent`).
             nullable: true
             properties:
               address:
@@ -52,6 +52,25 @@ spec:
                 minimum: 0.0
                 nullable: true
                 type: integer
+              catalog:
+                description: What the node's model-loader catalog names. Absent from agents that predate it.
+                nullable: true
+                properties:
+                  error:
+                    description: 'Set instead of `pins` when the catalog could not be read: `loader_unreachable`.'
+                    nullable: true
+                    type: string
+                  observedAt:
+                    description: RFC 3339; when the agent last read the catalog.
+                    nullable: true
+                    type: string
+                  pins:
+                    description: Sorted `catalog_pin_hash` of every catalog entry.
+                    items:
+                      type: string
+                    type: array
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
               components:
                 nullable: true
                 properties:

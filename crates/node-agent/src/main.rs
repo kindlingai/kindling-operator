@@ -1,6 +1,7 @@
 //! Per-node agent: probes the GPU, memory, disk and network and writes the results to
-//! `KindlingNode.status` (`inventory`, `live`, `net`, `encoder`) with server-side apply.
+//! `KindlingNode.status` (`inventory`, `live`, `net`, `encoder`, `catalog`) with server-side apply.
 
+mod catalog;
 mod donate;
 mod status;
 
@@ -72,6 +73,7 @@ async fn main() -> Result<()> {
     );
     let params = PatchParams::apply(FIELD_MANAGER).force();
 
+    let loader = catalog::client(Path::new(STORE))?;
     let version = tesserax_version().await;
     let mut sent = Sent::default();
     let mut inventory: Option<Value> = None;
@@ -117,6 +119,7 @@ async fn main() -> Result<()> {
             inventory,
             live,
             net: status::net(&kindling::net::to_net_inventory()),
+            catalog: catalog::pins(&loader).await,
             encoder: shared.encoder.lock().unwrap().clone(),
         };
         let now = Instant::now();
