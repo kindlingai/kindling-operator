@@ -380,6 +380,7 @@ struct Run<'a> {
     /// Weights the loaders must list before a replica starts (see `Run::gaps`).
     pins: Vec<Pin>,
     now: i64,
+    rollout_busy: bool,
 }
 
 #[derive(Default)]
@@ -546,6 +547,12 @@ impl Run<'_> {
     }
 }
 
+// Shared pod settings (engine, pull secrets) can change every model's hash at once.
+// Keep the slot across deletion and cold start, including an operator restart.
+fn updating(replicas: &[Value]) -> bool {
+    replicas.iter().any(|r| r["updating"] == true)
+}
+
 /// Mutable view of the restart budget: hash-driven restarts roll one replica at a time.
 struct Roll {
     busy_elsewhere: bool,
@@ -632,16 +639,21 @@ fn advance(
             .iter()
             .any(|o| o["index"] != i && BUSY.contains(&o["state"].as_str().unwrap_or_default()));
         let mut roll = Roll {
-            busy_elsewhere,
+            busy_elsewhere: busy_elsewhere || (run.rollout_busy && r["updating"] != true),
             rolled,
         };
         let mine: Vec<&Value> = pods
             .iter()
             .filter(|p| label(p, mp::LABEL_REPLICA) == Some(&i.to_string()))
             .collect();
-        let r = replica(
+        let mut r = replica(
             run, i, r, &mine, obs, ports, &mut roll, &mut out, ranks, start_seq,
         );
+        if roll.rolled && !rolled {
+            put(&mut r, "updating", json!(true));
+        } else if r["state"] == "running" || array(&r["ranks"]).is_empty() {
+            del(&mut r, &["updating"]);
+        }
         rolled = roll.rolled;
         out.replicas.push(r);
     }
@@ -1299,6 +1311,9 @@ pub async fn reconcile(
     );
 
     let mut first_err = None;
+    let mut rollout_busy = models
+        .iter()
+        .any(|m| updating(array(&m["status"]["replicas"])));
     for (k, model) in models.iter_mut().enumerate() {
         let generation = model
             .pointer("/metadata/generation")
@@ -1316,6 +1331,7 @@ pub async fn reconcile(
             }
             _ => None,
         };
+        let mut actions = None;
         let status = match (&checks[k], conflicted.contains(&k), &stored) {
             _ if model["catalogConflict"] == true => rejected(
                 model,
@@ -1350,16 +1366,13 @@ pub async fn reconcile(
                     recipe_hash: hash(&model["spec"]["recipe"]["toml"]),
                     pins: catalog::pins(model, recipe.pinned_repos.clone()),
                     now,
+                    rollout_busy,
                 };
                 match apply_model(ctx, &run, &mine, &mut ports).await {
                     Ok((replicas, out)) => {
-                        // Deletions first: a pod being replaced must be gone before its successor is applied.
-                        let status =
-                            finished(model, replicas, spec_u32(model, "ranks", 1), generation);
-                        if let Err(e) = execute(ctx, model, out).await {
-                            first_err.get_or_insert(e);
-                        }
-                        status
+                        rollout_busy |= updating(&replicas);
+                        actions = Some(out);
+                        finished(model, replicas, spec_u32(model, "ranks", 1), generation)
                     }
                     Err(e) => {
                         first_err.get_or_insert(e);
@@ -1368,7 +1381,14 @@ pub async fn reconcile(
                 }
             }
         };
+        // Persist the slot before deleting a pod, or a restart could roll a second service.
         if let Err(e) = ctx.status(model, status.clone()).await {
+            first_err.get_or_insert(e);
+            continue;
+        }
+        if let Some(out) = actions
+            && let Err(e) = execute(ctx, model, out).await
+        {
             first_err.get_or_insert(e);
         }
         model["status"] = status;
@@ -1446,6 +1466,7 @@ mod tests {
             recipe_hash: hash(&m["spec"]["recipe"]["toml"]),
             pins: vec![],
             now,
+            rollout_busy: false,
         }
     }
 
@@ -1819,6 +1840,47 @@ mod tests {
                 .iter()
                 .all(|(p, _)| p != "demo-0-0")
         );
+    }
+
+    #[test]
+    fn shared_update_waits_for_the_first_model_to_serve_again() {
+        let (c, ns) = (cluster(), nodes());
+        let mut next = c.clone();
+        next["spec"]["imagePullSecrets"] = json!([{"name":"registry"}]);
+        let mut a = model(json!({}));
+        let mut b = a.clone();
+        b["metadata"]["name"] = json!("second");
+        let pod = |m: &Value, cluster: &Value, ready| {
+            live(
+                &run(m, cluster, &ns, NOW),
+                0,
+                0,
+                1,
+                0,
+                0,
+                "Running",
+                ready,
+                700,
+            )
+        };
+        let old_b = [pod(&b, &c, true)];
+        let roll_b = |busy| {
+            let mut r = run(&b, &next, &ns, NOW);
+            r.rollout_busy = busy;
+            adv(&r, &old_b, &HashMap::new()).delete
+        };
+        for pods in [vec![pod(&a, &c, true)], vec![], vec![pod(&a, &next, false)]] {
+            let mut r = run(&a, &next, &ns, NOW);
+            r.rollout_busy = updating(array(&a["status"]["replicas"]));
+            let out = adv(&r, &pods, &HashMap::new());
+            assert!(updating(&out.replicas));
+            assert!(roll_b(updating(&out.replicas)).is_empty());
+            a["status"]["replicas"] = Value::Array(out.replicas);
+        }
+        let mut r = run(&a, &next, &ns, NOW);
+        r.rollout_busy = true;
+        let out = adv(&r, &[pod(&a, &next, true)], &HashMap::new());
+        assert_eq!(roll_b(updating(&out.replicas)).len(), 1);
     }
 
     fn pin(repo: &str) -> Pin {
