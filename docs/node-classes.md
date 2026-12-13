@@ -1,6 +1,28 @@
 # Node classes and GPU access
 
-A node class tells the operator which Nodes join and how their hardware is reached. Classes are evaluated in order and the first selector that matches wins; a Node matching none does not join (no agent, no loader, no mentat). An empty selector matches every Node. Per class the operator renders one DaemonSet each for the node agent, model-loader and mentat (`kindling-node-agent-<class>`, `kindling-model-loader-<class>`, `kindling-mentat-<class>`) and one `KindlingNode` per matching Node. The operator labels each joined Node `kindlingai.dev/node-class=<class>` (and removes the label when the Node stops matching); the DaemonSets select on it.
+## Hardware discovery
+
+Start with `kubectl get kindlingcluster default -o yaml`. `status.discoveredNodes` shows detected GPU workers and why they joined or stayed out. Discovery reads Kubernetes labels, device resources and RuntimeClasses. It does not install a probe on unselected workers or send their inventory to the portal.
+
+```yaml
+cluster:
+  discovery:
+    inferenceSelector: {matchLabels: {kindlingai.dev/inference: "true"}}
+    donationSelector: {matchLabels: {kindlingai.dev/donation: "true"}}
+    excludeSelector: {matchLabels: {kindlingai.dev/exclude: "true"}}
+    profiles:
+      amd-strix-halo:
+        gpu: {resourceName: squat.ai/amdgpu, supplementalGroups: [44]}
+        diskBudget: "65%"
+```
+
+Use nonempty Kubernetes label selectors. Only matching GPU workers join automatically. Donation on those workers also requires a matching donation selector and a separate grant. Exclusion wins even over manual classes. Removing consent stops affected replicas, including all ranks of a distributed replica. Set `enabled: false` to use manual classes alone.
+
+The profiles are `nvidia`, `dgx-spark`, `amd` and `amd-strix-halo`. Override only differences: `name`, `gpu.resourceName`, `gpu.runtimeClassName`, `gpu.supplementalGroups`, `rdma.resourceName`, `storeHostPath`, `diskBudget`, `minFree` or `mentatAnnounceIfaces`. Use `discovery.storeHostPath` to keep an existing shared path convention across profiles. Automatic classes use device resources, not privileged host access for missing GPU or RDMA resources. For special runtime requirements or a control-plane GPU, configure a manual class.
+
+## Manual classes
+
+The first matching manual class wins over any automatic profile. An empty manual selector matches every Node. Per class the operator renders one DaemonSet each for the node agent, model-loader and mentat (`kindling-node-agent-<class>`, `kindling-model-loader-<class>`, `kindling-mentat-<class>`) and one `KindlingNode` per matching Node. The operator labels each joined Node `kindlingai.dev/node-class=<class>` (and removes the label when the Node stops matching); the DaemonSets select on it.
 
 ```yaml
 cluster:
@@ -27,7 +49,7 @@ cluster:
 | `selector` | Standard `LabelSelector` over Node labels. |
 | `tolerations` | Added to every pod of the class: agent, loader, mentat, models. |
 | `gpu` | How pods reach the GPU, below. |
-| `rdma.resourceName` | Device-plugin resource that multi-box rank pods request (for example `rdma/spark_roce`). Empty: rank pods run privileged with hostPath `/dev/infiniband`. |
+| `rdma.resourceName` | Device-plugin resource that multi-box rank pods request (for example `rdma/spark_roce`). Empty on a manual class: rank pods run privileged with hostPath `/dev`. |
 | `storeHostPath` | model-loader store on the node (default `/var/lib/model-loader`). Model pods mount it read-write because the loader's socket lives there. Keep it unchanged when migrating so nothing is downloaded again. |
 | `stateHostPath` | Operator state: the kernel cache (`<path>/cache`) that survives pod restarts. |
 | `diskBudget` | Local cache limit, for example `500G` or `70%` (default). `""` disables it. |

@@ -12,13 +12,15 @@ The operator sets `pod-security.kubernetes.io/enforce: privileged` on the releas
 | model-loader | root user, hostPath store | Writes model files; owned by root on the node. |
 | mentat | `hostNetwork` (ports 6379 and 6380 on the node) | Mesh for multi-box runs and RDMA island probing. |
 | Model pods | unprivileged with a device-plugin GPU (`gpu.access: Resource`). `Runtime` access without a `runtimeClassName` is privileged with hostPath `/dev`; `compactMemory` adds a privileged init container | GPU access without a plugin. |
-| Multi-box rank pods | `hostNetwork`, `IPC_LOCK`; privileged with `/dev/infiniband` when the class has no `rdma.resourceName` | RDMA. |
+| Multi-box rank pods | `hostNetwork`, `IPC_LOCK`; only manual classes without `rdma.resourceName` use privileged access to `/dev` | RDMA. |
 
 Prefer `Resource` access plus a device plugin: model pods then need no privilege at all. The operator Deployment itself runs as non-root with a read-only root filesystem and all capabilities dropped.
 
 ## What the operator can do
 
-The operator ServiceAccount can, cluster-wide: get, list and watch Nodes and Pods, patch Nodes (it only sets the label `kindlingai.dev/node-class`), patch the release namespace, and do anything with the four `kindlingai.dev` CRDs. In the release namespace only: full access to Pods, Services, ConfigMaps, Secrets, DaemonSets and Deployments. Anyone who can create a `KindlingModel` or `KindlingWeights` there can therefore run a privileged-namespace pod (through `extraArgs`, `env` and `image`) and read the cluster's weights. Restrict create access to these kinds with RBAC as you would for Pods in the namespace.
+The operator ServiceAccount can, cluster-wide: list RuntimeClasses, get, list and watch Nodes and Pods, patch Nodes (it only sets the label `kindlingai.dev/node-class`), patch the release namespace, and do anything with the four `kindlingai.dev` CRDs. In the release namespace only: full access to Pods, Services, ConfigMaps, Secrets, DaemonSets and Deployments. Anyone who can create a `KindlingModel` or `KindlingWeights` there can therefore run a privileged-namespace pod (through `extraArgs`, `env` and `image`) and read the cluster's weights. Restrict create access to these kinds with RBAC as you would for Pods in the namespace.
+
+Control who can set the labels used for enrollment. On shared clusters use NodeRestriction with administrator-only labels such as `example.org.node-restriction.kubernetes.io/inference`. A worker that can label itself could otherwise opt in to running workloads.
 
 The operator can get and create PersistentVolumeClaims in the release namespace, not patch or delete them. Only the cluster administrator can bind model data to an existing claim. Give each deployment a dedicated claim. Any model running in that deployment can read and write its files.
 

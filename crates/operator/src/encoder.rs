@@ -146,6 +146,10 @@ fn plan(spec: &Value, nodes: &[Value], desired: &Value) -> Plan {
     }
     let mut plan = Plan::default();
     for (node, (kind, per, contribution)) in asks {
+        // Donation consent is the node owner's: no portal grant overrides an explicit `false`.
+        if spec["_donationAllowed"][&node] == false {
+            continue;
+        }
         let Some(n) = nodes.iter().find(|n| name(n) == node) else {
             continue;
         };
@@ -1032,6 +1036,33 @@ mod tests {
             (Kind::Contribution, false, "reg/exlr8enc:abc123")
         );
         assert!(!p.wants.contains_key("x"), "unjoined nodes are ignored");
+    }
+
+    #[test]
+    fn donation_consent_overrules_every_portal_grant() {
+        let mut spec = cluster()["spec"].clone();
+        spec["_donationAllowed"] = json!({"a": false, "b": true, "r": false});
+        let mut ns = nodes();
+        ns.push(node("m2", "metal"));
+        let mut d = desired();
+        d["donate"]["nodes"]["m2"] = json!({});
+        let p = plan(&spec, &ns, &d);
+        // `a` is named by contribution c1 and donate; `r` by donate; neither runs anything,
+        // not even as unsupported or undecided. The contribution still reaches its other node.
+        for gone in ["a", "r"] {
+            assert!(!p.wants.contains_key(gone));
+            assert!(!p.unsupported.contains_key(gone) && !p.undecided.contains(gone));
+        }
+        assert_eq!(p.wants["b"].kind, Kind::Donate);
+        assert_eq!(p.wants["c"].id.as_deref(), Some("c2"));
+        assert!(
+            p.unsupported.contains_key("m2"),
+            "absent entries keep the legacy behaviour"
+        );
+        // a second contribution naming the node does not take it over either
+        spec["_donationAllowed"] = json!({"a": false});
+        d["contributions"][0]["nodes"] = json!(["x"]);
+        assert!(!plan(&spec, &ns, &d).wants.contains_key("a"));
     }
 
     #[test]

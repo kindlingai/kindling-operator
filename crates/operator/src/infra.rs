@@ -9,6 +9,9 @@
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+mod seed;
+pub use seed::prefer_seed;
+
 pub const NODE_CLASS_LABEL: &str = "kindlingai.dev/node-class";
 pub const TEMPLATE_HASH: &str = "kindlingai.dev/template-hash";
 pub const LOADER_NAME: &str = "kindling-model-loader";

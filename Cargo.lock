@@ -1554,6 +1554,7 @@ dependencies = [
  "kindling",
  "kindling-api",
  "kube",
+ "nix",
  "reqwest",
  "serde_json",
  "tokio",

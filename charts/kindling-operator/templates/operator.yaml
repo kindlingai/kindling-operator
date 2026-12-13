@@ -20,6 +20,9 @@ rules:
   - apiGroups: [""]
     resources: [nodes]
     verbs: [get, list, watch, patch]
+  - apiGroups: [node.k8s.io]
+    resources: [runtimeclasses]
+    verbs: [list]
   # blockOwnerDeletion on KindlingNode -> Node ownerReferences
   - apiGroups: [""]
     resources: [nodes/finalizers]

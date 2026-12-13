@@ -58,6 +58,8 @@ Gated Hugging Face repos need `cluster.modelStore.hfTokenSecretRef`. Mount-time 
 
 ## Shared NAS seed store
 
+By default the scheduler prefers joined nodes with a fast default route. RDMA link speed and count break ties. This is a preference, not a requirement. If the NAS uses a different network, set `modelStore.seed.rootAffinity` to choose the root's placement instead.
+
 Without a seed, every node pulls from the origin (or from peers that already hold a segment). With one, the bytes cross the WAN once and every node reads them from the NAS:
 
 ```

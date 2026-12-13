@@ -186,6 +186,16 @@ spec:
                   backend:
                     nullable: true
                     type: string
+                  backendDetected:
+                    description: |-
+                      Backend the agent's own `/dev` and `/sys` show; differs from `backend` when the GPU
+                      runtime is not wired into the pod.
+                    nullable: true
+                    type: string
+                  backendSupported:
+                    description: Whether `backend` is one the engine can run.
+                    nullable: true
+                    type: boolean
                   device:
                     nullable: true
                     type: string
@@ -197,6 +207,24 @@ spec:
                     minimum: 0.0
                     nullable: true
                     type: integer
+                  disk:
+                    description: The model store's filesystem.
+                    nullable: true
+                    properties:
+                      fsType:
+                        description: For example `xfs`; absent when the mount table does not say.
+                        nullable: true
+                        type: string
+                      path:
+                        default: ''
+                        type: string
+                      totalBytes:
+                        default: 0
+                        format: uint64
+                        minimum: 0.0
+                        type: integer
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
                   driver:
                     nullable: true
                     type: string
@@ -206,6 +234,10 @@ spec:
                     nullable: true
                     type: integer
                   hostname:
+                    nullable: true
+                    type: string
+                  memoryTopology:
+                    description: '`unified` (GPU and CPU share one memory pool), `discrete` or `none` (no device memory).'
                     nullable: true
                     type: string
                   os:
@@ -271,11 +303,56 @@ spec:
                           items:
                             type: string
                           type: array
+                        speedMbps:
+                          description: Link speed from sysfs; absent for virtual or down links.
+                          format: uint64
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
                       type: object
                       x-kubernetes-preserve-unknown-fields: true
                     type: array
                   memlockUnlimited:
                     default: false
+                    type: boolean
+                  rdmaDevices:
+                    description: Every RDMA device the agent sees, including ones no interface claims.
+                    items:
+                      properties:
+                        name:
+                          default: ''
+                          type: string
+                        ports:
+                          default: []
+                          items:
+                            properties:
+                              linkLayer:
+                                description: '`Ethernet` (RoCE) or `InfiniBand`.'
+                                nullable: true
+                                type: string
+                              port:
+                                default: 0
+                                format: uint32
+                                minimum: 0.0
+                                type: integer
+                              rateMbps:
+                                format: uint64
+                                minimum: 0.0
+                                nullable: true
+                                type: integer
+                              state:
+                                description: 'Kernel port state: `ACTIVE`, `DOWN`, `INIT`, ...'
+                                nullable: true
+                                type: string
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                          type: array
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                    type: array
+                  rdmaUverbs:
+                    default: false
+                    description: '`/dev/infiniband/uverbs*` is visible, so RDMA can be opened from a pod.'
                     type: boolean
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
