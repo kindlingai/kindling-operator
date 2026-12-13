@@ -16,7 +16,14 @@
     },
     "clusterDomain": {"type": "string", "minLength": 1},
     "crds": {"type": "object", "properties": {"install": {"type": "boolean"}}},
-    "applyJob": {"type": "object", "required": ["image"], "properties": {"image": {"type": "string", "minLength": 1}}},
+    "applyJob": {
+      "type": "object",
+      "required": ["image"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "image": {"type": "string", "minLength": 1}
+      }
+    },
     "cluster": {
       "type": "object",
       "properties": {

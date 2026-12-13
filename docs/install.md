@@ -60,6 +60,19 @@ spec:
 
 The operator creates Service `embeddings` on port 8080. `kubectl get kindlingmodel embeddings -o yaml` shows each replica's state (`fetching`, `loading`, `running`, ...).
 
+## Argo CD
+
+Set this in the chart values so Argo CD tracks `KindlingCluster/default` and follows its owner references to the mentat, model-loader and encoder workloads:
+
+```yaml
+applyJob:
+  enabled: false
+```
+
+Allow `kindlingai.dev/KindlingCluster` in the AppProject's `clusterResourceWhitelist`. Sync the CRDs with the chart or install them first. Argo CD applies the cluster manifest directly, without a bootstrap Job. Plain `helm install` needs the default Job unless the CRDs already exist.
+
+For an existing Argo CD install, keep the same release name, namespace and cluster values and sync in place. Do not use Force or Replace. Verify the UID with `kubectl get kindlingcluster default -o jsonpath='{.metadata.uid}'` before and after. The cluster is protected from pruning and application deletion because deleting it removes the workloads it owns. `cluster.create: false` still omits the cluster in either mode.
+
 ## Portal
 
 1. Open [Kubernetes](https://app.kindlingai.dev/kubernetes), choose **Connect a cluster**, name it and select **Get setup token**. Copy the token now. You won't see it again.

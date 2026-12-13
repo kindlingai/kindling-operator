@@ -32,6 +32,8 @@ cluster:
 
 Then `kubectl get kindlingnodes`. The full walkthrough, with the portal mode, is in [docs/install.md](docs/install.md).
 
+For [Argo CD](docs/install.md#argo-cd), set `applyJob.enabled: false` so the application tree shows the cluster and its workloads.
+
 ## Documentation
 
 | Doc | Content |

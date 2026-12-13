@@ -26,7 +26,7 @@ Control who can set the labels used for enrollment. On shared clusters use NodeR
 
 The operator can get and create PersistentVolumeClaims in the release namespace, not patch or delete them. Only the cluster administrator can bind model data to an existing claim. Give each deployment a dedicated claim. Any model running in that deployment can read and write its files.
 
-The operator never creates RBAC. The node agent can only get, list, watch `kindlingnodes` and patch their status. The gateway (0.2.0) can only read `kindlingmodels` and two named Secrets. The `KindlingCluster` is applied by a Job that runs `kubectl` as the operator ServiceAccount; it carries no extra permissions.
+The operator never creates RBAC. The node agent can only get, list, watch `kindlingnodes` and patch their status. The gateway (0.2.0) can only read `kindlingmodels` and two named Secrets. By default a Job applies `KindlingCluster` using the operator ServiceAccount, with no extra permissions. With `applyJob.enabled: false`, the installer needs permission to apply the cluster-scoped `KindlingCluster` directly.
 
 ## Network exposure
 

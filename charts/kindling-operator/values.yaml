@@ -30,6 +30,9 @@ crds:
 # hook). It runs `kubectl apply` as the operator ServiceAccount; the image's entrypoint must
 # be kubectl.
 applyJob:
+  # Set false for Argo CD to track KindlingCluster/default and its workloads directly.
+  # Plain Helm needs the Job on first install unless the CRDs already exist.
+  enabled: true
   image: registry.k8s.io/kubectl:v1.34.9
 
 # The KindlingCluster named `default`: every key except `create` is a spec field.
