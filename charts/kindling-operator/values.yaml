@@ -61,7 +61,7 @@ cluster:
   #   selector: {matchLabels: {node.kubernetes.io/instance-type: dgx-spark}}
   #   tolerations: [{key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}]
   #   gpu:
-  #     access: Resource              # Resource | Runtime
+  #     access: Resource              # Resource | Runtime | None
   #     resourceName: nvidia.com/gpu
   #     runtimeClassName: ""
   #     supplementalGroups: []        # e.g. [44] for /dev/kfd

@@ -33,6 +33,7 @@ struct Node {
     device: String,
     backend: String,
     arch: String,
+    host_arch: String,
     /// `Some(network)` when the node has an RDMA interface; the network of its first address.
     rdma_net: Option<String>,
     /// Extended resource whose slots limit pods on this node (`Resource` GPU access only).
@@ -120,6 +121,7 @@ impl Node {
             device: inv["device"].as_str().unwrap_or_default().to_lowercase(),
             backend,
             arch: inv["deviceArch"].as_str().unwrap_or_default().to_string(),
+            host_arch: inv["arch"].as_str().unwrap_or_default().to_string(),
             rdma_net,
             resource,
             slots,
@@ -132,6 +134,16 @@ impl Node {
 
     fn free_now(&self) -> Option<u64> {
         self.free.map(|f| f.saturating_sub(self.fresh))
+    }
+}
+
+fn canonical_cpu_arch(arch: &str) -> &str {
+    if arch.eq_ignore_ascii_case("arm64") {
+        "aarch64"
+    } else if arch.eq_ignore_ascii_case("x86-64") || arch.eq_ignore_ascii_case("amd64") {
+        "x86_64"
+    } else {
+        arch
     }
 }
 
@@ -205,9 +217,15 @@ impl Req {
                 case_sensitive: false,
                 ..Default::default()
             };
-            match glob::Pattern::new(text("arch_match")) {
-                Ok(p) if p.matches_with(&n.arch, opts) => {}
-                _ => return false,
+            let want = text("arch_match");
+            let matches_device =
+                glob::Pattern::new(want).is_ok_and(|p| p.matches_with(&n.arch, opts));
+            let matches_host = n.backend == "host"
+                && !n.host_arch.is_empty()
+                && glob::Pattern::new(canonical_cpu_arch(want))
+                    .is_ok_and(|p| p.matches_with(canonical_cpu_arch(&n.host_arch), opts));
+            if !matches_device && !matches_host {
+                return false;
             }
         }
         let Some(total) = n.total else { return false };
@@ -1197,5 +1215,69 @@ mod tests {
         let mut ms = vec![tight];
         place(&cluster, &mut single, &mut ms, &[], &[], 1_000);
         assert_eq!(node_of(&ms[0], 0, 0), None);
+    }
+
+    #[test]
+    fn cpu_host_arch_match_scopes_x86_64_and_arm64_without_matching_gpu() {
+        let cluster = json!({"spec": {
+            "engine": {"image": "ghcr.io/kindlingai/tessera:0.8.0"},
+            "nodeClasses": [
+                {"name": "cpu", "gpu": {"access": "None"}},
+                {"name": "spark", "gpu": {"access": "Runtime"}}
+            ],
+        }});
+        let cpu_node = |n: &str, arch: &str, addr: &str| {
+            json!({
+                "metadata": {"name": n},
+                "spec": {"schedulable": true},
+                "status": {
+                    "nodeClass": "cpu",
+                    "address": addr,
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                    "inventory": {
+                        "backend": "host",
+                        "arch": arch,
+                        "device": "CPU",
+                        "deviceArch": "cpu",
+                        "sharesHostMemory": true,
+                        "deviceMemoryBytes": 32 * GIB,
+                        "hostMemoryBytes": 32 * GIB,
+                    },
+                    "live": {
+                        "deviceFreeBytes": 24 * GIB,
+                        "hostAvailableBytes": 24 * GIB,
+                    },
+                }
+            })
+        };
+        let mut gpu = node("gpu-arm", 100, "10.0.0.1");
+        gpu["status"]["inventory"]["arch"] = json!("aarch64");
+        let x86 = cpu_node("cpu-x86", "x86_64", "10.0.0.2");
+        let arm = cpu_node("cpu-arm", "aarch64", "10.0.0.3");
+
+        let mut m_x86 = model("yolo-x86", 2, 1);
+        m_x86["metadata"]["annotations"] =
+            json!({MATCH: r#"{"backend":"host","arch_match":"x86_64"}"#});
+        let mut m_arm = model("yolo-arm", 2, 1);
+        m_arm["metadata"]["annotations"] =
+            json!({MATCH: r#"{"backend":"host","arch_match":"arm64"}"#});
+        let mut m_arm_canon = model("yolo-aarch64", 2, 1);
+        m_arm_canon["metadata"]["annotations"] =
+            json!({MATCH: r#"{"backend":"host","arch_match":"aarch64"}"#});
+        let mut m_gpu_wrong_arch = model("gpu-bad-arch", 2, 1);
+        m_gpu_wrong_arch["metadata"]["annotations"] =
+            json!({MATCH: r#"{"backend":"cuda","arch_match":"aarch64"}"#});
+
+        let mut nodes = vec![gpu, x86, arm];
+        let mut models = vec![m_x86, m_arm, m_arm_canon, m_gpu_wrong_arch];
+        place(&cluster, &mut nodes, &mut models, &[], &[], 1_000);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("cpu-x86"));
+        assert_eq!(node_of(&models[1], 0, 0).as_deref(), Some("cpu-arm"));
+        assert_eq!(node_of(&models[2], 0, 0).as_deref(), Some("cpu-arm"));
+        assert_eq!(
+            node_of(&models[3], 0, 0),
+            None,
+            "GPU nodes must not fall back to host ISA arch"
+        );
     }
 }
