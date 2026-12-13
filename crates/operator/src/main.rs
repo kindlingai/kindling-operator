@@ -2,6 +2,7 @@ mod catalog;
 mod discovery;
 mod encoder;
 mod gateway;
+mod handoff;
 mod infra;
 mod kubernetes;
 mod model_pod;
@@ -27,6 +28,7 @@ async fn infrastructure(
     ctx: &Context,
     cluster: &Value,
     nodes: &mut [Value],
+    kube_nodes: &[Value],
     pods: &[Value],
     desired: &Value,
 ) -> Result<()> {
@@ -48,7 +50,7 @@ async fn infrastructure(
         let secret = hex::encode(rand::random::<[u8; 32]>());
         ctx.apply(cluster,json!({"kind":"Secret","metadata":{"name":infra::MENTAT_SECRET},"data":{"secret":STANDARD.encode(secret)}})).await?;
     }
-    let mut rendered = infra::render(spec, &ctx.ns, &peers);
+    let mut rendered = infra::render(spec, &ctx.ns, &peers, nodes);
     // Mentat reads its key at startup. Roll one peer at a time when linking an offline mesh.
     if spec["mentat"]["secretRef"].is_null() && desired["mentat_secret"].is_string() {
         for obj in &mut rendered {
@@ -64,18 +66,25 @@ async fn infrastructure(
         keep.insert(name(obj));
         ctx.apply(cluster, obj.clone()).await?;
     }
-    for kind in ["DaemonSet", "Deployment", "ConfigMap"] {
+    let moving = handoff::reconcile(ctx, cluster, &rendered, nodes, kube_nodes, pods).await?;
+    for kind in ["Deployment", "ConfigMap"] {
         for obj in ctx.list(kind).await? {
             let id = name(&obj);
             if owned(&obj, cluster)
                 && !keep.contains(id)
-                && (kind == "DaemonSet" || id == infra::ROOT_NAME || id == infra::ROOT_SELECTION)
+                && matches!(
+                    id,
+                    infra::ROOT_NAME | infra::ROOT_SELECTION | infra::MENTAT_IFACES_CONFIGMAP
+                )
             {
                 ctx.delete(kind, id, false).await?;
             }
         }
     }
-    nodes::roll(ctx, &rendered, pods, nodes).await
+    if !moving {
+        nodes::roll(ctx, &rendered, pods, nodes).await?;
+    }
+    Ok(())
 }
 
 async fn reconcile(
@@ -157,7 +166,7 @@ async fn reconcile(
         &reports.loaders,
     )
     .await?;
-    infrastructure(ctx, cluster, &mut nodes, &pods, desired).await?;
+    infrastructure(ctx, cluster, &mut nodes, &kube_nodes, &pods, desired).await?;
     gateway::reconcile(ctx, cluster, desired).await?;
     encoder::reconcile(ctx, cluster, &mut nodes, &models, &pods, portal).await?;
     models.sort_by_key(|m| {
