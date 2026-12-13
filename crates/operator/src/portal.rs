@@ -335,6 +335,10 @@ impl Portal {
             "applied_generation": self.applied,
             "hf_token_set": hf_token_set(ctx, cluster).await,
             "cache_control": true,
+            "execution_control": {
+                "allow_portal_compaction": cluster["spec"]["engine"]["allowPortalCompaction"] == true,
+                "allow_reservation_only": cluster["spec"]["engine"]["allowReservationOnly"] == true,
+            },
             "nodes": nodes_report(nodes, Utc::now()),
             "replicas": replicas_report(cluster, models, &self.desired),
             "buckets": serde_json::to_value(buckets.as_deref().unwrap_or_default())?,
@@ -812,6 +816,78 @@ fn valid_name(n: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+const EXECUTION_KEYS: [&str; 7] = [
+    "guided",
+    "default_thinking_budget",
+    "compact_memory",
+    "memory_policy",
+    "node_class",
+    "realtime",
+    "mentat_shape",
+];
+
+/// Writes the deployment's `execution` object into the model spec. Absent keys and nulls mean
+/// the default, so only non-default values are written. Unknown keys are rejected: there is no
+/// free-form argument passthrough. Which workloads and chart policies allow an option is
+/// decided by the model validation.
+fn execution(d: &Value, spec: &mut Value) -> Result<(), String> {
+    let e = &d["execution"];
+    if e.is_null() {
+        return Ok(());
+    }
+    let Some(obj) = e.as_object() else {
+        return Err("execution must be an object".into());
+    };
+    if let Some(k) = obj.keys().find(|k| !EXECUTION_KEYS.contains(&k.as_str())) {
+        return Err(format!("execution has an unsupported key `{k}`"));
+    }
+    for (key, to) in [
+        ("guided", "guided"),
+        ("compact_memory", "compactMemory"),
+        ("realtime", "realtime"),
+    ] {
+        match &e[key] {
+            Value::Null => {}
+            Value::Bool(on) => {
+                if *on {
+                    spec[to] = json!(true);
+                }
+            }
+            _ => return Err(format!("execution.{key} must be a boolean")),
+        }
+    }
+    match &e["default_thinking_budget"] {
+        Value::Null => {}
+        v => match v.as_u64().filter(|b| (1..=i32::MAX as u64).contains(b)) {
+            Some(b) => spec["defaultThinkingBudget"] = json!(b),
+            None => {
+                return Err(
+                    "execution.default_thinking_budget must be an integer 1..=2147483647".into(),
+                );
+            }
+        },
+    }
+    match e["memory_policy"].as_str() {
+        None if e["memory_policy"].is_null() => {}
+        Some("enforced") => {}
+        Some("reservation") => spec["memoryPolicy"] = json!("Reservation"),
+        _ => return Err("execution.memory_policy must be `enforced` or `reservation`".into()),
+    }
+    match e["mentat_shape"].as_str() {
+        None if e["mentat_shape"].is_null() => {}
+        Some("mesh") => {}
+        Some("ring") => spec["mentatShape"] = json!("ring"),
+        _ => return Err("execution.mentat_shape must be `mesh` or `ring`".into()),
+    }
+    match &e["node_class"] {
+        Value::Null => {}
+        Value::String(c) if c.is_empty() => {}
+        Value::String(c) => spec["placement"]["nodeClass"] = json!(c),
+        _ => return Err("execution.node_class must be a string".into()),
+    }
+    Ok(())
+}
+
 /// The `KindlingModel` for one desired deployment.
 fn render(d: &Value) -> Result<Value, String> {
     let id = d["deployment_id"].as_str().filter(|i| !i.is_empty());
@@ -851,6 +927,7 @@ fn render(d: &Value) -> Result<Value, String> {
     if let Some(p) = d["profile"].as_str().filter(|p| !p.is_empty()) {
         spec["profile"] = json!(p);
     }
+    execution(d, &mut spec)?;
     if let Some(n) = k["served_model_name"].as_str().filter(|n| !n.is_empty()) {
         spec["servedModelName"] = json!(n);
     }
@@ -901,6 +978,21 @@ fn without_nulls(v: &Value) -> Value {
     )
 }
 
+/// The execution options of a model spec with defaults filled in, so an absent key, a null and
+/// the default value compare equal.
+fn execution_view(spec: &Value) -> Value {
+    let on = |k: &str| spec[k].as_bool().unwrap_or(false);
+    json!({
+        "guided": on("guided"),
+        "compactMemory": on("compactMemory"),
+        "realtime": on("realtime"),
+        "defaultThinkingBudget": spec["defaultThinkingBudget"],
+        "memoryPolicy": spec["memoryPolicy"].as_str().unwrap_or("Enforced"),
+        "mentatShape": spec["mentatShape"].as_str().filter(|s| !s.is_empty()).unwrap_or("mesh"),
+        "nodeClass": blank(&spec["placement"]["nodeClass"]),
+    })
+}
+
 /// Whether `live` (as the operator reads it, defaults filled in) departs from what `want` renders.
 fn differs(live: &Value, want: &Value) -> bool {
     let (ls, ws) = (&live["spec"], &want["spec"]);
@@ -918,6 +1010,7 @@ fn differs(live: &Value, want: &Value) -> bool {
     spec_keys.iter().any(|k| blank(&ls[k]) != blank(&ws[k]))
         || without_nulls(&ls["knobs"]) != without_nulls(&ws["knobs"])
         || ls["placement"]["mode"] != ws["placement"]["mode"]
+        || execution_view(ls) != execution_view(ws)
         || [LABEL_OWNER, LABEL_DEPLOYMENT_ID]
             .iter()
             .any(|k| label(live, k) != label(want, k))
@@ -1227,6 +1320,95 @@ mod tests {
         moved["spec"]["knobs"]["defaultReasoningEffort"] = json!("low");
         assert!(differs(&moved, &with));
         assert!(!differs(&with, &with.clone()));
+    }
+
+    #[test]
+    fn execution_is_rendered_normalized_and_tracked_as_drift() {
+        let mut d = deployment("d1", "qwen");
+        let legacy = render(&d).unwrap();
+        // A missing execution and an empty or all-default one render the same spec.
+        for e in [
+            json!({}),
+            json!({"guided": false, "memory_policy": "enforced", "mentat_shape": "mesh",
+                "node_class": "", "compact_memory": null, "realtime": false}),
+        ] {
+            d["execution"] = e;
+            assert_eq!(render(&d).unwrap(), legacy);
+        }
+
+        d["execution"] = json!({"guided": true, "default_thinking_budget": 4096,
+            "compact_memory": true, "memory_policy": "reservation", "node_class": "dgx",
+            "realtime": true, "mentat_shape": "ring"});
+        let with = render(&d).unwrap();
+        let spec = &with["spec"];
+        assert_eq!(spec["guided"], true);
+        assert_eq!(spec["defaultThinkingBudget"], 4096);
+        assert_eq!(spec["compactMemory"], true);
+        assert_eq!(spec["memoryPolicy"], "Reservation");
+        assert_eq!(
+            spec["placement"],
+            json!({"mode": "Auto", "nodeClass": "dgx"})
+        );
+        assert_eq!(
+            (spec["realtime"].as_bool(), spec["mentatShape"].as_str()),
+            (Some(true), Some("ring"))
+        );
+
+        // Defaults filled in by the API never count as drift on an unchanged model.
+        let mut live = legacy.clone();
+        live["spec"]["guided"] = json!(false);
+        live["spec"]["memoryPolicy"] = json!("Enforced");
+        live["spec"]["mentatShape"] = json!("mesh");
+        live["spec"]["defaultThinkingBudget"] = json!(null);
+        live["spec"]["placement"] = json!({"mode": "Auto", "nodes": [], "nodeClass": null});
+        assert!(!differs(&live, &legacy));
+        // Added, changed and removed execution options all apply, whole-object.
+        assert!(differs(&live, &with) && differs(&with, &legacy));
+        for (k, v) in [
+            ("guided", json!(false)),
+            ("defaultThinkingBudget", json!(1)),
+            ("compactMemory", json!(false)),
+            ("memoryPolicy", json!("Enforced")),
+            ("realtime", json!(false)),
+            ("mentatShape", json!("mesh")),
+        ] {
+            let mut moved = with.clone();
+            moved["spec"][k] = v;
+            assert!(differs(&moved, &with), "{k}");
+        }
+        let mut moved = with.clone();
+        moved["spec"]["placement"]["nodeClass"] = json!("other");
+        assert!(differs(&moved, &with));
+    }
+
+    #[test]
+    fn unsupported_execution_rejects_the_deployment_and_keeps_its_model() {
+        let c = cluster();
+        let models = [portal_model("d1", "qwen", "c1")];
+        for bad in [
+            json!("fast"),
+            json!({"args": ["--flag"]}),
+            json!({"guided": "yes"}),
+            json!({"default_thinking_budget": 0}),
+            json!({"default_thinking_budget": 2147483648u64}),
+            json!({"default_thinking_budget": 1.5}),
+            json!({"memory_policy": "unbounded"}),
+            json!({"mentat_shape": "star"}),
+            json!({"node_class": 3}),
+        ] {
+            let mut d = deployment("d1", "qwen");
+            d["execution"] = bad.clone();
+            assert!(render(&d).is_err(), "{bad}");
+            let p = plan(&c, &models, &json!({"deployments": [d]}));
+            assert!(p.apply.is_empty() && p.delete.is_empty(), "{bad}");
+            assert_eq!(p.notes.len(), 1);
+        }
+        let mut d = deployment("d1", "qwen");
+        d["execution"] = json!({"default_thinking_budget": 2147483647u64});
+        assert_eq!(
+            plan(&c, &models, &json!({"deployments": [d]})).apply.len(),
+            1
+        );
     }
 
     #[test]

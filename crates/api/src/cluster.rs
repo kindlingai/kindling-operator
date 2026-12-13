@@ -329,6 +329,12 @@ impl Default for MentatSpec {
 pub struct EngineSpec {
     #[serde(default = "d_engine_image")]
     pub image: String,
+    /// Allow portal workloads to compact host memory before starting.
+    #[serde(default, rename = "allowPortalCompaction")]
+    pub allow_portal_compaction: bool,
+    /// Allow portal workloads to reserve capacity without imposing a runtime limit.
+    #[serde(default, rename = "allowReservationOnly")]
+    pub allow_reservation_only: bool,
 }
 
 impl Default for EngineSpec {

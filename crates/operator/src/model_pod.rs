@@ -5,7 +5,9 @@ use kindling::guard::{CGROUP_EXTRA_BYTES, knob_args, mentat_cluster_args};
 use kindling::proto::InstanceKnobs;
 use serde_json::{Map, Value, json};
 
-use kindling_api::{LABEL_MANAGED_BY as MANAGED_BY, MANAGED_BY_OPERATOR};
+use kindling_api::{
+    LABEL_MANAGED_BY as MANAGED_BY, LABEL_OWNER, MANAGED_BY_OPERATOR, OWNER_PORTAL,
+};
 
 use crate::infra::MENTAT_CONTROL_PORT;
 use crate::{hash, name};
@@ -77,6 +79,17 @@ fn u64_at(v: &Value, ptr: &str) -> Option<u64> {
     v.pointer(ptr).and_then(Value::as_u64).filter(|n| *n > 0)
 }
 
+/// Whether the model may use a chart-gated option (`engine.allowPortalCompaction`,
+/// `engine.allowReservationOnly`): models the portal manages need the flag, hand-written ones do not.
+pub fn allowed(model: &Value, cluster: &Value, flag: &str) -> bool {
+    let portal = model["metadata"]["labels"][LABEL_OWNER].as_str() == Some(OWNER_PORTAL);
+    !portal || cluster["spec"]["engine"][flag].as_bool() == Some(true)
+}
+
+fn flag_at(v: &Value, ptr: &str) -> bool {
+    v.pointer(ptr).and_then(Value::as_bool) == Some(true)
+}
+
 /// The engine image of a model: its own, else the cluster's.
 pub fn image(model: &Value, cluster: &Value) -> String {
     str_at(model, "/spec/image")
@@ -123,9 +136,14 @@ fn args(i: &PodIn, port: u16, multi: bool, key_args: &[&str]) -> Vec<String> {
         slots: u64_at(i.model, "/spec/knobs/slots"),
         kv_cache_tokens: u64_at(i.model, "/spec/knobs/kvCacheTokens"),
         served_model_name: str_at(i.model, "/spec/servedModelName").map(String::from),
+        default_reasoning_effort: str_at(i.model, "/spec/knobs/defaultReasoningEffort")
+            .map(String::from),
     }));
-    if let Some(e) = str_at(i.model, "/spec/knobs/defaultReasoningEffort") {
-        a.extend(["--default-reasoning-effort".into(), e.into()]);
+    if flag_at(i.model, "/spec/guided") {
+        a.push("--guided".into());
+    }
+    if let Some(b) = u64_at(i.model, "/spec/defaultThinkingBudget") {
+        a.extend(["--default-thinking-budget".into(), b.to_string()]);
     }
     a.extend(key_args.iter().copied().map(String::from));
     if multi {
@@ -174,7 +192,9 @@ pub fn pod(i: &PodIn) -> Value {
         json!({"name": "TESSERA_KERNEL_CACHE", "value": "/cache/kernels"}),
         json!({"name": "MODEL_LOADER_STORE", "value": "/var/lib/model-loader"}),
     ];
-    let memory = u64_at(i.model, "/spec/memoryBytes");
+    // A reservation is a placement budget only: no arena cap and no pod request derived from it.
+    let memory = u64_at(i.model, "/spec/memoryBytes")
+        .filter(|_| str_at(i.model, "/spec/memoryPolicy") != Some("Reservation"));
     if let Some(m) = memory {
         env.push(json!({"name": "TESSERA_MEMORY", "value": m.to_string()}));
     }
@@ -288,10 +308,8 @@ pub fn pod(i: &PodIn) -> Value {
     }
 
     let mut init = vec![];
-    if i.model
-        .pointer("/spec/compactMemory")
-        .and_then(Value::as_bool)
-        == Some(true)
+    if flag_at(i.model, "/spec/compactMemory")
+        && allowed(i.model, i.cluster, "allowPortalCompaction")
     {
         init.push(json!({
             "name": "compact-memory", "image": image,
@@ -370,6 +388,10 @@ pub fn pod(i: &PodIn) -> Value {
     // Pods are immutable: the hash tells the lifecycle when the desired pod no longer matches.
     let h = hash(&pod);
     pod["metadata"]["annotations"][ANN_HASH] = json!(h);
+    // Scrape authentication is selected by mutable metadata, not a pod restart.
+    if i.model["metadata"]["labels"][LABEL_OWNER] == OWNER_PORTAL {
+        pod["metadata"]["labels"][LABEL_OWNER] = json!(OWNER_PORTAL);
+    }
     pod
 }
 
@@ -658,5 +680,109 @@ mod tests {
             a["metadata"]["annotations"][ANN_HASH],
             b["metadata"]["annotations"][ANN_HASH]
         );
+    }
+
+    #[test]
+    fn execution_options_render_args_and_default_to_the_legacy_pod() {
+        let (cl, cluster, n) = (class(json!({})), cluster(), node("n", true));
+        let legacy = json!({"metadata": {"name": "m"}, "spec": {"recipe": {"toml": "x"},
+            "memoryBytes": 1000}});
+        // What the operator reads back from the typed API: every new field at its default.
+        let mut defaulted = legacy.clone();
+        for (k, v) in [
+            ("guided", json!(false)),
+            ("realtime", json!(false)),
+            ("memoryPolicy", json!("Enforced")),
+            ("compactMemory", json!(false)),
+            ("mentatShape", json!("mesh")),
+        ] {
+            defaulted["spec"][k] = v;
+        }
+        defaulted["spec"]["placement"] = json!({"mode": "Auto", "nodeClass": "gpu"});
+        let hash_of = |m: &Value| {
+            pod(&input(m, &cluster, &cl, &n, 0, 1))["metadata"]["annotations"][ANN_HASH].clone()
+        };
+        assert_eq!(hash_of(&legacy), hash_of(&defaulted));
+
+        let mut set = legacy.clone();
+        set["spec"]["guided"] = json!(true);
+        set["spec"]["defaultThinkingBudget"] = json!(2048);
+        let p = pod(&input(&set, &cluster, &cl, &n, 0, 1));
+        let a = args_of(&p);
+        assert!(a.contains(&"--guided"));
+        assert!(
+            a.windows(2)
+                .any(|w| w == ["--default-thinking-budget", "2048"])
+        );
+        assert_ne!(hash_of(&set), hash_of(&legacy));
+        // The realtime declaration is routing metadata and never restarts a pod.
+        let mut live = legacy.clone();
+        live["spec"]["realtime"] = json!(true);
+        assert_eq!(hash_of(&live), hash_of(&legacy));
+    }
+
+    #[test]
+    fn reservation_keeps_unified_nodes_off_the_memory_budget() {
+        let (cl, cluster, n) = (class(json!({})), cluster(), node("n", true));
+        let mut m = json!({"metadata": {"name": "m"}, "spec": {"recipe": {"toml": "x"},
+            "memoryBytes": 60_000_000_000u64}});
+        let enforced = pod(&input(&m, &cluster, &cl, &n, 0, 1));
+        let c = &enforced["spec"]["containers"][0];
+        assert_eq!(c["resources"]["requests"]["memory"], "60000000000");
+        assert!(
+            c["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == "TESSERA_MEMORY")
+        );
+
+        m["spec"]["memoryPolicy"] = json!("Reservation");
+        let p = pod(&input(&m, &cluster, &cl, &n, 0, 1));
+        let c = &p["spec"]["containers"][0];
+        assert_eq!(c["resources"]["requests"]["memory"], "1Gi");
+        assert!(c["resources"]["limits"].get("memory").is_none());
+        assert!(
+            c["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["name"] != "TESSERA_MEMORY")
+        );
+    }
+
+    #[test]
+    fn portal_scrape_label_does_not_roll_existing_pods() {
+        let (cl, n, c) = (class(json!({})), node("n", true), cluster());
+        let mut m = json!({"metadata":{"name":"m"},"spec":{}});
+        let manual = pod(&input(&m, &c, &cl, &n, 0, 1));
+        m["metadata"]["labels"] = json!({LABEL_OWNER: OWNER_PORTAL});
+        let portal = pod(&input(&m, &c, &cl, &n, 0, 1));
+        assert!(manual["metadata"]["labels"][LABEL_OWNER].is_null());
+        assert_eq!(portal["metadata"]["labels"][LABEL_OWNER], OWNER_PORTAL);
+        assert_eq!(
+            manual["metadata"]["annotations"][ANN_HASH],
+            portal["metadata"]["annotations"][ANN_HASH]
+        );
+    }
+
+    #[test]
+    fn portal_models_compact_only_when_the_chart_allows_it() {
+        let (cl, n) = (class(json!({})), node("n", true));
+        let mut m = json!({"metadata": {"name": "m", "labels": {LABEL_OWNER: OWNER_PORTAL}},
+            "spec": {"recipe": {"toml": "x"}, "compactMemory": true}});
+        let has_init = |m: &Value, cluster: &Value| {
+            pod(&input(m, cluster, &cl, &n, 0, 1))["spec"]
+                .get("initContainers")
+                .is_some()
+        };
+        let mut cluster = cluster();
+        assert!(!has_init(&m, &cluster));
+        cluster["spec"]["engine"]["allowPortalCompaction"] = json!(true);
+        assert!(has_init(&m, &cluster));
+        // Hand-written models keep compacting without the flag.
+        m["metadata"]["labels"] = json!({});
+        cluster["spec"]["engine"]["allowPortalCompaction"] = json!(false);
+        assert!(has_init(&m, &cluster));
     }
 }

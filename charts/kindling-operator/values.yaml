@@ -106,6 +106,10 @@ cluster:
     # secretRef: {name: mentatd, key: MENTAT_SECRET}
   engine:
     image: ghcr.io/kindlingai/tessera:0.7.2
+    # Admin gates for portal workloads that ask for execution.compact_memory or
+    # execution.memory_policy: reservation. Portal requests are ignored while false.
+    allowPortalCompaction: false
+    allowReservationOnly: false
   failoverAfterSeconds: 120
 
 # Ingress NetworkPolicies for the pods the operator renders (the pods stay open to egress).
@@ -125,6 +129,32 @@ networkPolicy:
   gateway:
     # Peers allowed to call the gateway :8080. Empty = everyone.
     clientsFrom: []
+  # Optional direct access to one model's pods :8080, bypassing the authenticated gateway. Keyed by
+  # the stable kindlingai.dev/model label value; each peer is a namespaceSelector and/or podSelector
+  # (no ipBlock). Tessera has no authentication of its own, so list only peers you trust with the
+  # whole inference API. The operator-rendered Services are unchanged; this adds no Service.
+  modelExposures: {}
+  # qwen4:
+  #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: llm}}
+  #     podSelector: {matchLabels: {app: llm-router}}
+  #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ai-ops-dashboard}}
+
+# Prometheus Operator scrape of serving model pods (kindlingai.dev/serving=true, port http, /metrics).
+monitoring:
+  podMonitor:
+    # With cluster.portal, this gives Prometheus the internal model bearer key.
+    # Use only with trusted monitoring and a namespace restricted to trusted pod writers.
+    enabled: false
+    interval: 15s
+    scrapeTimeout: 10s
+    # Extra labels on the PodMonitor, e.g. the release label your Prometheus selects on.
+    labels: {}
+    # release: prometheus
+    # Peers allowed to reach model pods :8080 for the scrape. Required when networkPolicy.enabled.
+    # /metrics shares the port with the inference API, so this admits these peers to both.
+    ingressFrom: []
+    # - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+    #   podSelector: {matchLabels: {app.kubernetes.io/name: prometheus}}
 
 # Optional GPU dependencies, all off. Existing installs of these keep working as they are.
 gpu-operator:

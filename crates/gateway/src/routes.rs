@@ -35,6 +35,8 @@ const INTERNAL_KEY_FIELD: &str = "api-key";
 /// One replica of a routable model, keyed by its head rank.
 struct Replica {
     model: String,
+    /// Only streaming transcription models carry a diarization capability.
+    realtime: Option<bool>,
     workload: String,
     instance_id: String,
     state: String,
@@ -45,8 +47,8 @@ struct Replica {
 struct State {
     /// Persistent per instance so least-in-flight balancing sees requests across calls.
     in_flight: HashMap<String, Arc<AtomicUsize>>,
-    /// Model uid -> (generation, served name); parsing the recipe once per generation.
-    names: HashMap<String, (Option<i64>, String)>,
+    /// Parse the name and streaming capabilities once per model generation.
+    names: HashMap<String, (Option<i64>, String, Option<bool>)>,
     /// Raw `keys.json` -> decoded keys.
     keys: Option<(String, Vec<DecodedApiKey>)>,
 }
@@ -104,9 +106,9 @@ impl KubeRouteTable {
             let Some(status) = routable(&m) else { continue };
             let uid = m.uid().unwrap_or_default();
             let generation = m.metadata.generation;
-            let model = match st.names.remove(&uid) {
-                Some((g, name)) if g == generation => name,
-                _ => served_name(&m),
+            let (model, realtime) = match st.names.remove(&uid) {
+                Some((g, name, realtime)) if g == generation => (name, realtime),
+                _ => (served_name(&m), realtime_capabilities(&m)),
             };
             let workload = serde_json::to_value(m.spec.workload)
                 .ok()
@@ -123,13 +125,14 @@ impl KubeRouteTable {
                 };
                 out.push(Replica {
                     model: model.clone(),
+                    realtime,
                     workload: workload.clone(),
                     instance_id,
                     state: r.state.clone().unwrap_or_default(),
                     endpoint: r.endpoint.clone(),
                 });
             }
-            names.insert(uid, (generation, model));
+            names.insert(uid, (generation, model, realtime));
         }
         st.names = names;
         out
@@ -160,7 +163,12 @@ impl KubeRouteTable {
                 workload: r.workload,
                 authority,
                 bearer: bearer.clone(),
-                model_card: None,
+                model_card: r.realtime.map(|diarize| {
+                    serde_json::json!({
+                        "object": "model", "owned_by": "kindling",
+                        "realtime": true, "diarize": diarize,
+                    })
+                }),
                 meter: true,
             });
         }
@@ -251,6 +259,27 @@ fn routable(m: &KindlingModel) -> Option<&ModelStatus> {
         .iter()
         .any(|c| matches!(c.r#type.as_str(), "NotInPortal" | "Conflict") && c.status == "True");
     (portal && internal_key && !blocked).then_some(status)
+}
+
+fn realtime_capabilities(m: &KindlingModel) -> Option<bool> {
+    if !m.spec.realtime || m.spec.workload != kindling_api::Workload::Transcribe {
+        return None;
+    }
+    let recipe = m.spec.recipe.toml.parse::<toml::Table>().ok()?;
+    let profile = m
+        .spec
+        .profile
+        .as_deref()
+        .or_else(|| recipe.get("default_profile")?.as_str());
+    let weights = profile
+        .and_then(|name| recipe.get("profile")?.get(name)?.get("weights"))
+        .or_else(|| recipe.get("weights"))?;
+    Some(
+        weights
+            .get("extra")
+            .and_then(|v| v.get("diarizer"))
+            .is_some(),
+    )
 }
 
 /// Same precedence as the operator: spec, recipe `served_model_name`, recipe `name`, object name.
@@ -437,6 +466,34 @@ mod tests {
         );
         assert!(t.endpoints().await.is_empty());
         assert!(t.decoded_api_keys().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_streaming_asr_advertises_its_configured_capabilities() {
+        let combined = format!(
+            "{RECIPE}[weights.extra]\ndiarizer = \"demo/diar@0123456789abcdef0123456789abcdef01234567\"\n"
+        );
+        let t = table(vec![
+            model("file", json!({"spec":{"workload":"transcribe"}})),
+            model(
+                "stream",
+                json!({"spec":{"workload":"transcribe","realtime":true}}),
+            ),
+            model(
+                "both",
+                json!({"spec":{"workload":"transcribe","realtime":true,"recipe":{"toml":combined}}}),
+            ),
+        ]);
+        let cards: HashMap<_, _> = t
+            .endpoints()
+            .await
+            .into_iter()
+            .map(|u| (u.instance_id, u.model_card.unwrap_or_default()))
+            .collect();
+        assert!(cards["file-i0"].is_null());
+        assert_eq!(cards["stream-i0"]["realtime"], true);
+        assert_eq!(cards["stream-i0"]["diarize"], false);
+        assert_eq!(cards["both-i0"]["diarize"], true);
     }
 
     #[tokio::test]

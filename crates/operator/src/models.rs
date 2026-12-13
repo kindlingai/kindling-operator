@@ -21,6 +21,7 @@ use crate::model_pod::{self as mp, PodIn};
 use crate::{Context, array, class, condition, hash, name, owned, ready};
 
 const MAX_RANKS: u64 = 16;
+const MAX_THINKING_BUDGET: u64 = i32::MAX as u64;
 /// Retry delay after the n-th restart of a multi-box replica (same constants as the portal).
 const BACKOFF: [i64; 6] = [0, 2, 4, 8, 16, 32];
 const MAX_ATTEMPTS: u32 = 5;
@@ -120,6 +121,69 @@ fn authorize(model: &Value, cluster: &Value, desired: &Value) -> Result<(), Reje
     }
 }
 
+/// Typed execution options that only some workloads or chart policies allow.
+fn execution(model: &Value, cluster: &Value) -> Result<(), Reject> {
+    let workload = s(model, "/spec/workload").unwrap_or("llm");
+    let on = |ptr: &str| model.pointer(ptr).and_then(Value::as_bool) == Some(true);
+    let only = |opt: &str, want: &str| match workload == want {
+        true => Ok(()),
+        false => Err(invalid(format!(
+            "`{opt}` needs workload {want}, not {workload}"
+        ))),
+    };
+    if on("/spec/guided") {
+        only("guided", "llm")?;
+    }
+    if let Some(b) = model
+        .pointer("/spec/defaultThinkingBudget")
+        .filter(|b| !b.is_null())
+    {
+        only("defaultThinkingBudget", "llm")?;
+        if !b
+            .as_u64()
+            .is_some_and(|b| (1..=MAX_THINKING_BUDGET).contains(&b))
+        {
+            return Err(invalid(format!(
+                "`defaultThinkingBudget` must be an integer 1..={MAX_THINKING_BUDGET}"
+            )));
+        }
+    }
+    if on("/spec/realtime") {
+        only("realtime", "transcribe")?;
+    }
+    match s(model, "/spec/memoryPolicy") {
+        None | Some("Enforced") => {}
+        Some("Reservation") => {
+            if n(model, "/spec/memoryBytes").unwrap_or(0) == 0 {
+                return Err(invalid(
+                    "memoryPolicy Reservation needs memoryBytes to reserve",
+                ));
+            }
+            if !mp::allowed(model, cluster, "allowReservationOnly") {
+                return Err(invalid(
+                    "memoryPolicy Reservation needs the chart policy engine.allowReservationOnly",
+                ));
+            }
+        }
+        Some(other) => return Err(invalid(format!("unknown memoryPolicy `{other}`"))),
+    }
+    if on("/spec/compactMemory") && !mp::allowed(model, cluster, "allowPortalCompaction") {
+        return Err(invalid(
+            "compactMemory needs the chart policy engine.allowPortalCompaction",
+        ));
+    }
+    if let Some(c) = s(model, "/spec/placement/nodeClass")
+        && !array(&cluster["spec"]["nodeClasses"])
+            .iter()
+            .any(|k| k["name"] == c)
+    {
+        return Err(invalid(format!(
+            "placement.nodeClass `{c}` is not a node class of this cluster"
+        )));
+    }
+    Ok(())
+}
+
 fn check(
     model: &Value,
     cluster: &Value,
@@ -134,15 +198,9 @@ fn check(
         slots: n(model, "/spec/knobs/slots"),
         kv_cache_tokens: n(model, "/spec/knobs/kvCacheTokens"),
         served_model_name: s(model, "/spec/servedModelName").map(String::from),
+        default_reasoning_effort: s(model, "/spec/knobs/defaultReasoningEffort").map(String::from),
     })
     .map_err(|e| invalid(e.message))?;
-    if let Some(e) = s(model, "/spec/knobs/defaultReasoningEffort")
-        && !safe_token(e, 32)
-    {
-        return Err(invalid(
-            "`defaultReasoningEffort` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`",
-        ));
-    }
     if let Some(p) = s(model, "/spec/profile") {
         if !safe_token(p, 64) {
             return Err(invalid(
@@ -182,7 +240,13 @@ fn check(
         if s(model, "/spec/mentatShape") == Some("ring") && !(2..=4).contains(&ranks) {
             return Err(invalid("ring shape needs 2..=4 ranks"));
         }
+    } else if s(model, "/spec/mentatShape") == Some("ring")
+        && label(model, LABEL_OWNER) == Some(OWNER_PORTAL)
+    {
+        // Hand-written single-rank models never read the shape and stay valid.
+        return Err(invalid("ring shape needs 2..=4 ranks"));
     }
+    execution(model, cluster)?;
     if auto(model) {
         if n(model, "/spec/memoryBytes").unwrap_or(0) == 0 {
             return Err(invalid("placement.mode Auto needs memoryBytes"));
@@ -219,6 +283,16 @@ fn check(
         {
             return Err(invalid(format!(
                 "node `{missing}` is not a joined KindlingNode"
+            )));
+        }
+        if let Some(want) = s(model, "/spec/placement/nodeClass")
+            && let Some(k) = nodes
+                .iter()
+                .find(|k| names.contains(&name(k)) && s(k, "/status/nodeClass") != Some(want))
+        {
+            return Err(invalid(format!(
+                "node `{}` is not in node class `{want}`",
+                name(k)
             )));
         }
     }
@@ -1474,6 +1548,21 @@ async fn apply_model(
     ctx.apply(run.model, mp::recipe_configmap(run.model, run.ns))
         .await?;
     ctx.apply(run.model, mp::service(run.model, run.ns)).await?;
+    // Migrate owned pods in place. Never send portal scrape credentials to a manual model.
+    let portal = label(run.model, LABEL_OWNER) == Some(OWNER_PORTAL);
+    for p in pods {
+        if (label(p, LABEL_OWNER) == Some(OWNER_PORTAL)) != portal {
+            ctx.patch(
+                "Pod",
+                name(p),
+                json!({"metadata": {
+                    "uid": p["metadata"]["uid"],
+                    "labels": {LABEL_OWNER: portal.then_some(OWNER_PORTAL)}
+                }}),
+            )
+            .await?;
+        }
+    }
     let obs = observe(ctx, run.model, pods).await;
     let mut out = advance(run, pods, &obs, ports);
     let (replicas, create) = (std::mem::take(&mut out.replicas), &mut out.create);
@@ -1653,6 +1742,113 @@ mod tests {
             Some("invalid_recipe")
         );
         assert_eq!(validate(&two, &c, &ns, &Value::Null).err(), None);
+    }
+
+    fn portal_model(spec: Value) -> Value {
+        let mut m = model(json!({"placement": {"mode": "Auto"}, "memoryBytes": 10}));
+        m["metadata"]["labels"] = json!({LABEL_OWNER: "portal", LABEL_DEPLOYMENT_ID: "d1"});
+        m["metadata"]["ownerReferences"] = json!([{"controller": true, "uid": "cluster"}]);
+        for (k, v) in spec.as_object().unwrap() {
+            m["spec"][k] = v.clone();
+        }
+        m
+    }
+
+    #[test]
+    fn execution_options_are_validated_before_anything_starts() {
+        let (c, ns) = (cluster(), nodes());
+        let desired = json!({"deployments": [{"deployment_id": "d1"}]});
+        let v = |m: &Value, c: &Value| validate(m, c, &ns, &desired).err();
+        let reject = |m: Value| assert_eq!(v(&m, &c), Some("invalid_recipe"), "{}", m["spec"]);
+        let accept = |m: Value| assert_eq!(v(&m, &c), None, "{}", m["spec"]);
+
+        accept(portal_model(
+            json!({"guided": true, "defaultThinkingBudget": 2147483647u64}),
+        ));
+        reject(portal_model(json!({"defaultThinkingBudget": 0})));
+        reject(portal_model(
+            json!({"defaultThinkingBudget": 2147483648u64}),
+        ));
+        for workload in ["embed", "transcribe", "speech"] {
+            reject(portal_model(json!({"workload": workload, "guided": true})));
+            reject(portal_model(
+                json!({"workload": workload, "defaultThinkingBudget": 8}),
+            ));
+        }
+        reject(portal_model(json!({"realtime": true})));
+        accept(portal_model(
+            json!({"workload": "transcribe", "realtime": true}),
+        ));
+        accept(portal_model(json!({"realtime": false})));
+
+        // Chart policy: portal models need the flag, hand-written ones never do.
+        let compact = portal_model(json!({"compactMemory": true}));
+        let reserved = portal_model(json!({"memoryPolicy": "Reservation"}));
+        assert_eq!(v(&compact, &c), Some("invalid_recipe"));
+        assert_eq!(v(&reserved, &c), Some("invalid_recipe"));
+        let mut allowed = c.clone();
+        allowed["spec"]["engine"]["allowPortalCompaction"] = json!(true);
+        assert_eq!(v(&compact, &allowed), None);
+        assert_eq!(v(&reserved, &allowed), Some("invalid_recipe"));
+        allowed["spec"]["engine"]["allowReservationOnly"] = json!(true);
+        assert_eq!(v(&reserved, &allowed), None);
+        accept(model(
+            json!({"compactMemory": true, "memoryBytes": 10, "memoryPolicy": "Reservation"}),
+        ));
+        // A reservation needs something to reserve.
+        let mut empty = reserved.clone();
+        empty["spec"]["memoryBytes"] = json!(0);
+        assert_eq!(v(&empty, &allowed), Some("invalid_recipe"));
+
+        // Ring needs 2..=4 ranks for portal models; a hand-written single rank never read it.
+        reject(portal_model(json!({"mentatShape": "ring"})));
+        accept(model(json!({"mentatShape": "ring"})));
+
+        // Node class: it must exist, and hand-placed nodes must belong to it.
+        accept(portal_model(
+            json!({"placement": {"mode": "Auto", "nodeClass": "c"}}),
+        ));
+        accept(portal_model(
+            json!({"placement": {"mode": "Auto", "nodeClass": ""}}),
+        ));
+        reject(portal_model(
+            json!({"placement": {"mode": "Auto", "nodeClass": "gone"}}),
+        ));
+        accept(model(
+            json!({"placement": {"nodes": [["a"]], "nodeClass": "c"}}),
+        ));
+        let mut other = nodes();
+        other[0]["status"]["nodeClass"] = json!("d");
+        let mut classes = c.clone();
+        classes["spec"]["nodeClasses"] = json!([{"name": "c"}, {"name": "d"}]);
+        let pinned = model(json!({"placement": {"nodes": [["a"]], "nodeClass": "c"}}));
+        assert_eq!(
+            validate(&pinned, &classes, &other, &Value::Null).err(),
+            Some("invalid_recipe")
+        );
+    }
+
+    #[test]
+    fn default_execution_keeps_running_pods_and_changes_roll_them() {
+        let (c, ns) = (cluster(), nodes());
+        let old = model(json!({}));
+        let r = run(&old, &c, &ns, NOW);
+        let pod = live(&r, 0, 0, 1, 0, 0, "Running", true, 100);
+        // New fields at their defaults leave the running pod alone.
+        let same = model(
+            json!({"guided": false, "realtime": false, "memoryPolicy": "Enforced",
+            "placement": {"nodes": [["a"]], "nodeClass": "c"}}),
+        );
+        let out = adv(
+            &run(&same, &c, &ns, NOW),
+            std::slice::from_ref(&pod),
+            &HashMap::new(),
+        );
+        assert!(out.create.is_empty() && out.delete.is_empty());
+        // Turning guided decoding on replaces it through the usual rolling restart.
+        let guided = model(json!({"guided": true}));
+        let out = adv(&run(&guided, &c, &ns, NOW), &[pod], &HashMap::new());
+        assert_eq!(out.delete.len(), 1);
     }
 
     #[test]

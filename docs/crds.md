@@ -89,7 +89,12 @@ See [model-store.md](model-store.md). Spec: `source` (exactly one of `huggingFac
 | `servedModelName` | recipe's | Else the recipe's `served_model_name`, its `name`, or the object name. |
 | `knobs` | | `maxModelLen`, `slots`, `kvCacheTokens`, `defaultReasoningEffort` (passed as `--default-reasoning-effort`; tesserax checks it against the model's chat template). |
 | `profile` | none | A `[profile.<name>]` of the recipe, passed as `--profile` ahead of `serve`. Absent lets tesserax pick. The recipe must define it. |
-| `memoryBytes` | none | Memory budget for placement; required with `Auto`. Also sets pod memory requests and limits on unified-memory nodes. |
+| `memoryBytes` | none | Per-rank placement budget. Required with `Auto` or `Reservation`. |
+| `memoryPolicy` | `Enforced` | Enforce the runtime budget and set pod memory requests and limits on unified-memory nodes. `Reservation` only accounts for placement, requests 1 GiB and sets no runtime or pod memory limit. |
+| `placement.nodeClass` | none | Restrict every rank to a named cluster class. Changing class can move running replicas. |
+| `guided` | `false` | Enable structured output for LLMs. |
+| `defaultThinkingBudget` | none | Thinking token limit for LLM requests without their own budget, from 1 to 2147483647. |
+| `realtime` | `false` | Advertise a streaming `transcribe` recipe at `/v1/realtime?model=<name>`. With `[weights.extra].diarizer` it also serves `POST /v1/diarize`. This does not add streaming support to a file-only model. |
 | `replicas` | `1` | |
 | `ranks` | `1` | Greater than 1: each replica spans this many nodes (at most 16) over mentat. |
 | `mentatShape` | `mesh` | `mesh` or `ring` (ring: 2 to 4 ranks). |

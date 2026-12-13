@@ -1464,8 +1464,8 @@ dependencies = [
 
 [[package]]
 name = "kindling"
-version = "0.4.1"
-source = "git+https://github.com/kindlingai/cli?tag=v0.4.1#a6f1bfba0b8db48f96e053758943ca2da17738b3"
+version = "0.4.3"
+source = "git+https://github.com/kindlingai/cli?tag=v0.4.3#7f1450c65f9a71d56e55350e8ee2cd0ed8ef4366"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1539,6 +1539,7 @@ dependencies = [
  "kube",
  "serde_json",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "uuid",
