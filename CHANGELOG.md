@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.6](https://github.com/kindlingai/kindling-operator/compare/v0.3.5...v0.3.6) (2026-12-13)
+
+
+### Features
+
+* control inference placement, streaming and metrics from the portal and chart ([#24](https://github.com/kindlingai/kindling-operator/issues/24)) ([b261800](https://github.com/kindlingai/kindling-operator/commit/b2618001bdb0490dbdf6676f103d230fbbd6bc7d))
+
 ## [0.3.5](https://github.com/kindlingai/kindling-operator/compare/v0.3.4...v0.3.5) (2026-12-13)
 
 
