@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.10](https://github.com/kindlingai/kindling-operator/compare/v0.3.9...v0.3.10) (2026-12-13)
+
+
+### Features
+
+* **operator:** add detect workload and CPU-only GpuAccess::None node support ([#28](https://github.com/kindlingai/kindling-operator/issues/28)) ([7fae66e](https://github.com/kindlingai/kindling-operator/commit/7fae66eb0e58509b27650b48866eb74bed635fdc))
+
 ## [0.3.9](https://github.com/kindlingai/kindling-operator/compare/v0.3.8...v0.3.9) (2026-12-13)
 
 
