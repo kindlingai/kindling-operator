@@ -32,3 +32,8 @@ futures = "0.3"
 
 [profile.dev]
 debug = 0
+
+# Temporary local patch pointing at the cli worktree for `detect` + `host` verification;
+# remove this patch block and bump `[workspace.dependencies].kindling` tag on release.
+[patch."https://github.com/kindlingai/cli"]
+kindling = { path = "../cli-yolo26-detect" }

@@ -259,6 +259,7 @@ spec:
                 - transcribe
                 - diarize
                 - speech
+                - detect
                 type: string
             required:
             - recipe

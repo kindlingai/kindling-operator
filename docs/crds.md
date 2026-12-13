@@ -85,7 +85,7 @@ See [model-store.md](model-store.md). Spec: `source` (exactly one of `huggingFac
 | Field | Default | |
 |---|---|---|
 | `recipe.toml` | required | A Tessera recipe, validated by `kindling::recipe::validate_recipe`; its `[weights]` must pin a commit. |
-| `workload` | `llm` | `llm`, `embed`, `image`, `transcribe`, `diarize`, `speech`. |
+| `workload` | `llm` | `llm`, `embed`, `image`, `transcribe`, `diarize`, `speech`, `detect`. |
 | `servedModelName` | recipe's | Else the recipe's `served_model_name`, its `name`, or the object name. |
 | `knobs` | | `maxModelLen`, `slots`, `kvCacheTokens`, `defaultReasoningEffort` (passed as `--default-reasoning-effort`; tesserax checks it against the model's chat template). |
 | `profile` | none | A `[profile.<name>]` of the recipe, passed as `--profile` ahead of `serve`. Absent lets tesserax pick. The recipe must define it. |

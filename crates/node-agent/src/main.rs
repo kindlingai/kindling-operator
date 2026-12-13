@@ -92,7 +92,9 @@ async fn main() -> Result<()> {
         }
         let live = match probe(&node).await {
             Ok(p) => {
-                if gate.is_none() {
+                if gate.is_none()
+                    && kindling::machine::is_supported_gpu_backend(&p.inventory.backend)
+                {
                     gate = Some(tokio::spawn(donate::run(
                         p.clone(),
                         nodes.clone(),

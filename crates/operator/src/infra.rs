@@ -54,20 +54,31 @@ pub fn render(spec: &Value, ns: &str, peers: &[String], nodes: &[Value]) -> Vec<
         AGENT_NAME,
         &classes,
         |c| {
-            let runtime = str_at(c, "/gpu/runtimeClassName");
+            let no_gpu = str_at(c, "/gpu/access") == Some("None");
+            let runtime = (!no_gpu)
+                .then(|| str_at(c, "/gpu/runtimeClassName"))
+                .flatten();
             // Cosmetic; the hash keeps names unique. Must stay a short, valid label fragment.
-            let tag = runtime.map_or("default", |r| {
-                let ok = r.len() <= 20
-                    && r.bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                    && !r.starts_with('-')
-                    && !r.ends_with('-');
-                if ok { r } else { "custom" }
-            });
-            (
-                Some(tag.to_string()),
-                json!([store_path(c), state_path(c), runtime]),
-            )
+            let tag = if no_gpu {
+                "cpu"
+            } else {
+                runtime.map_or("default", |r| {
+                    let ok = r.len() <= 20
+                        && r.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                        && !r.starts_with('-')
+                        && !r.ends_with('-');
+                    if ok { r } else { "custom" }
+                })
+            };
+            // Keep existing GPU classes' variant key unchanged so upgrades do not rename GPU
+            // DaemonSets; isolate `GpuAccess::None` classes into their own node-agent DaemonSet.
+            let variant = if no_gpu {
+                json!([store_path(c), state_path(c), runtime, "none"])
+            } else {
+                json!([store_path(c), state_path(c), runtime])
+            };
+            (Some(tag.to_string()), variant)
         },
         |c| node_agent(spec, c, ns),
     );
@@ -314,9 +325,19 @@ fn daemon_set(ns: &str, name: &str, labels: Value, update: &str, pod: Value) -> 
 fn node_agent(spec: &Value, class: &Value, ns: &str) -> Value {
     let store = store_path(class);
     let state = state_path(class);
+    let no_gpu = str_at(class, "/gpu/access") == Some("None");
     let image = str_at(spec, "/nodeAgent/image")
         .map(String::from)
         .unwrap_or_else(|| format!("ghcr.io/kindlingai/kindling-node-agent:{OWN_VERSION}"));
+    let mut env = vec![
+        env_from_node("NODE_NAME", "spec.nodeName"),
+        json!({"name": "STATE_PATH", "value": "/var/lib/kindling"}),
+        json!({"name": "STORE_PATH", "value": "/store"}),
+    ];
+    if !no_gpu {
+        env.push(json!({"name": "NVIDIA_VISIBLE_DEVICES", "value": "all"}));
+        env.push(json!({"name": "NVIDIA_DRIVER_CAPABILITIES", "value": "compute,utility"}));
+    }
     let mut pod = pod_base(spec);
     pod.extend([
         ("serviceAccountName".into(), json!("kindling-node-agent")),
@@ -330,13 +351,7 @@ fn node_agent(spec: &Value, class: &Value, ns: &str) -> Value {
                 "name": "node-agent",
                 "image": image,
                 "securityContext": {"privileged": true},
-                "env": [
-                    env_from_node("NODE_NAME", "spec.nodeName"),
-                    {"name": "STATE_PATH", "value": "/var/lib/kindling"},
-                    {"name": "STORE_PATH", "value": "/store"},
-                    {"name": "NVIDIA_VISIBLE_DEVICES", "value": "all"},
-                    {"name": "NVIDIA_DRIVER_CAPABILITIES", "value": "compute,utility"},
-                ],
+                "env": env,
                 "resources": {"requests": {"cpu": "50m", "memory": "64Mi"}},
                 "volumeMounts": [
                     {"name": "state", "mountPath": "/var/lib/kindling"},
@@ -356,7 +371,7 @@ fn node_agent(spec: &Value, class: &Value, ns: &str) -> Value {
             ]),
         ),
     ]);
-    if let Some(rc) = str_at(class, "/gpu/runtimeClassName") {
+    if !no_gpu && let Some(rc) = str_at(class, "/gpu/runtimeClassName") {
         pod.insert("runtimeClassName".into(), json!(rc));
     }
     daemon_set(
@@ -1088,6 +1103,77 @@ mod tests {
         assert_ne!(
             ds["spec"]["template"]["metadata"]["annotations"][TEMPLATE_HASH],
             h0
+        );
+    }
+
+    #[test]
+    fn node_agent_skips_nvidia_env_and_runtime_class_for_gpu_none() {
+        let spec = json!({"nodeClasses": [{
+            "name": "cpu",
+            "gpu": {"access": "None", "runtimeClassName": "nvidia", "resourceName": "nvidia.com/gpu"}
+        }]});
+        let objs = render(&spec, "ns", &[], &[]);
+        let ds = daemon(&objs, AGENT_NAME, "cpu");
+        assert!(
+            ds["metadata"]["name"]
+                .as_str()
+                .unwrap()
+                .starts_with("kindling-node-agent.cpu.")
+        );
+        let pod_spec = &ds["spec"]["template"]["spec"];
+        assert!(pod_spec.get("runtimeClassName").is_none());
+        let env = pod_spec["containers"][0]["env"].as_array().unwrap();
+        assert!(!env.iter().any(|e| e["name"] == "NVIDIA_VISIBLE_DEVICES"));
+        assert!(
+            !env.iter()
+                .any(|e| e["name"] == "NVIDIA_DRIVER_CAPABILITIES")
+        );
+    }
+
+    #[test]
+    fn mixed_gpu_and_cpu_none_classes_keep_separate_node_agent_daemonsets() {
+        // Put CPU classes before GPU classes to ensure grouping never strips NVIDIA env off GPUs.
+        let spec = json!({"nodeClasses": [
+            {"name": "cpu-a", "gpu": {"access": "None", "runtimeClassName": "nvidia"}},
+            {"name": "cpu-b", "gpu": {"access": "None"}},
+            {"name": "gpu-default", "gpu": {"access": "Resource", "resourceName": "nvidia.com/gpu"}},
+            {"name": "gpu-runtime", "gpu": {"access": "Runtime", "runtimeClassName": "nvidia"}}
+        ]});
+        let objs = render(&spec, "ns", &[], &[]);
+
+        let cpu_a = daemon(&objs, AGENT_NAME, "cpu-a");
+        let cpu_b = daemon(&objs, AGENT_NAME, "cpu-b");
+        let gpu_def = daemon(&objs, AGENT_NAME, "gpu-default");
+        let gpu_rt = daemon(&objs, AGENT_NAME, "gpu-runtime");
+
+        // Both CPU-only classes share one `.cpu.` DaemonSet without NVIDIA env or runtimeClassName.
+        assert_eq!(cpu_a["metadata"]["name"], cpu_b["metadata"]["name"]);
+        assert_eq!(cpu_a["metadata"]["annotations"][CLASSES_ANNOTATION], "cpu-a,cpu-b");
+        assert!(cpu_a["spec"]["template"]["spec"].get("runtimeClassName").is_none());
+        let cpu_env = cpu_a["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap();
+        assert!(!cpu_env.iter().any(|e| e["name"] == "NVIDIA_VISIBLE_DEVICES"));
+
+        // GPU classes remain completely separate from CPU-only classes and keep NVIDIA env.
+        assert_ne!(cpu_a["metadata"]["name"], gpu_def["metadata"]["name"]);
+        assert_ne!(cpu_a["metadata"]["name"], gpu_rt["metadata"]["name"]);
+        assert_ne!(gpu_def["metadata"]["name"], gpu_rt["metadata"]["name"]);
+        assert_eq!(gpu_def["metadata"]["annotations"][CLASSES_ANNOTATION], "gpu-default");
+        assert_eq!(gpu_rt["metadata"]["annotations"][CLASSES_ANNOTATION], "gpu-runtime");
+        assert_eq!(gpu_rt["spec"]["template"]["spec"]["runtimeClassName"], "nvidia");
+        for ds in [gpu_def, gpu_rt] {
+            let env = ds["spec"]["template"]["spec"]["containers"][0]["env"]
+                .as_array()
+                .unwrap();
+            assert!(env.iter().any(|e| e["name"] == "NVIDIA_VISIBLE_DEVICES" && e["value"] == "all"));
+            assert!(env.iter().any(|e| e["name"] == "NVIDIA_DRIVER_CAPABILITIES"));
+        }
+
+        // Loaders with identical paths still share one DaemonSet across CPU and GPU classes.
+        assert_eq!(
+            daemon(&objs, LOADER_NAME, "cpu-a")["metadata"]["name"],
+            daemon(&objs, LOADER_NAME, "gpu-default")["metadata"]["name"]
         );
     }
 

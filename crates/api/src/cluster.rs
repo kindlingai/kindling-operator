@@ -222,6 +222,8 @@ pub enum GpuAccess {
     #[default]
     Resource,
     Runtime,
+    /// CPU-only node class: no GPU resource limits, runtimeClassName, or NVIDIA env vars.
+    None,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]

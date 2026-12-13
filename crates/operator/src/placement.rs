@@ -52,14 +52,21 @@ impl Node {
         let status = &node["status"];
         let inv = &status["inventory"];
         let cls = class(spec, node);
-        let shares = inv["sharesHostMemory"].as_bool().unwrap_or(false);
-        let total = inv["deviceMemoryBytes"].as_u64();
+        let backend = inv["backend"].as_str().unwrap_or_default().to_lowercase();
+        let is_host = backend == "host";
+        let shares = inv["sharesHostMemory"].as_bool().unwrap_or(false) || is_host;
+        let host = inv["hostMemoryBytes"].as_u64().filter(|h| *h > 0);
+        let total = inv["deviceMemoryBytes"]
+            .as_u64()
+            .filter(|b| *b > 0 || !is_host)
+            .or(if is_host { host } else { None });
         let live = &status["live"];
         let free = match (
             live["deviceFreeBytes"].as_u64(),
             live["hostAvailableBytes"].as_u64(),
         ) {
             (Some(d), Some(h)) if shares => Some(d.min(h)),
+            (None, Some(h)) if is_host => Some(h),
             (Some(d), _) if !shares => Some(d),
             _ => None,
         };
@@ -105,13 +112,13 @@ impl Node {
                     .unwrap_or_default()
                     .is_empty(),
             total,
-            host: inv["hostMemoryBytes"].as_u64().filter(|h| *h > 0),
+            host,
             headroom: cls["headroomBytes"].as_u64().unwrap_or_else(|| {
                 kindling::proto::default_headroom_bytes(total.unwrap_or(0), shares)
             }),
             free,
             device: inv["device"].as_str().unwrap_or_default().to_lowercase(),
-            backend: inv["backend"].as_str().unwrap_or_default().to_lowercase(),
+            backend,
             arch: inv["deviceArch"].as_str().unwrap_or_default().to_string(),
             rdma_net,
             resource,
@@ -1112,5 +1119,83 @@ mod tests {
             let mut bare = vec![nodes[0].clone(), nodes[1].clone()];
             assert!(placed(min, &mut bare).is_some());
         }
+    }
+
+    #[test]
+    fn cpu_host_node_places_detect_using_host_memory_when_device_free_absent() {
+        let cluster = json!({"spec": {
+            "engine": {"image": "ghcr.io/kindlingai/tessera:0.7.4"},
+            "nodeClasses": [
+                {"name": "gpu", "gpu": {"access": "Resource", "resourceName": "nvidia.com/gpu"}},
+                {"name": "cpu", "gpu": {"access": "None", "resourceName": "nvidia.com/gpu"}}
+            ]
+        }});
+        // CPU node without deviceMemoryBytes/deviceFreeBytes falls back to host RAM.
+        let mut cpu_fallback = json!({
+            "metadata": {"name": "cpu-a"},
+            "spec": {"schedulable": true},
+            "status": {
+                "nodeClass": "cpu",
+                "address": "10.0.0.10",
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "inventory": {
+                    "backend": "host",
+                    "device": "CPU",
+                    "deviceArch": "cpu",
+                    "sharesHostMemory": false,
+                    "deviceMemoryBytes": 0,
+                    "hostMemoryBytes": 32 * GIB,
+                },
+                "live": {
+                    "hostAvailableBytes": 16 * GIB,
+                },
+            }
+        });
+        // CPU node with canonical Tessera host telemetry.
+        let cpu_canonical = json!({
+            "metadata": {"name": "cpu-b"},
+            "spec": {"schedulable": true},
+            "status": {
+                "nodeClass": "cpu",
+                "address": "10.0.0.11",
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "inventory": {
+                    "backend": "host",
+                    "device": "CPU",
+                    "deviceArch": "cpu",
+                    "sharesHostMemory": true,
+                    "deviceMemoryBytes": 64 * GIB,
+                    "hostMemoryBytes": 64 * GIB,
+                },
+                "live": {
+                    "deviceFreeBytes": 40 * GIB,
+                    "hostAvailableBytes": 40 * GIB,
+                },
+            }
+        });
+        let gpu_node = node("gpu-a", 100, "10.0.0.1");
+
+        let mut m = model("yolo26m", 2, 2);
+        m["spec"]["workload"] = json!("detect");
+        m["metadata"]["annotations"] = json!({
+            MATCH: r#"{"backend":"host","device_match":"","arch_match":"cpu"}"#,
+            MIN_TESSERAX: "0.7.4",
+        });
+
+        let mut nodes = vec![gpu_node, cpu_fallback.clone(), cpu_canonical];
+        let mut models = vec![m];
+        place(&cluster, &mut nodes, &mut models, &[], &[], 1_000);
+        // Both replicas land on the two CPU nodes (freest first: cpu-b, then cpu-a), never gpu-a.
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("cpu-b"));
+        assert_eq!(node_of(&models[0], 1, 0).as_deref(), Some("cpu-a"));
+
+        // Verify headroom (2 GiB default for host) prevents over-commit on cpu-a.
+        cpu_fallback["status"]["live"]["hostAvailableBytes"] = json!(3 * GIB);
+        let mut tight = model("yolo-big", 2, 1);
+        tight["metadata"]["annotations"] = json!({MATCH: r#"{"backend":"host"}"#});
+        let mut single = vec![cpu_fallback];
+        let mut ms = vec![tight];
+        place(&cluster, &mut single, &mut ms, &[], &[], 1_000);
+        assert_eq!(node_of(&ms[0], 0, 0), None);
     }
 }

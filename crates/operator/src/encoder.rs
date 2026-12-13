@@ -343,8 +343,12 @@ fn deployment(r: &Render) -> Value {
     let w = r.want;
     let slug = slug(&w.node);
     let gpu = &r.class["gpu"];
-    let runtime = gpu["access"] == "Runtime";
-    let runtime_class = nonempty(&gpu["runtimeClassName"]);
+    let gpu_access = nonempty(&gpu["access"]).unwrap_or("Resource");
+    let runtime = gpu_access == "Runtime";
+    let no_gpu = gpu_access == "None";
+    let runtime_class = (!no_gpu)
+        .then(|| nonempty(&gpu["runtimeClassName"]))
+        .flatten();
     let state_path = nonempty(&r.class["stateHostPath"]).unwrap_or("/var/lib/kindling");
 
     let mut env = vec![json!({"name": "HOME", "value": "/work"})];
@@ -385,7 +389,9 @@ fn deployment(r: &Render) -> Value {
     let privileged = runtime && runtime_class.is_none();
     let mut limits = Map::new();
     limits.insert("memory".into(), json!("10Gi"));
-    if !runtime && let Some(res) = nonempty(&gpu["resourceName"]) {
+    if gpu_access == "Resource"
+        && let Some(res) = nonempty(&gpu["resourceName"])
+    {
         limits.insert(res.into(), json!(1));
     }
     if privileged {

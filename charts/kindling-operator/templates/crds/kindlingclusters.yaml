@@ -937,6 +937,7 @@ spec:
                           enum:
                           - Resource
                           - Runtime
+                          - None
                           type: string
                         resourceName:
                           default: nvidia.com/gpu
@@ -1120,6 +1121,7 @@ spec:
                           - transcribe
                           - diarize
                           - speech
+                          - detect
                           type: string
                         type: array
                     type: object

@@ -30,7 +30,15 @@ const CRASH_RESTARTS: i64 = 6;
 const CRASH_WINDOW_SECS: i64 = 600;
 /// Allow this long for a newly created rank to appear for the first time.
 const SETTLE_SECS: i64 = 15;
-const WORKLOADS: [&str; 6] = ["llm", "embed", "image", "transcribe", "diarize", "speech"];
+const WORKLOADS: [&str; 7] = [
+    "llm",
+    "embed",
+    "image",
+    "transcribe",
+    "diarize",
+    "speech",
+    "detect",
+];
 const BUSY: [&str; 3] = ["fetching", "armed", "loading"];
 /// Replica reason while a rank's loader has not listed a weights pin the replica needs.
 const WAITING: &str = "waiting_for_catalog";
@@ -2493,5 +2501,22 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn detect_workload_with_weights_file_validates_cleanly() {
+        let recipe = "name = \"yolo26m\"\n[weights]\nhf = \"Ultralytics/YOLO26@070ac3c51435984d992ba92eb3f234daf4e4500d\"\nfile = \"yolo26m.pt\"\n[serve]\ntask = \"detect\"\nserved_model_name = \"yolo26m\"\nimage_size = 640\n";
+        let m = json!({
+            "metadata": {"name": "yolo26m"},
+            "spec": {
+                "recipe": {"toml": recipe},
+                "workload": "detect",
+                "placement": {"mode": "Manual", "nodes": [["a"]]}
+            }
+        });
+        let validated = validate(&m, &cluster(), &nodes(), &Value::Null)
+            .expect("detect workload with weights.file must validate");
+        assert_eq!(validated.repos, vec!["Ultralytics/YOLO26"]);
+        assert_eq!(validated.served_model_name.as_deref(), Some("yolo26m"));
     }
 }
