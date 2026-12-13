@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.11](https://github.com/kindlingai/kindling-operator/compare/v0.3.10...v0.3.11) (2026-12-13)
+
+
+### Features
+
+* **operator:** let the portal control donation on newly enrolled GPU pools ([#35](https://github.com/kindlingai/kindling-operator/issues/35)) ([5a1bd3a](https://github.com/kindlingai/kindling-operator/commit/5a1bd3a5fecbde9225d85520db8f0c8d9c959db6))
+
 ## [0.3.10](https://github.com/kindlingai/kindling-operator/compare/v0.3.9...v0.3.10) (2026-12-13)
 
 
