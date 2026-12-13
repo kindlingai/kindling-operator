@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.5](https://github.com/kindlingai/kindling-operator/compare/v0.3.4...v0.3.5) (2026-12-13)
+
+
+### Features
+
+* discover GPU workers and gate inference and donation separately ([#22](https://github.com/kindlingai/kindling-operator/issues/22)) ([5858e74](https://github.com/kindlingai/kindling-operator/commit/5858e74b85a2d5cb3bd5a3d3a2926f7e0d410386))
+
 ## [0.3.4](https://github.com/kindlingai/kindling-operator/compare/v0.3.3...v0.3.4) (2026-12-13)
 
 
