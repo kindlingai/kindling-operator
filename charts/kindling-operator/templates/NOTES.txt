@@ -1,9 +1,14 @@
 kindling-operator {{ .Chart.AppVersion }} installed in namespace {{ .Release.Namespace }}.
 {{- if .Values.cluster.create }}
+{{- if eq .Values.applyJob.enabled false }}
+
+The KindlingCluster "default" is rendered directly and retained on uninstall.
+{{- else }}
 
 The KindlingCluster "default" is applied by the post-install Job {{ .Release.Name }}-apply-cluster
 (CRDs and their custom resource cannot be created in one Helm manifest on first install).
 It is not part of the release: `helm uninstall` leaves it and everything it runs.
+{{- end }}
 To remove Kindling workloads: kubectl delete kindlingcluster default
 {{- end }}
 

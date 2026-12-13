@@ -162,6 +162,17 @@ cmd_test() {
   docker exec "$w3" test -s "/var/lib/model-loader/$path/one.bin" || die "e2e-b missing on $w3"
   [[ $(loader_pods) == "$before" ]] || die "loader pods restarted or changed: before=$before after=$(loader_pods)"
 
+  log "GitOps can adopt the hook-created cluster without replacing it or changing its spec"
+  local cluster
+  cluster=$(kc get kindlingcluster default -o json)
+  helm template kindling-operator "$RUN/chart" -n "$NS" -f "$RUN/values.yaml" \
+    --set applyJob.enabled=false --show-only templates/cluster.yaml |
+    kc apply --server-side --force-conflicts --field-manager=argocd-controller --dry-run=server -f - -o json |
+    jq -se --argjson live "$cluster" 'length == 1 and (.[0] |
+      .kind == "KindlingCluster" and .metadata.uid == $live.metadata.uid and .spec == $live.spec and
+      .metadata.annotations["argocd.argoproj.io/sync-options"] == "ServerSideApply=true,Prune=false,Delete=false")' >/dev/null \
+    || die "GitOps render did not retain the existing cluster and workload settings"
+
   log "6. disconnect the seed and fetch fresh weights directly"
   local uid
   uid=$(k get pvc kindling-seed -o jsonpath='{.metadata.uid}')

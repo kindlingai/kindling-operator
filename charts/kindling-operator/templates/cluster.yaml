@@ -1,9 +1,25 @@
+{{- define "kindling.cluster" -}}
+apiVersion: kindlingai.dev/v1alpha1
+kind: KindlingCluster
+metadata:
+  name: default
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-operator" "ctx" .) | nindent 4 }}
+  {{- if eq .Values.applyJob.enabled false }}
+  annotations:
+    # Deleting this owner garbage-collects the running workloads.
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: ServerSideApply=true,Prune=false,Delete=false
+  {{- end }}
+spec:
+  {{- include "kindling.clusterSpec" . | nindent 2 }}
+{{- end }}
+
 {{- if .Values.cluster.create }}
-# The KindlingCluster is applied by a post-install/post-upgrade Job, not rendered directly:
-# on first install Helm resolves every manifest kind against the API server before it creates
-# the CRDs of the same release ("no matches for kind KindlingCluster"). Hooks run afterwards.
-# Server-side apply keeps upgrades non-destructive: deleting and re-creating the cluster
-# object would garbage-collect everything the operator owns.
+{{- if eq .Values.applyJob.enabled false }}
+{{ include "kindling.cluster" . }}
+{{- else }}
+# Helm resolves manifest kinds before installing templated CRDs. Apply the CR after install.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -13,14 +29,7 @@ metadata:
     {{- include "kindling.objectLabels" (dict "name" "kindling-operator" "ctx" .) | nindent 4 }}
 data:
   cluster.yaml: |
-    apiVersion: kindlingai.dev/v1alpha1
-    kind: KindlingCluster
-    metadata:
-      name: default
-      labels:
-        {{- include "kindling.objectLabels" (dict "name" "kindling-operator" "ctx" .) | nindent 8 }}
-    spec:
-      {{- include "kindling.clusterSpec" . | nindent 6 }}
+    {{- include "kindling.cluster" . | nindent 4 }}
 ---
 apiVersion: batch/v1
 kind: Job
@@ -75,4 +84,5 @@ spec:
         - name: cluster
           configMap:
             name: {{ .Release.Name }}-cluster
+{{- end }}
 {{- end }}
