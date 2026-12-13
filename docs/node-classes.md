@@ -16,7 +16,42 @@ cluster:
         diskBudget: "65%"
 ```
 
-Use nonempty Kubernetes label selectors. Only matching GPU workers join automatically. Donation on those workers also requires a matching donation selector and a separate grant. Exclusion wins even over manual classes. Removing consent stops affected replicas, including all ranks of a distributed replica. Set `enabled: false` to use manual classes alone.
+Use nonempty Kubernetes label selectors. Only matching GPU workers join automatically. Exclusion wins even over manual classes. Removing consent stops affected replicas, including all ranks of a distributed replica. Set `enabled: false` to use manual classes alone.
+
+### Donation
+
+Donation is the portal's decision for each worker through a separate grant. Joining never grants it. The operator reports one `donation_policy` per worker, and the portal shows the reason when it blocks a grant:
+
+| Policy | Meaning |
+|---|---|
+| `portal` | The cluster allows donation. The portal grant decides. |
+| `blocked` | `donationSelector` is set and does not match this worker. |
+| `legacy` | The cluster predates the portal default and has no `donationSelector`. Opt in below. |
+| `unsupported` | The worker has no CUDA or ROCm GPU, or its class sets `gpu.access: None`. |
+
+Rules, in order:
+
+1. A nonempty `donationSelector` always restricts automatically joined workers, on every cluster. Matching workers are `portal`, the rest are `blocked`.
+2. Without a selector, a cluster created with this feature is `portal` for every automatically joined GPU worker. A cluster the operator had already observed stays `legacy`.
+3. `excludeSelector` removes the worker from the cluster, so it never donates.
+4. Workers in a [manual class](#manual-classes) keep today's rule: the portal grant alone decides. A selector does not widen or narrow them.
+
+The operator records the default once, in `status.donationDefault` (`Portal` or `Legacy`), before it joins any worker, and waits for the API server to return it. It never rewrites the value, and Helm, Argo CD and `kubectl apply` leave status alone. An unknown value reads as `Legacy`. If the record cannot be written, the operator stops that pass and retries, so no worker donates on an unrecorded decision. A CRD that does not keep the field stops the operator with `KindlingCluster status did not keep donationDefault`. Upgrade the chart so the CRDs update first.
+
+A cluster counts as observed before when its status holds anything besides `donationDefault`, including only error conditions, or when any `KindlingNode` exists, including leftovers. Deleting and recreating the `KindlingCluster` (for example with an Argo CD `Replace` sync or after pruning it) makes a new cluster that gets the `Portal` default. Keep `Prune=false` on it, as the chart does when `applyJob.enabled` is `false`.
+
+To opt an existing cluster in, set a selector that matches the enrolled workers. The same selector later keeps working as a restriction:
+
+```yaml
+cluster:
+  discovery:
+    donationSelector:
+      matchLabels: {kindlingai.dev/inference: "true"}   # the label your inferenceSelector uses
+```
+
+To keep a new cluster from donating, set a selector no worker matches, such as `matchLabels: {kindlingai.dev/donation: "true"}` and label no node. Selectors that are empty, misspelled or malformed fail validation (`InvalidDiscovery`). They are never read as unset.
+
+`status.discoveredNodes[].donationPolicy` shows the policy per worker. `status.donatedSeconds` on each `KindlingNode` counts only the seconds an encoder pod really encoded. Time the gate allowed while the pod was pending, crashing or idle is not counted.
 
 The profiles are `nvidia`, `dgx-spark`, `amd` and `amd-strix-halo`. Override only differences: `name`, `gpu.resourceName`, `gpu.runtimeClassName`, `gpu.supplementalGroups`, `rdma.resourceName`, `storeHostPath`, `diskBudget`, `minFree` or `mentatAnnounceIfaces`. Use `discovery.storeHostPath` to keep an existing shared path convention across profiles. Automatic classes use device resources, not privileged host access for missing GPU or RDMA resources. For special runtime requirements or a control-plane GPU, configure a manual class.
 

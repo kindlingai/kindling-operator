@@ -164,6 +164,14 @@ spec:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
                 type: array
+              donatedSeconds:
+                description: |-
+                  Seconds an encoder pod was really encoding for donation. Operator-owned: the agent's
+                  gate total also counts time its pod was pending or crashing.
+                format: uint64
+                minimum: 0.0
+                nullable: true
+                type: integer
               encoder:
                 nullable: true
                 properties:

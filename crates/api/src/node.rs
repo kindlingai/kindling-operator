@@ -72,6 +72,10 @@ pub struct NodeStatus {
     /// Sum of the budgets of replica ranks placed here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocated_bytes: Option<u64>,
+    /// Seconds an encoder pod was really encoding for donation. Operator-owned: the agent's
+    /// gate total also counts time its pod was pending or crashing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donated_seconds: Option<u64>,
     /// For example `contribution/<id>`; placement skips the node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserved_for: Option<String>,

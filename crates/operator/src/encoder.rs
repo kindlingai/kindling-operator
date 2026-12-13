@@ -125,6 +125,26 @@ fn image(repo: &str, version: &str, backend: &str) -> String {
     format!("{repo}:{version}{suffix}")
 }
 
+/// `nodes[].donation_policy` of the portal protocol, from operator-derived state alone:
+/// `spec._donationPolicy` is rewritten on every reconcile and CR-supplied copies are dropped.
+/// A node the operator did not classify is `blocked`.
+pub fn donation_policy(spec: &Value, n: &Value) -> &'static str {
+    let backend = n["status"]["inventory"]["backend"]
+        .as_str()
+        .unwrap_or_default();
+    let no_gpu = class(spec, n)["gpu"]["access"].as_str() == Some("None");
+    if no_gpu
+        || !(backend.is_empty() || matches!(backend.to_ascii_lowercase().as_str(), "cuda" | "rocm"))
+    {
+        return "unsupported";
+    }
+    match spec["_donationPolicy"][name(n)].as_str() {
+        Some("portal") => "portal",
+        Some("legacy") => "legacy",
+        _ => "blocked",
+    }
+}
+
 /// Which nodes run an encoder, and which kind.
 fn plan(spec: &Value, nodes: &[Value], desired: &Value) -> Plan {
     let repo = nonempty(&spec["encoder"]["repository"]).unwrap_or("ghcr.io/kindlingai/exlr8enc");
@@ -146,13 +166,13 @@ fn plan(spec: &Value, nodes: &[Value], desired: &Value) -> Plan {
     }
     let mut plan = Plan::default();
     for (node, (kind, per, contribution)) in asks {
-        // Donation consent is the node owner's: no portal grant overrides an explicit `false`.
-        if spec["_donationAllowed"][&node] == false {
-            continue;
-        }
         let Some(n) = nodes.iter().find(|n| name(n) == node) else {
             continue;
         };
+        // Donation consent is the node owner's: no portal grant overrides it.
+        if matches!(donation_policy(spec, n), "blocked" | "legacy") {
+            continue;
+        }
         let id = contribution
             .and_then(|c| nonempty(&c["id"]))
             .map(str::to_owned);
@@ -522,11 +542,11 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 pub fn report(n: &Value) -> Value {
     let gate = &n["status"]["encoder"];
     let st = state();
-    let e = st
+    let observed = st
         .view
         .get(name(n))
-        .filter(|v| !gate.is_null() || v["activeSecondsTotal"].is_u64())
-        .unwrap_or(gate);
+        .filter(|v| !gate.is_null() || v["activeSecondsTotal"].is_u64());
+    let e = observed.unwrap_or(gate);
     let Some(state) = e["state"].as_str().filter(|s| !s.is_empty()) else {
         return Value::Null;
     };
@@ -541,9 +561,20 @@ pub fn report(n: &Value) -> Value {
     let id = (kind == "contribution")
         .then(|| e["id"].as_str().or(contribution))
         .flatten();
-    json!({"kind": kind, "id": id, "state": state,
-        "active_s_total": e["activeSecondsTotal"].as_u64()
-            .or_else(|| gate["activeSecondsTotal"].as_u64()).unwrap_or_default()})
+    // On restart the agent gate can be open before the first pod observation.
+    let state = if kind == "donate" && observed.is_none() && state == "encoding" {
+        "waiting"
+    } else {
+        state
+    };
+    let total = if kind == "donate" {
+        observed
+            .and_then(|v| v["activeSecondsTotal"].as_u64())
+            .or_else(|| n["status"]["donatedSeconds"].as_u64())
+    } else {
+        e["activeSecondsTotal"].as_u64()
+    };
+    json!({"kind": kind, "id": id, "state": state, "active_s_total": total.unwrap_or_default()})
 }
 
 fn accrue(st: &mut State, node: &str, id: &str, saved: u64, active: bool, now: Instant) -> u64 {
@@ -963,7 +994,13 @@ pub async fn reconcile(
                     continue;
                 };
                 let s = forced.unwrap_or_else(|| donate_state(&gate, pod_state));
-                set_state(&mut st, n, kind, None, &s, None);
+                // The agent's gate counts time it allowed encoding, whether or not an encoder
+                // ran. Only seconds in which the pod really encoded count as donated.
+                let saved = n["status"]["donatedSeconds"].as_u64().unwrap_or_default();
+                let key = format!("donate/{node}");
+                let total = accrue(&mut st, &key, "donate", saved, s == "encoding", now);
+                n["status"]["donatedSeconds"] = json!(total);
+                set_state(&mut st, n, kind, None, &s, Some(total));
             }
             Kind::Contribution => {
                 let s = forced.unwrap_or_else(|| pod_state.to_owned());
@@ -1003,7 +1040,9 @@ mod tests {
 
     fn cluster() -> Value {
         json!({"spec": {"encoder": {"repository": "reg/exlr8enc"},
-                        "imagePullSecrets": [{"name": "pull"}]}})
+                        "imagePullSecrets": [{"name": "pull"}],
+                        "_donationPolicy": {"a": "portal", "b": "portal", "c": "portal",
+                                            "m": "portal", "m2": "portal", "r": "portal"}}})
     }
 
     fn class(gpu: Value) -> Value {
@@ -1050,7 +1089,8 @@ mod tests {
     #[test]
     fn donation_consent_overrules_every_portal_grant() {
         let mut spec = cluster()["spec"].clone();
-        spec["_donationAllowed"] = json!({"a": false, "b": true, "r": false});
+        spec["_donationPolicy"]["a"] = json!("blocked");
+        spec["_donationPolicy"]["r"] = json!("legacy");
         let mut ns = nodes();
         ns.push(node("m2", "metal"));
         let mut d = desired();
@@ -1066,12 +1106,48 @@ mod tests {
         assert_eq!(p.wants["c"].id.as_deref(), Some("c2"));
         assert!(
             p.unsupported.contains_key("m2"),
-            "absent entries keep the legacy behaviour"
+            "unsupported hardware is reported, not hidden by policy"
         );
         // a second contribution naming the node does not take it over either
-        spec["_donationAllowed"] = json!({"a": false});
+        spec["_donationPolicy"] = json!({"a": "blocked"});
         d["contributions"][0]["nodes"] = json!(["x"]);
         assert!(!plan(&spec, &ns, &d).wants.contains_key("a"));
+    }
+
+    #[test]
+    fn donation_policy_is_derived_from_operator_state_only() {
+        let mut spec = cluster()["spec"].clone();
+        spec["_donationPolicy"] = json!({"a": "portal", "b": "blocked", "c": "legacy", "gpu0": "portal",
+                                         "forged": "enabled"});
+        let p = |n: &Value| donation_policy(&spec, n);
+        assert_eq!(p(&node("a", "cuda")), "portal");
+        assert_eq!(p(&node("b", "cuda")), "blocked");
+        assert_eq!(p(&node("c", "rocm")), "legacy");
+        // Unknown values and unclassified nodes fail closed.
+        assert_eq!(p(&node("forged", "cuda")), "blocked");
+        assert_eq!(p(&node("nobody", "cuda")), "blocked");
+        // A node still inventorying keeps its policy; hardware that cannot donate says so.
+        assert_eq!(p(&node("a", "")), "portal");
+        assert_eq!(p(&node("a", "host")), "unsupported");
+        assert_eq!(p(&node("b", "metal")), "unsupported");
+        let mut cpu = node("gpu0", "cuda");
+        spec["nodeClasses"] = json!([{"name": "c", "gpu": {"access": "None"}}]);
+        assert_eq!(donation_policy(&spec, &cpu), "unsupported");
+        // The node object cannot grant itself anything.
+        cpu["status"]["donationPolicy"] = json!("portal");
+        cpu["metadata"]["annotations"] = json!({"kindlingai.dev/donation-policy": "portal"});
+        spec["_donationPolicy"]["gpu0"] = json!("blocked");
+        spec["nodeClasses"] = json!([]);
+        assert_eq!(donation_policy(&spec, &cpu), "blocked");
+    }
+
+    #[test]
+    fn unclassified_nodes_never_donate() {
+        let mut spec = cluster()["spec"].clone();
+        spec["_donationPolicy"] = json!({});
+        let p = plan(&spec, &nodes(), &desired());
+        assert!(p.wants.is_empty());
+        assert!(p.unsupported.is_empty() && p.undecided.is_empty());
     }
 
     #[test]
@@ -1556,7 +1632,10 @@ mod tests {
     #[test]
     fn reporting_a_starting_pod_does_not_latch_the_donation_gate() {
         let mut n = node("starting", "cuda");
-        n["status"]["encoder"] = json!({"state":"encoding", "activeSecondsTotal":7});
+        n["status"]["encoder"] = json!({"state":"encoding", "activeSecondsTotal":700});
+        n["status"]["donatedSeconds"] = json!(7);
+        assert_eq!(report(&n)["state"], "waiting");
+        assert_eq!(report(&n)["active_s_total"], 7);
         state().view.insert(
             "starting".into(),
             json!({"kind":"donate", "state":"waiting"}),

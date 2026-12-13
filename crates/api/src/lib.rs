@@ -23,6 +23,9 @@ pub const GROUP: &str = "kindlingai.dev";
 /// Server-side-apply field managers.
 pub const MANAGER_OPERATOR: &str = "kindling-operator";
 pub const MANAGER_NODE_AGENT: &str = "kindling-node-agent";
+/// Sole owner of `KindlingCluster` `status.donationDefault`, so the operator's other status
+/// writes (which replace everything under `MANAGER_OPERATOR`) never prune it.
+pub const MANAGER_DONATION_DEFAULT: &str = "kindling-operator-donation-default";
 
 /// On every object the operator renders (value `kindling-operator`), and on portal-owned
 /// `KindlingModel`s (value `portal`).

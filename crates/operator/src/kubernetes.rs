@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Utc;
-use kindling_api::{LABEL_MANAGED_BY, MANAGER_OPERATOR};
+use kindling_api::{DonationDefault, LABEL_MANAGED_BY, MANAGER_DONATION_DEFAULT, MANAGER_OPERATOR};
 use kube::{
     Api, Client,
     api::{
@@ -176,6 +176,37 @@ impl Context {
                 &Patch::Apply(body),
             )
             .await?;
+        Ok(())
+    }
+    /// Records `status.donationDefault` under its own field manager, so the operator's other
+    /// status writes cannot prune it, and succeeds only once the API server returns it. A CRD
+    /// that drops the field fails here instead of letting the decision change on a later pass.
+    /// The resourceVersion makes a concurrent writer a conflict, never an overwrite.
+    pub async fn record_donation_default(
+        &self,
+        cluster: &Value,
+        value: DonationDefault,
+    ) -> Result<()> {
+        let want = serde_json::to_value(value)?;
+        let body = json!({
+            "apiVersion": cluster["apiVersion"], "kind": "KindlingCluster",
+            "metadata": {"name": name(cluster), "uid": cluster["metadata"]["uid"],
+                         "resourceVersion": cluster["metadata"]["resourceVersion"]},
+            "status": {"donationDefault": want},
+        });
+        let saved = self
+            .api("KindlingCluster")
+            .patch_status(
+                name(cluster),
+                &PatchParams::apply(MANAGER_DONATION_DEFAULT),
+                &Patch::Apply(body),
+            )
+            .await?;
+        let saved = serde_json::to_value(saved)?;
+        ensure!(
+            saved["status"]["donationDefault"] == want,
+            "KindlingCluster status did not keep donationDefault; update the CRDs"
+        );
         Ok(())
     }
     pub async fn delete(&self, kind: &str, id: &str, force: bool) -> Result<()> {

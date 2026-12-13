@@ -339,7 +339,7 @@ impl Portal {
                 "allow_portal_compaction": cluster["spec"]["engine"]["allowPortalCompaction"] == true,
                 "allow_reservation_only": cluster["spec"]["engine"]["allowReservationOnly"] == true,
             },
-            "nodes": nodes_report(nodes, Utc::now()),
+            "nodes": nodes_report(&cluster["spec"], nodes, Utc::now()),
             "replicas": replicas_report(cluster, models, &self.desired),
             "buckets": serde_json::to_value(buckets.as_deref().unwrap_or_default())?,
         });
@@ -556,7 +556,7 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
 
-fn nodes_report(nodes: &[Value], now: DateTime<Utc>) -> Vec<Value> {
+fn nodes_report(spec: &Value, nodes: &[Value], now: DateTime<Utc>) -> Vec<Value> {
     nodes
         .iter()
         .filter(|n| n["status"]["inventory"].is_object())
@@ -596,6 +596,7 @@ fn nodes_report(nodes: &[Value], now: DateTime<Utc>) -> Vec<Value> {
                 "live": live_report(&n["status"], now),
                 "net": net_report(&n["status"]["net"]),
                 "encoder": crate::encoder::report(n),
+                "donation_policy": crate::encoder::donation_policy(spec, n),
             })
         })
         .collect()
@@ -1479,6 +1480,20 @@ mod tests {
     }
 
     #[test]
+    fn nodes_report_the_donation_policy() {
+        let now = Utc::now();
+        let mut cpu = node();
+        cpu["metadata"]["name"] = json!("cpu-1");
+        cpu["status"]["inventory"]["backend"] = json!("host");
+        let mut cuda = node();
+        cuda["status"]["inventory"]["backend"] = json!("cuda");
+        let spec = json!({"_donationPolicy": {"spark-1": "legacy", "cpu-1": "portal"}});
+        let r = nodes_report(&spec, &[cuda, cpu], now);
+        assert_eq!(r[0]["donation_policy"], "legacy");
+        assert_eq!(r[1]["donation_policy"], "unsupported");
+    }
+
+    #[test]
     fn nodes_are_reported_in_agent_shapes() {
         let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:50Z")
             .unwrap()
@@ -1486,7 +1501,7 @@ mod tests {
         let mut bare = node();
         bare["metadata"]["name"] = json!("fresh");
         bare["status"]["inventory"] = Value::Null;
-        let report = nodes_report(&[node(), bare], now);
+        let report = nodes_report(&Value::Null, &[node(), bare], now);
         assert_eq!(report.len(), 1);
         let n = &report[0];
         assert_eq!(n["name"], "spark-1");
@@ -1501,7 +1516,7 @@ mod tests {
         assert_eq!(n["net"]["interfaces"][0]["rdma"], json!(["mlx5_0"]));
         assert_eq!(
             n["encoder"],
-            json!({"kind": "donate", "id": null, "state": "encoding", "active_s_total": 7})
+            json!({"kind": "donate", "id": null, "state": "waiting", "active_s_total": 0})
         );
 
         // Cache telemetry is optional and reported only when complete.
@@ -1510,15 +1525,19 @@ mod tests {
         with["status"]["components"]["modelLoader"]["cache"] = json!({"usedBytes": 5, "budgetBytes": 10,
             "evictableBytes": 2, "minFreeBytes": 1});
         assert_eq!(
-            nodes_report(&[with.clone()], now)[0]["live"]["cache"],
+            nodes_report(&Value::Null, &[with.clone()], now)[0]["live"]["cache"],
             json!({"used_bytes": 5, "budget_bytes": 10, "evictable_bytes": 2, "min_free_bytes": 1})
         );
         with["status"]["components"]["modelLoader"]["cache"]["usedBytes"] = Value::Null;
-        assert!(nodes_report(&[with], now)[0]["live"].get("cache").is_none());
+        assert!(
+            nodes_report(&Value::Null, &[with], now)[0]["live"]
+                .get("cache")
+                .is_none()
+        );
 
         // Live figures older than a minute are withheld rather than reported as current.
         let later = now + chrono::Duration::seconds(120);
-        assert!(nodes_report(&[node()], later)[0]["live"].is_null());
+        assert!(nodes_report(&Value::Null, &[node()], later)[0]["live"].is_null());
 
         // Host CPU nodes normalize shares_host_memory and fall back zero deviceMemoryBytes to host RAM.
         let mut cpu = node();
@@ -1529,7 +1548,7 @@ mod tests {
         cpu["status"]["inventory"]["sharesHostMemory"] = json!(false);
         cpu["status"]["inventory"]["deviceMemoryBytes"] = json!(0);
         cpu["status"]["inventory"]["hostMemoryBytes"] = json!(32);
-        let cpu_rep = &nodes_report(&[cpu], now)[0]["machine"];
+        let cpu_rep = &nodes_report(&Value::Null, &[cpu], now)[0]["machine"];
         assert_eq!(cpu_rep["shares_host_memory"], true);
         assert_eq!(cpu_rep["device_memory_bytes"], 32);
         assert_eq!(cpu_rep["host_memory_bytes"], 32);

@@ -103,6 +103,17 @@ async fn reconcile(
     let Some(cluster) = clusters.iter_mut().find(|o| name(o) == "default") else {
         return Ok(());
     };
+    // Nothing else may write this cluster's status before the default is recorded and
+    // acknowledged, and nothing joins until then. Any failure here stops the pass.
+    let donation_default = match discovery::recorded_default(&cluster["status"]) {
+        Some(d) => d,
+        None => {
+            let nodes = ctx.list("KindlingNode").await?;
+            let d = discovery::initial_default(&cluster["status"], &nodes);
+            ctx.record_donation_default(cluster, d).await?;
+            d
+        }
+    };
     let mut spec = serde_json::to_value(serde_json::from_value::<ClusterSpec>(
         cluster["spec"].take(),
     )?)?;
@@ -126,7 +137,7 @@ async fn reconcile(
     } else {
         vec![]
     };
-    let discovered = match discovery::expand(&mut spec, &kube_nodes, &runtimes) {
+    let discovered = match discovery::expand(&mut spec, &kube_nodes, &runtimes, donation_default) {
         Ok(inventory) => inventory,
         Err(error) => {
             ctx.status(
