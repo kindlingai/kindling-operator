@@ -554,4 +554,146 @@ mod tests {
         t.set_proxy_error(Some("port_in_use".into())).await;
         assert!(!t.ready());
     }
+
+    #[tokio::test]
+    async fn gateway_routes_detect_workload_over_multipart_json_and_query() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::{
+            Method, Request, Response, StatusCode, body::Incoming, server::conn::http1,
+            service::service_fn,
+        };
+        use hyper_util::rt::TokioIo;
+        use kindling::{
+            metrics::MetricsStore,
+            proxy::{IdleTracker, ProxyContext, handle_request},
+        };
+        use tokio::net::TcpListener;
+
+        // Spin up a loopback mock Tessera pod for `yolo26m` (handles HTTP/1.1 keep-alive).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let backend = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let io = TokioIo::new(stream);
+                let hits_conn = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hits_req = Arc::clone(&hits_conn);
+                        async move {
+                            hits_req.fetch_add(1, Ordering::SeqCst);
+                            let path = req.uri().path().to_owned();
+                            let auth = req
+                                .headers()
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let _ = req.into_body().collect().await;
+                            let body = json!({
+                                "model": "yolo26m",
+                                "path": path,
+                                "auth_ok": auth == "Bearer internal",
+                                "detections": []
+                            });
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body.to_string())))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let yolo_recipe = "name = \"yolo26m\"\n[weights]\nhf = \"Ultralytics/YOLO26@070ac3c51435984d992ba92eb3f234daf4e4500d\"\nfile = \"yolo26m.pt\"\n[serve]\ntask = \"detect\"\nserved_model_name = \"yolo26m\"\n";
+        let m = model(
+            "yolo26m",
+            json!({
+                "spec": {"workload": "detect", "recipe": {"toml": yolo_recipe}},
+                "status": {"replicas": [{"index": 0, "state": "running", "endpoint": addr.to_string(),
+                    "ranks": [{"rank": 0, "instanceId": "yolo-i0"}]}]}
+            }),
+        );
+        let t = Arc::new(table(vec![m]));
+        let eps = t.endpoints().await;
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0].workload, "detect");
+        assert_eq!(eps[0].model_name, "yolo26m");
+
+        // Switch settings to loopback bind so we test full proxy dispatch without hardcoding a sha256.
+        t.settings.send_modify(|s| s.bind = "127.0.0.1".into());
+        let metrics = MetricsStore::new();
+        let ctx = ProxyContext::with_route_table(
+            Arc::clone(&t) as Arc<dyn RouteTable>,
+            None,
+            Arc::clone(&metrics),
+            IdleTracker::new(),
+        );
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+
+        // 1. Multipart POST /v1/detect
+        let boundary = "----GwDetect";
+        let mp = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nyolo26m\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nJPG\r\n\
+             --{boundary}--\r\n"
+        );
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/detect")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Full::new(Bytes::from(mp)).map_err(|e| match e {}).boxed())
+            .unwrap();
+        let resp = handle_request(ctx.clone(), peer, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["model"], "yolo26m");
+        assert_eq!(body["path"], "/v1/detect");
+        assert_eq!(body["auth_ok"], true);
+
+        // 2. JSON POST /v1/detect
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/detect")
+            .header("content-type", "application/json")
+            .body(
+                Full::new(Bytes::from(r#"{"model":"yolo26m","image":"AA=="}"#))
+                    .map_err(|e| match e {})
+                    .boxed(),
+            )
+            .unwrap();
+        let resp = handle_request(ctx.clone(), peer, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 3. Raw image/jpeg POST /v1/detect?model=yolo26m
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/detect?model=yolo26m")
+            .header("content-type", "image/jpeg")
+            .body(
+                Full::new(Bytes::from_static(b"\xff\xd8\xff"))
+                    .map_err(|e| match e {})
+                    .boxed(),
+            )
+            .unwrap();
+        let resp = handle_request(ctx, peer, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        backend.abort();
+    }
 }

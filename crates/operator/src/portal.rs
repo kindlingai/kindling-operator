@@ -566,6 +566,15 @@ fn nodes_report(nodes: &[Value], now: DateTime<Utc>) -> Vec<Value> {
                 .as_str()
                 .filter(|h| !h.is_empty())
                 .unwrap_or(name(n));
+            let backend = text(inv, "backend");
+            let is_host = backend.eq_ignore_ascii_case("host");
+            let host_mem = inv["hostMemoryBytes"].as_u64().unwrap_or_default();
+            let raw_dev_mem = inv["deviceMemoryBytes"].as_u64().unwrap_or_default();
+            let dev_mem = if is_host && raw_dev_mem == 0 {
+                host_mem
+            } else {
+                raw_dev_mem
+            };
             json!({
                 "name": name(n),
                 "class": n["status"]["nodeClass"],
@@ -577,12 +586,12 @@ fn nodes_report(nodes: &[Value], now: DateTime<Utc>) -> Vec<Value> {
                     "os": text(inv, "os"),
                     "arch": text(inv, "arch"),
                     "device": text(inv, "device"),
-                    "backend": text(inv, "backend"),
+                    "backend": backend,
                     "device_arch": text(inv, "deviceArch"),
                     "driver": text(inv, "driver"),
-                    "shares_host_memory": inv["sharesHostMemory"] == true,
-                    "device_memory_bytes": inv["deviceMemoryBytes"].as_u64().unwrap_or_default(),
-                    "host_memory_bytes": inv["hostMemoryBytes"].as_u64().unwrap_or_default(),
+                    "shares_host_memory": inv["sharesHostMemory"] == true || is_host,
+                    "device_memory_bytes": dev_mem,
+                    "host_memory_bytes": host_mem,
                 },
                 "live": live_report(&n["status"], now),
                 "net": net_report(&n["status"]["net"]),
@@ -1510,6 +1519,20 @@ mod tests {
         // Live figures older than a minute are withheld rather than reported as current.
         let later = now + chrono::Duration::seconds(120);
         assert!(nodes_report(&[node()], later)[0]["live"].is_null());
+
+        // Host CPU nodes normalize shares_host_memory and fall back zero deviceMemoryBytes to host RAM.
+        let mut cpu = node();
+        cpu["metadata"]["name"] = json!("cpu-1");
+        cpu["status"]["inventory"]["backend"] = json!("host");
+        cpu["status"]["inventory"]["device"] = json!("CPU");
+        cpu["status"]["inventory"]["deviceArch"] = json!("cpu");
+        cpu["status"]["inventory"]["sharesHostMemory"] = json!(false);
+        cpu["status"]["inventory"]["deviceMemoryBytes"] = json!(0);
+        cpu["status"]["inventory"]["hostMemoryBytes"] = json!(32);
+        let cpu_rep = &nodes_report(&[cpu], now)[0]["machine"];
+        assert_eq!(cpu_rep["shares_host_memory"], true);
+        assert_eq!(cpu_rep["device_memory_bytes"], 32);
+        assert_eq!(cpu_rep["host_memory_bytes"], 32);
     }
 
     #[test]

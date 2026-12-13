@@ -43,7 +43,7 @@ Upgrading 0.1.0 to 0.2.0 is a `helm upgrade`; nothing in a 0.1.0 install has to 
 |---|---|---|
 | model-loader | `0.3.1` | Supports `--min-free` and reports evicted bytes. |
 | mentatd | `0.29.0` | |
-| Tessera (engine) | `0.7.2` | Uses the legacy `--api-key` flag. Newer and unversioned images must support `--api-key-file` when `apiKeySecretRef` is set. |
+| Tessera (engine) | `0.7.6` | Supports `--api-key-file` when `apiKeySecretRef` is set (tags through `0.7.2` fall back to the legacy `--api-key` flag). |
 | exlr8enc | `<commit>` from the portal | The ROCm image uses the `-rocm` suffix. Private images require an image pull secret. |
 | `kindling` crate | `kindlingai/cli` revision in `Cargo.toml` | Development builds can pin a commit. Releases require a published tag. |
 

@@ -208,6 +208,9 @@ mod tests {
         );
         let v = inventory(&machine("host", false, 0), "1", "host", None);
         assert_eq!(v["memoryTopology"], "none");
+        assert_eq!(v["backendSupported"], true);
+        let v = inventory(&machine("unknown", false, 0), "1", "unknown", None);
+        assert_eq!(v["memoryTopology"], "none");
         assert_eq!(v["backendSupported"], false);
     }
 

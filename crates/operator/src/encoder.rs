@@ -167,7 +167,8 @@ fn plan(spec: &Value, nodes: &[Value], desired: &Value) -> Plan {
             plan.undecided.insert(node);
             continue;
         };
-        if !matches!(backend.as_str(), "cuda" | "rocm") {
+        let no_gpu = class(spec, n)["gpu"]["access"].as_str() == Some("None");
+        if no_gpu || !matches!(backend.as_str(), "cuda" | "rocm") {
             plan.unsupported.insert(node, (kind, id));
             continue;
         }
@@ -343,8 +344,12 @@ fn deployment(r: &Render) -> Value {
     let w = r.want;
     let slug = slug(&w.node);
     let gpu = &r.class["gpu"];
-    let runtime = gpu["access"] == "Runtime";
-    let runtime_class = nonempty(&gpu["runtimeClassName"]);
+    let gpu_access = nonempty(&gpu["access"]).unwrap_or("Resource");
+    let runtime = gpu_access == "Runtime";
+    let no_gpu = gpu_access == "None";
+    let runtime_class = (!no_gpu)
+        .then(|| nonempty(&gpu["runtimeClassName"]))
+        .flatten();
     let state_path = nonempty(&r.class["stateHostPath"]).unwrap_or("/var/lib/kindling");
 
     let mut env = vec![json!({"name": "HOME", "value": "/work"})];
@@ -385,7 +390,9 @@ fn deployment(r: &Render) -> Value {
     let privileged = runtime && runtime_class.is_none();
     let mut limits = Map::new();
     limits.insert("memory".into(), json!("10Gi"));
-    if !runtime && let Some(res) = nonempty(&gpu["resourceName"]) {
+    if gpu_access == "Resource"
+        && let Some(res) = nonempty(&gpu["resourceName"])
+    {
         limits.insert(res.into(), json!(1));
     }
     if privileged {
@@ -424,12 +431,14 @@ fn deployment(r: &Render) -> Value {
     if let Some(rc) = runtime_class {
         pod.insert("runtimeClassName".into(), json!(rc));
     }
-    let groups = array(&gpu["supplementalGroups"]);
-    if !groups.is_empty() {
-        pod.insert(
-            "securityContext".into(),
-            json!({"supplementalGroups": groups}),
-        );
+    if !no_gpu {
+        let groups = array(&gpu["supplementalGroups"]);
+        if !groups.is_empty() {
+            pod.insert(
+                "securityContext".into(),
+                json!({"supplementalGroups": groups}),
+            );
+        }
     }
     let pull = array(&r.cluster["spec"]["imagePullSecrets"]);
     if !pull.is_empty() {
@@ -1429,6 +1438,48 @@ mod tests {
         let pod = &d["spec"]["template"]["spec"];
         assert_eq!(pod["runtimeClassName"], "nvidia");
         assert!(pod["containers"][0].get("securityContext").is_none());
+    }
+
+    #[test]
+    fn gpu_access_none_is_unsupported_and_omits_gpu_pod_fields() {
+        let mut c = cluster();
+        c["spec"]["nodeClasses"] = json!([
+            {"name": "cpu", "gpu": {"access": "None", "resourceName": "nvidia.com/gpu", "runtimeClassName": "nvidia", "supplementalGroups": [44]}}
+        ]);
+        let mut n = node("a", "cuda");
+        n["status"]["nodeClass"] = json!("cpu");
+        let mut d = desired();
+        d["contributions"] = json!([]);
+        let p = plan(&c["spec"], &[n], &d);
+        assert!(p.wants.is_empty());
+        assert!(p.unsupported.contains_key("a"));
+
+        let cpu_class = &c["spec"]["nodeClasses"][0];
+        let dep = render(&want(Kind::Donate, false, "i"), cpu_class, None, false);
+        let pod = &dep["spec"]["template"]["spec"];
+        let container = &pod["containers"][0];
+        assert!(pod.get("runtimeClassName").is_none());
+        assert!(pod.get("securityContext").is_none());
+        assert!(container.get("securityContext").is_none());
+        assert!(
+            container["resources"]["limits"]
+                .get("nvidia.com/gpu")
+                .is_none()
+        );
+        assert!(
+            !container["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == "NVIDIA_VISIBLE_DEVICES")
+        );
+        assert!(
+            pod["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| v["name"] != "dev")
+        );
     }
 
     fn pod(ready: bool, phase: &str) -> Value {

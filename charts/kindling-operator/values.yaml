@@ -61,7 +61,7 @@ cluster:
   #   selector: {matchLabels: {node.kubernetes.io/instance-type: dgx-spark}}
   #   tolerations: [{key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}]
   #   gpu:
-  #     access: Resource              # Resource | Runtime
+  #     access: Resource              # Resource | Runtime | None
   #     resourceName: nvidia.com/gpu
   #     runtimeClassName: ""
   #     supplementalGroups: []        # e.g. [44] for /dev/kfd
@@ -108,7 +108,7 @@ cluster:
     image: ghcr.io/kindlingai/mentatd:0.29.0
     # secretRef: {name: mentatd, key: MENTAT_SECRET}
   engine:
-    image: ghcr.io/kindlingai/tessera:0.7.2
+    image: ghcr.io/kindlingai/tessera:0.7.6
     # Admin gates for portal workloads that ask for execution.compact_memory or
     # execution.memory_policy: reservation. Portal requests are ignored while false.
     allowPortalCompaction: false

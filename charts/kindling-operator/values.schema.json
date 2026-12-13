@@ -83,7 +83,7 @@
               "gpu": {
                 "type": "object",
                 "properties": {
-                  "access": {"enum": ["Resource", "Runtime"]},
+                  "access": {"enum": ["Resource", "Runtime", "None"]},
                   "resourceName": {"type": "string"},
                   "runtimeClassName": {"type": "string"},
                   "supplementalGroups": {"type": "array", "items": {"type": "integer"}}
@@ -108,7 +108,7 @@
               "additionalProperties": false,
               "properties": {
                 "enabled": {"type": "boolean"},
-                "workloads": {"type": "array", "uniqueItems": true, "items": {"enum": ["llm", "embed", "image", "transcribe", "diarize", "speech"]}},
+                "workloads": {"type": "array", "uniqueItems": true, "items": {"enum": ["llm", "embed", "image", "transcribe", "diarize", "speech", "detect"]}},
                 "storageClassName": {"type": ["string", "null"]},
                 "size": {"type": "string", "minLength": 1},
                 "accessModes": {"enum": [["ReadWriteMany"], ["ReadWriteOnce"]]},

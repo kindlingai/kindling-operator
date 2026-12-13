@@ -31,7 +31,7 @@ cluster:
       selector: {matchLabels: {node.kubernetes.io/instance-type: amd-strix-halo}}
       tolerations: [{key: amd.com/gpu, operator: Exists, effect: NoSchedule}]
       gpu:
-        access: Resource                 # Resource | Runtime
+        access: Resource                 # Resource | Runtime | None
         resourceName: squat.ai/amdgpu
         runtimeClassName: ""
         supplementalGroups: [44]         # gid that owns /dev/kfd and /dev/dri
@@ -61,7 +61,7 @@ cluster:
 
 Each enrolled worker still runs one node agent, one local loader and, if enabled, one Mentat. Classes share DaemonSets when their pod settings agree:
 
-- Node agents split by runtime class, state path and store path.
+- Node agents split by GPU access (`None` vs GPU), runtime class, state path and store path.
 - Loaders split by store path and effective disk limits. The optional seed remains a separate Deployment.
 - The bundled Mentat reads interface tags by node from `kindling-mentat-interfaces`. Custom images keep their entrypoint and use separate sets for different tags.
 - Standard NVIDIA and AMD `Exists` / `NoSchedule` GPU tolerations can share a set. Different custom tolerations stay separate.
@@ -78,7 +78,9 @@ Chosen per class with `gpu.access`.
 
 **`Runtime`.** No device-plugin resource. Pods get `NVIDIA_VISIBLE_DEVICES=all` and `NVIDIA_DRIVER_CAPABILITIES=compute,utility`, which the NVIDIA container runtime honors for unprivileged pods. Without a `runtimeClassName` (AMD, or a runtime that is the node default) the pod runs privileged with hostPath `/dev` instead. Nothing limits how many pods share the device, so placement relies on memory budgets alone. If a cluster disables `NVIDIA_VISIBLE_DEVICES` for unprivileged pods, use `Resource`.
 
-Both modes honor `runtimeClassName` (for example `nvidia`) and `supplementalGroups` (AMD: `/dev/kfd` and `/dev/dri` are usually mode 0660 `root:video`, gid 44).
+**`None`.** CPU-only node class (`backend: host`). Model pods and the node agent skip GPU resource limits, `runtimeClassName`, `supplementalGroups` and NVIDIA environment variables; placement uses host memory (`hostMemoryBytes` / `hostAvailableBytes`) with default host headroom.
+
+`Resource` and `Runtime` honor `runtimeClassName` (for example `nvidia`) and `supplementalGroups` (AMD: `/dev/kfd` and `/dev/dri` are usually mode 0660 `root:video`, gid 44).
 
 The node agent always runs privileged, with `hostNetwork` and `hostPID`, because `tesserax machine` must see the host's GPU, memory and network and the agent matches GPU processes to their owners. It has no memory limit so it reports host memory, not a cgroup cap.
 

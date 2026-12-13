@@ -87,6 +87,7 @@ pub enum Workload {
     Transcribe,
     Diarize,
     Speech,
+    Detect,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]

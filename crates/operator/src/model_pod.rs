@@ -94,7 +94,7 @@ fn flag_at(v: &Value, ptr: &str) -> bool {
 pub fn image(model: &Value, cluster: &Value) -> String {
     str_at(model, "/spec/image")
         .or_else(|| str_at(cluster, "/spec/engine/image"))
-        .unwrap_or("ghcr.io/kindlingai/tessera:0.7.2")
+        .unwrap_or("ghcr.io/kindlingai/tessera:0.7.6")
         .to_string()
 }
 
@@ -179,8 +179,12 @@ pub fn pod(i: &PodIn) -> Value {
         .pointer("/spec/apiKeySecretRef")
         .filter(|r| r.is_object());
     let gpu = i.class.get("gpu").unwrap_or(&Value::Null);
-    let runtime = str_at(gpu, "/access") == Some("Runtime");
-    let runtime_class = str_at(gpu, "/runtimeClassName");
+    let gpu_access = str_at(gpu, "/access").unwrap_or("Resource");
+    let runtime = gpu_access == "Runtime";
+    let no_gpu = gpu_access == "None";
+    let runtime_class = (!no_gpu)
+        .then(|| str_at(gpu, "/runtimeClassName"))
+        .flatten();
     let rdma = str_at(i.class, "/rdma/resourceName");
     let state_path = str_at(i.class, "/stateHostPath").unwrap_or("/var/lib/kindling");
     let store_path = str_at(i.class, "/storeHostPath").unwrap_or("/var/lib/model-loader");
@@ -250,7 +254,9 @@ pub fn pod(i: &PodIn) -> Value {
     // Privileged covers /dev (and so /dev/infiniband); otherwise only the missing pieces are added.
     let mut privileged = runtime && runtime_class.is_none();
     let mut limits = Map::new();
-    if !runtime && let Some(r) = str_at(gpu, "/resourceName") {
+    if gpu_access == "Resource"
+        && let Some(r) = str_at(gpu, "/resourceName")
+    {
         limits.insert(r.into(), json!(1));
     }
     if multi {
@@ -268,13 +274,16 @@ pub fn pod(i: &PodIn) -> Value {
         mounts.push(json!({"name": "dev", "mountPath": "/dev"}));
     }
     let mut requests = Map::new();
-    if let (Some(m), true) = (
-        memory,
-        i.node
-            .pointer("/status/inventory/sharesHostMemory")
-            .and_then(Value::as_bool)
-            == Some(true),
-    ) {
+    let shares_host = i
+        .node
+        .pointer("/status/inventory/sharesHostMemory")
+        .and_then(Value::as_bool)
+        == Some(true)
+        || i.node
+            .pointer("/status/inventory/backend")
+            .and_then(Value::as_str)
+            .is_some_and(|b| b.eq_ignore_ascii_case("host"));
+    if let (Some(m), true) = (memory, shares_host) {
         requests.insert("memory".into(), json!(m.to_string()));
         limits.insert("memory".into(), json!((m + CGROUP_EXTRA_BYTES).to_string()));
     } else {
@@ -358,12 +367,14 @@ pub fn pod(i: &PodIn) -> Value {
     if let Some(r) = runtime_class {
         spec.insert("runtimeClassName".into(), json!(r));
     }
-    let groups = list_at(gpu, "/supplementalGroups");
-    if !groups.is_empty() {
-        spec.insert(
-            "securityContext".into(),
-            json!({"supplementalGroups": groups}),
-        );
+    if !no_gpu {
+        let groups = list_at(gpu, "/supplementalGroups");
+        if !groups.is_empty() {
+            spec.insert(
+                "securityContext".into(),
+                json!({"supplementalGroups": groups}),
+            );
+        }
     }
     let pull = list_at(i.cluster, "/spec/imagePullSecrets");
     if !pull.is_empty() {
@@ -665,6 +676,38 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|v| v["hostPath"]["path"] == "/dev")
+        );
+    }
+
+    #[test]
+    fn gpu_access_none_skips_gpu_settings_and_caps_host_memory() {
+        let model = json!({"metadata": {"name": "yolo"}, "spec": {
+            "recipe": {"toml": "x"}, "workload": "detect", "memoryBytes": 500_000_000}});
+        let cl = class(json!({
+            "access": "None",
+            "resourceName": "nvidia.com/gpu",
+            "runtimeClassName": "nvidia",
+            "supplementalGroups": [44]
+        }));
+        let n = json!({"metadata": {"name": "cpu-node"}, "status": {"address": "10.0.0.2",
+            "inventory": {"backend": "host", "sharesHostMemory": false}}});
+        let p = pod(&input(&model, &cluster(), &cl, &n, 0, 1));
+        let c = &p["spec"]["containers"][0];
+        assert!(c["resources"]["limits"].get("nvidia.com/gpu").is_none());
+        assert!(p["spec"].get("runtimeClassName").is_none());
+        assert!(p["spec"].get("securityContext").is_none());
+        assert!(c.get("securityContext").is_none());
+        assert!(
+            !c["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == "NVIDIA_VISIBLE_DEVICES")
+        );
+        assert_eq!(c["resources"]["requests"]["memory"], "500000000");
+        assert_eq!(
+            c["resources"]["limits"]["memory"],
+            (500_000_000u64 + CGROUP_EXTRA_BYTES).to_string()
         );
     }
 
