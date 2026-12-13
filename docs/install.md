@@ -71,6 +71,14 @@ applyJob:
 
 Allow `kindlingai.dev/KindlingCluster` in the AppProject's `clusterResourceWhitelist`. Sync the CRDs with the chart or install them first. Argo CD applies the cluster manifest directly, without a bootstrap Job. Plain `helm install` needs the default Job unless the CRDs already exist.
 
+On the Argo CD **Application**, enable server-side diff. Kubernetes fills in defaults inside `spec.nodeClasses`; comparing the raw list can leave a healthy cluster `OutOfSync` after a successful sync.
+
+```yaml
+metadata:
+  annotations:
+    argocd.argoproj.io/compare-options: ServerSideDiff=true
+```
+
 For an existing Argo CD install, keep the same release name, namespace and cluster values and sync in place. Do not use Force or Replace. Verify the UID with `kubectl get kindlingcluster default -o jsonpath='{.metadata.uid}'` before and after. The cluster is protected from pruning and application deletion because deleting it removes the workloads it owns. `cluster.create: false` still omits the cluster in either mode.
 
 ## Portal
