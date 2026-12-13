@@ -22,7 +22,7 @@ The profiles are `nvidia`, `dgx-spark`, `amd` and `amd-strix-halo`. Override onl
 
 ## Manual classes
 
-The first matching manual class wins over any automatic profile. An empty manual selector matches every Node. Per class the operator renders one DaemonSet each for the node agent, model-loader and mentat (`kindling-node-agent-<class>`, `kindling-model-loader-<class>`, `kindling-mentat-<class>`) and one `KindlingNode` per matching Node. The operator labels each joined Node `kindlingai.dev/node-class=<class>` (and removes the label when the Node stops matching); the DaemonSets select on it.
+The first matching manual class wins over any automatic profile. An empty manual selector matches every Node. The operator creates a `KindlingNode` for each matching Node and labels it `kindlingai.dev/node-class=<class>`.
 
 ```yaml
 cluster:
@@ -56,6 +56,19 @@ cluster:
 | `minFree` | Space to keep free on the local store filesystem, including space used by other apps. The bundled loader defaults to `15%`. Set this explicitly with a custom image that supports `--min-free`. Use `""` to disable it. |
 | `headroomBytes` | Memory kept free per node for automatic placement. Default: `kindling::proto::default_headroom_bytes` for the device. |
 | `mentatAnnounceIfaces` | `MENTAT_ANNOUNCE_IFACES`, interface tags for RDMA island probing, for example `en*f*np*=connectx+rdma,enP7s7=lan`. |
+
+## Shared DaemonSets
+
+Each enrolled worker still runs one node agent, one local loader and, if enabled, one Mentat. Classes share DaemonSets when their pod settings agree:
+
+- Node agents split by runtime class, state path and store path.
+- Loaders split by store path and effective disk limits. The optional seed remains a separate Deployment.
+- The bundled Mentat reads interface tags by node from `kindling-mentat-interfaces`. Custom images keep their entrypoint and use separate sets for different tags.
+- Standard NVIDIA and AMD `Exists` / `NoSchedule` GPU tolerations can share a set. Different custom tolerations stay separate.
+
+Use `kubectl get ds -n kindling-system -L app.kubernetes.io/name` rather than matching a class suffix. The `kindlingai.dev/classes` annotation lists the classes each set serves. The operator assigns and removes the `kindlingai.dev/agent-group`, `loader-group` and `mentat-group` node labels; don't set them by hand.
+
+During upgrades from per-class sets, the operator waits for the previous pod to exit before admitting its replacement. It waits for readiness before moving another worker for that component. A host-network rank defers its Mentat change (`MentatUpdatePending`); the old set remains until the rank stops. Don't delete the old sets manually.
 
 ## GPU access
 

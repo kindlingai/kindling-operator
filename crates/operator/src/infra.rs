@@ -1,19 +1,30 @@
 //! Pure renderers for the cluster-wide infrastructure of a `KindlingCluster`.
 //!
 //! `render` takes the cluster spec (camelCase JSON, as stored), the release namespace and the
-//! sorted node IPs, and returns every namespaced object the operator applies: per node class a
-//! node-agent, model-loader and mentat DaemonSet; the model-loader root Deployment (seed store
-//! only) with its selection ConfigMap; and the two model-loader Services. Owner references,
-//! pruning, the catalog, selections and the mentat Secret are the caller's job.
+//! sorted node IPs, and returns every namespaced object the operator applies: the mentat
+//! interfaces ConfigMap; node-agent, model-loader and mentat DaemonSets, one per distinct
+//! role-specific pod (classes that render the same pod share it); the model-loader root
+//! Deployment (seed store only) with its selection ConfigMap; and the two model-loader Services.
+//! A DaemonSet runs only on enrolled nodes (`NODE_CLASS_LABEL` set) labelled
+//! `<component group label>=<its name>`; the caller assigns those labels from the
+//! `CLASSES_ANNOTATION` of each DaemonSet. Owner references, pruning, the catalog, selections and
+//! the mentat Secret are the caller's job.
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 
 mod seed;
 pub use seed::prefer_seed;
 
 pub const NODE_CLASS_LABEL: &str = "kindlingai.dev/node-class";
+pub const LOADER_GROUP: &str = "kindlingai.dev/loader-group";
+pub const MENTAT_GROUP: &str = "kindlingai.dev/mentat-group";
+pub const AGENT_GROUP: &str = "kindlingai.dev/agent-group";
+/// On a DaemonSet: comma-separated sorted names of the node classes it serves.
+pub const CLASSES_ANNOTATION: &str = "kindlingai.dev/classes";
 pub const TEMPLATE_HASH: &str = "kindlingai.dev/template-hash";
+pub const AGENT_NAME: &str = "kindling-node-agent";
 pub const LOADER_NAME: &str = "kindling-model-loader";
 pub const LOADER_LOCAL_NAME: &str = "kindling-model-loader-local";
 pub const ROOT_NAME: &str = "kindling-model-loader-root";
@@ -30,20 +41,68 @@ const NAME_LABEL: &str = "app.kubernetes.io/name";
 const ROLE_LABEL: &str = "kindlingai.dev/role";
 const OWN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub fn render(spec: &Value, ns: &str, peers: &[String]) -> Vec<Value> {
+pub fn render(spec: &Value, ns: &str, peers: &[String], nodes: &[Value]) -> Vec<Value> {
     let classes: Vec<&Value> = spec
         .get("nodeClasses")
         .and_then(Value::as_array)
         .map(|c| c.iter().filter(|c| str_at(c, "/name").is_some()).collect())
         .unwrap_or_default();
-    let mut out = vec![];
-    for class in &classes {
-        out.push(node_agent(spec, class, ns));
-        out.push(loader_peer(spec, class, ns));
-        if mentat_enabled(spec) {
-            out.push(mentat(spec, class, ns, peers));
+    // Names hash only per-class settings (never global flags such as the seed toggle), so a
+    // global change updates DaemonSets in place instead of renaming them.
+    let agents = group(
+        AGENT_GROUP,
+        AGENT_NAME,
+        &classes,
+        |c| {
+            let runtime = str_at(c, "/gpu/runtimeClassName");
+            // Cosmetic; the hash keeps names unique. Must stay a short, valid label fragment.
+            let tag = runtime.map_or("default", |r| {
+                let ok = r.len() <= 20
+                    && r.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    && !r.starts_with('-')
+                    && !r.ends_with('-');
+                if ok { r } else { "custom" }
+            });
+            (
+                Some(tag.to_string()),
+                json!([store_path(c), state_path(c), runtime]),
+            )
+        },
+        |c| node_agent(spec, c, ns),
+    );
+    let loaders = group(
+        LOADER_GROUP,
+        LOADER_NAME,
+        &classes,
+        |c| (None, json!([store_path(c), loader_limits(spec, c)])),
+        |c| loader_peer(spec, c, ns),
+    );
+    let mut mentats = if mentat_enabled(spec) {
+        group(
+            MENTAT_GROUP,
+            MENTAT_NAME,
+            &classes,
+            |c| (None, json!(direct_ifaces(spec, c))),
+            |c| mentat(spec, c, ns, peers),
+        )
+    } else {
+        vec![]
+    };
+    let ifaces = mentat_interfaces(spec, ns, nodes);
+    if let Some(cm) = &ifaces {
+        let hashes = json!(mentat_iface_hashes(cm));
+        for ds in &mut mentats {
+            ds["spec"]["template"]["metadata"]["annotations"][MENTAT_IFACES_HASHES] =
+                hashes.clone();
         }
     }
+    let mut out: Vec<Value> = ifaces
+        .into_iter()
+        .chain(agents)
+        .chain(loaders)
+        .chain(mentats)
+        .collect();
     if let Some(root) = loader_root(spec, &classes, ns) {
         out.push(root);
         out.push(root_selection(spec, ns));
@@ -117,28 +176,117 @@ fn meta(ns: &str, name: &str, labels: Value) -> Value {
     json!({"name": name, "namespace": ns, "labels": l})
 }
 
-fn node_selector(class: &Value) -> Value {
-    let mut m = Map::new();
-    if let Some(l) = class
-        .pointer("/selector/matchLabels")
-        .and_then(Value::as_object)
-    {
-        m.extend(l.clone());
-    }
-    m.insert(NODE_CLASS_LABEL.into(), json!(class_name(class)));
-    Value::Object(m)
+fn store_path(class: &Value) -> &str {
+    str_at(class, "/storeHostPath").unwrap_or("/var/lib/model-loader")
 }
 
-/// Pod spec fields shared by every pod: image pull secrets, plus the class tolerations when given.
-fn pod_base(spec: &Value, class: Option<&Value>) -> Map<String, Value> {
-    let mut m = Map::new();
-    if let Some(class) = class {
-        m.insert("nodeSelector".into(), node_selector(class));
-        let t = list_at(class, "/tolerations");
-        if !t.is_empty() {
-            m.insert("tolerations".into(), Value::Array(t));
+fn state_path(class: &Value) -> &str {
+    str_at(class, "/stateHostPath").unwrap_or("/var/lib/kindling")
+}
+
+/// Tolerations every GPU class carries that DaemonSets may share; any other splits groups.
+pub const GPU_TAINTS: [&str; 2] = ["amd.com/gpu", "nvidia.com/gpu"];
+
+/// A class's tolerations as (standard GPU taint keys, every other toleration verbatim).
+fn split_tolerations(class: &Value) -> (Vec<&'static str>, Vec<Value>) {
+    let (mut gpu, mut other) = (vec![], vec![]);
+    for t in list_at(class, "/tolerations") {
+        let std = GPU_TAINTS
+            .iter()
+            .find(|k| t == json!({"key": k, "operator": "Exists", "effect": "NoSchedule"}));
+        match std {
+            Some(k) => gpu.push(*k),
+            None => other.push(t),
         }
     }
+    (gpu, other)
+}
+
+/// One DaemonSet per distinct `variant` (the class settings the pod derives from, with an
+/// optional cosmetic name tag) and custom-toleration list; classes with the same pair share it.
+/// Its name, `<base>[.<tag>][.<hash>]`, depends on nothing else (not the class list, order or
+/// images; no hash for a trivial variant), and it is scheduled by node label `label=<name>` on
+/// nodes that carry a node class. `build` renders the pod from the group's first class; the
+/// group adds the merged tolerations.
+fn group(
+    label: &str,
+    base: &str,
+    classes: &[&Value],
+    variant: impl Fn(&Value) -> (Option<String>, Value),
+    build: impl Fn(&Value) -> Value,
+) -> Vec<Value> {
+    struct Group<'a> {
+        tag: Option<String>,
+        custom: Vec<Value>,
+        gpu: BTreeSet<&'static str>,
+        classes: Vec<&'a Value>,
+    }
+    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    for &class in classes {
+        let (tag, v) = variant(class);
+        let (gpu, custom) = split_tolerations(class);
+        let key = if v.is_null() && custom.is_empty() {
+            String::new()
+        } else {
+            json!([v, custom]).to_string()
+        };
+        let g = groups.entry(key).or_insert_with(|| Group {
+            tag,
+            custom,
+            gpu: BTreeSet::new(),
+            classes: vec![],
+        });
+        g.gpu.extend(gpu);
+        g.classes.push(class);
+    }
+    groups
+        .into_iter()
+        .map(|(key, g)| {
+            let mut name = vec![base.to_string()];
+            name.extend(g.tag);
+            if !key.is_empty() {
+                let mut hash = hex::encode(Sha256::digest(&key));
+                hash.truncate(10);
+                name.push(hash);
+            }
+            let name = name.join(".");
+            let mut ds = build(g.classes[0]);
+            let mut served: Vec<&str> = g.classes.iter().map(|c| class_name(c)).collect();
+            served.sort_unstable();
+            ds["metadata"]["annotations"] = json!({CLASSES_ANNOTATION: served.join(",")});
+            ds["metadata"]["name"] = json!(name);
+            for p in [
+                "/metadata/labels",
+                "/spec/selector/matchLabels",
+                "/spec/template/metadata/labels",
+            ] {
+                ds.pointer_mut(p).unwrap()[label] = json!(name);
+            }
+            let mut tolerations: Vec<Value> = g
+                .gpu
+                .iter()
+                .map(|k| json!({"key": k, "operator": "Exists", "effect": "NoSchedule"}))
+                .collect();
+            tolerations.extend(g.custom);
+            let pod = &mut ds["spec"]["template"]["spec"];
+            if !tolerations.is_empty() {
+                pod["tolerations"] = Value::Array(tolerations);
+            }
+            pod["nodeSelector"] = json!({label: name});
+            // A stale group label on a node that left every class must not attract the pod.
+            pod["affinity"] = json!({"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
+                "nodeSelectorTerms": [{"matchExpressions": [
+                    {"key": NODE_CLASS_LABEL, "operator": "Exists"},
+                ]}],
+            }}});
+            ds
+        })
+        .collect()
+}
+
+/// Pod spec fields shared by every pod: image pull secrets.
+fn pod_base(spec: &Value) -> Map<String, Value> {
+    let mut m = Map::new();
     let pull = list_at(spec, "/imagePullSecrets");
     if !pull.is_empty() {
         m.insert("imagePullSecrets".into(), Value::Array(pull));
@@ -150,37 +298,26 @@ fn env_from_node(name: &str, field: &str) -> Value {
     json!({"name": name, "valueFrom": {"fieldRef": {"fieldPath": field}}})
 }
 
-fn daemon_set(
-    ns: &str,
-    name: &str,
-    class: &Value,
-    labels: Value,
-    update: &str,
-    pod: Value,
-) -> Value {
-    let selector = {
-        let mut s = labels.clone();
-        s[NODE_CLASS_LABEL] = json!(class_name(class));
-        s
-    };
+/// A DaemonSet template; `group` renames it and adds its group label and scheduling.
+fn daemon_set(ns: &str, name: &str, labels: Value, update: &str, pod: Value) -> Value {
     json!({
         "apiVersion": "apps/v1", "kind": "DaemonSet",
-        "metadata": meta(ns, name, selector.clone()),
+        "metadata": meta(ns, name, labels.clone()),
         "spec": {
-            "selector": {"matchLabels": selector},
+            "selector": {"matchLabels": labels.clone()},
             "updateStrategy": {"type": update},
-            "template": {"metadata": {"labels": selector}, "spec": pod},
+            "template": {"metadata": {"labels": labels}, "spec": pod},
         },
     })
 }
 
 fn node_agent(spec: &Value, class: &Value, ns: &str) -> Value {
-    let store = str_at(class, "/storeHostPath").unwrap_or("/var/lib/model-loader");
-    let state = str_at(class, "/stateHostPath").unwrap_or("/var/lib/kindling");
+    let store = store_path(class);
+    let state = state_path(class);
     let image = str_at(spec, "/nodeAgent/image")
         .map(String::from)
         .unwrap_or_else(|| format!("ghcr.io/kindlingai/kindling-node-agent:{OWN_VERSION}"));
-    let mut pod = pod_base(spec, Some(class));
+    let mut pod = pod_base(spec);
     pod.extend([
         ("serviceAccountName".into(), json!("kindling-node-agent")),
         ("hostNetwork".into(), json!(true)),
@@ -222,12 +359,10 @@ fn node_agent(spec: &Value, class: &Value, ns: &str) -> Value {
     if let Some(rc) = str_at(class, "/gpu/runtimeClassName") {
         pod.insert("runtimeClassName".into(), json!(rc));
     }
-    let name = format!("kindling-node-agent-{}", class_name(class));
     daemon_set(
         ns,
-        &name,
-        class,
-        json!({NAME_LABEL: "kindling-node-agent"}),
+        AGENT_NAME,
+        json!({NAME_LABEL: AGENT_NAME}),
         "RollingUpdate",
         Value::Object(pod),
     )
@@ -265,8 +400,30 @@ fn hf_token_env(spec: &Value) -> Vec<Value> {
     }
 }
 
-fn loader_pod(spec: &Value, class: Option<&Value>, container: Value, volumes: Vec<Value>) -> Value {
-    let mut pod = pod_base(spec, class);
+fn loader_limits(spec: &Value, class: &Value) -> Vec<String> {
+    // An upgrade may see the previous release's image until the Helm hook updates the CR.
+    let reserve = class["minFree"].as_str().or_else(|| {
+        (spec["modelStore"]["image"] == kindling_api::DEFAULT_LOADER_IMAGE).then_some("15%")
+    });
+    let extra = crate::array(&spec["modelStore"]["extraArgs"]);
+    [
+        ("--disk-budget", class["diskBudget"].as_str()),
+        ("--min-free", reserve),
+    ]
+    .into_iter()
+    .filter_map(|(flag, value)| {
+        let value = value.filter(|v| !v.is_empty())?;
+        (!extra
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|arg| arg.split('=').next() == Some(flag)))
+        .then(|| format!("{flag}={value}"))
+    })
+    .collect()
+}
+
+fn loader_pod(spec: &Value, container: Value, volumes: Vec<Value>) -> Value {
+    let mut pod = pod_base(spec);
     pod.insert("containers".into(), json!([container]));
     pod.insert("volumes".into(), Value::Array(volumes));
     // Resolve fully qualified peers and origins before trying the node's search domains.
@@ -304,7 +461,7 @@ fn loader_container(
 
 fn loader_peer(spec: &Value, class: &Value, ns: &str) -> Value {
     let seed = str_at(spec, "/modelStore/seed/claimName");
-    let store = str_at(class, "/storeHostPath").unwrap_or("/var/lib/model-loader");
+    let store = store_path(class);
     let mut args = vec![
         "serve".to_string(),
         format!("--mode={}", if seed.is_some() { "peer" } else { "both" }),
@@ -335,22 +492,8 @@ fn loader_peer(spec: &Value, class: &Value, ns: &str) -> Value {
     } else {
         env.extend(hf_token_env(spec));
     }
-    let extra = strings_at(spec, "/modelStore/extraArgs");
-    // An upgrade may see the previous release's image until the Helm hook updates the CR.
-    let reserve = class["minFree"].as_str().or_else(|| {
-        (spec["modelStore"]["image"] == kindling_api::DEFAULT_LOADER_IMAGE).then_some("15%")
-    });
-    for (flag, value) in [
-        ("--disk-budget", class["diskBudget"].as_str()),
-        ("--min-free", reserve),
-    ] {
-        if let Some(value) = value.filter(|v| !v.is_empty())
-            && !extra.iter().any(|arg| arg.split('=').next() == Some(flag))
-        {
-            args.push(format!("{flag}={value}"));
-        }
-    }
-    args.extend(extra);
+    args.extend(loader_limits(spec, class));
+    args.extend(strings_at(spec, "/modelStore/extraArgs"));
     let container = loader_container(
         spec,
         args,
@@ -358,12 +501,10 @@ fn loader_peer(spec: &Value, class: &Value, ns: &str) -> Value {
         json!({"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"memory": "512Mi"}}),
         mounts,
     );
-    let pod = loader_pod(spec, Some(class), container, volumes);
-    let name = format!("{LOADER_NAME}-{}", class_name(class));
+    let pod = loader_pod(spec, container, volumes);
     daemon_set(
         ns,
-        &name,
-        class,
+        LOADER_NAME,
         json!({NAME_LABEL: LOADER_NAME, ROLE_LABEL: "peer"}),
         "RollingUpdate",
         pod,
@@ -418,7 +559,6 @@ fn loader_root(spec: &Value, classes: &[&Value], ns: &str) -> Option<Value> {
     container.as_object_mut().unwrap().remove("livenessProbe");
     let mut pod = loader_pod(
         spec,
-        None,
         container,
         vec![
             json!({"name": "store", "persistentVolumeClaim": {"claimName": claim}}),
@@ -478,6 +618,83 @@ fn service(ns: &str, name: &str, selector: Value, local: bool) -> Value {
     })
 }
 
+const MENTAT_IMAGE: &str = "ghcr.io/kindlingai/mentatd:0.29.0";
+pub const MENTAT_IFACES_CONFIGMAP: &str = "kindling-mentat-interfaces";
+/// Pod template annotation, deliberately outside `TEMPLATE_HASH`: JSON `{node: hash}` of each
+/// node's non-empty announce tags. A pod is stale for its node when its own entry differs from the
+/// DaemonSet's; joins and leaves of other nodes change the map but restart nothing.
+pub const MENTAT_IFACES_HASHES: &str = "kindlingai.dev/mentat-ifaces";
+// Read the node's entry as data, never eval it. A missing key fails closed; an empty one leaves
+// the tags automatic.
+const IFACES_SCRIPT: &str = r#"f="/run/mentat-ifaces/$KINDLING_NODE_NAME"
+[ -f "$f" ] || { echo "no announce interfaces entry for node $KINDLING_NODE_NAME" >&2; exit 1; }
+v=$(cat "$f") || exit 1
+[ -z "$v" ] || export MENTAT_ANNOUNCE_IFACES="$v"
+exec /usr/local/bin/mentatd "$@""#;
+
+fn class_ifaces(class: &Value) -> &str {
+    str_at(class, "/mentatAnnounceIfaces").unwrap_or_default()
+}
+
+/// Per-node tags go through the ConfigMap only for the default image (known to have a shell) when
+/// some class sets them; custom images keep the tags as a direct per-class env var instead.
+fn ifaces_by_node(spec: &Value) -> bool {
+    mentat_enabled(spec)
+        && str_at(spec, "/mentat/image").unwrap_or(MENTAT_IMAGE) == MENTAT_IMAGE
+        && crate::array(&spec["nodeClasses"])
+            .iter()
+            .any(|c| !class_ifaces(c).is_empty())
+}
+
+/// The class's `MENTAT_ANNOUNCE_IFACES` when it is a direct env var of the pod template, so
+/// classes with different values (custom image only) must not share a DaemonSet.
+fn direct_ifaces<'a>(spec: &Value, class: &'a Value) -> Option<&'a str> {
+    str_at(class, "/mentatAnnounceIfaces").filter(|_| !ifaces_by_node(spec))
+}
+
+/// ConfigMap of joined node name to its class's effective announce tags (empty: automatic), or
+/// `None` when `mentat` reads no such map. Render it before the Mentat DaemonSets.
+fn mentat_interfaces(spec: &Value, ns: &str, nodes: &[Value]) -> Option<Value> {
+    if !ifaces_by_node(spec) {
+        return None;
+    }
+    let data: BTreeMap<&str, &str> = nodes
+        .iter()
+        .map(|n| (crate::name(n), class_ifaces(crate::class(spec, n))))
+        .collect();
+    Some(json!({
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": meta(ns, MENTAT_IFACES_CONFIGMAP, json!({NAME_LABEL: MENTAT_NAME})),
+        "data": data,
+    }))
+}
+
+/// Value of the `MENTAT_IFACES_HASHES` annotation for a `mentat_interfaces` ConfigMap.
+fn mentat_iface_hashes(cm: &Value) -> String {
+    let hashes: BTreeMap<&str, String> = cm["data"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(node, v)| {
+            let v = v.as_str().filter(|v| !v.is_empty())?;
+            Some((
+                node.as_str(),
+                hex::encode(Sha256::digest(v))[..16].to_string(),
+            ))
+        })
+        .collect();
+    json!(hashes).to_string()
+}
+
+/// The hash of a node's tags in a `MENTAT_IFACES_HASHES` value; `None` is automatic.
+pub fn mentat_node_hash(annotation: &str, node: &str) -> Option<String> {
+    serde_json::from_str::<Value>(annotation)
+        .ok()?
+        .get(node)?
+        .as_str()
+        .map(String::from)
+}
+
 fn mentat(spec: &Value, class: &Value, ns: &str, peers: &[String]) -> Value {
     let (secret, key) = match (
         str_at(spec, "/mentat/secretRef/name"),
@@ -493,33 +710,44 @@ fn mentat(spec: &Value, class: &Value, ns: &str, peers: &[String]) -> Value {
         json!({"name": "MENTAT_ANNOUNCE_PORT",
                "value": spec.pointer("/mentat/announcePort").and_then(Value::as_u64).unwrap_or(6382).to_string()}),
     ];
-    if let Some(i) = str_at(class, "/mentatAnnounceIfaces") {
+    let mapped = ifaces_by_node(spec);
+    let mut volumes = vec![json!({
+        "name": "secret",
+        "secret": {"secretName": secret, "items": [{"key": key, "path": "secret"}]},
+    })];
+    let mut mounts = vec![json!({"name": "secret", "mountPath": "/run/mentat", "readOnly": true})];
+    let mut command = None;
+    if mapped {
+        // Per-node tags come from the ConfigMap, so one pod template serves every class.
+        env.push(env_from_node("KINDLING_NODE_NAME", "spec.nodeName"));
+        volumes.push(json!({"name": "ifaces", "configMap": {"name": MENTAT_IFACES_CONFIGMAP}}));
+        mounts.push(json!({"name": "ifaces", "mountPath": "/run/mentat-ifaces", "readOnly": true}));
+        command = Some(json!(["/bin/sh", "-c", IFACES_SCRIPT, "mentatd"]));
+    } else if let Some(i) = direct_ifaces(spec, class) {
         env.push(json!({"name": "MENTAT_ANNOUNCE_IFACES", "value": i}));
     }
-    let mut pod = pod_base(spec, Some(class));
+    let mut pod = pod_base(spec);
     pod.extend([
         ("hostNetwork".into(), json!(true)),
         ("dnsPolicy".into(), json!("ClusterFirstWithHostNet")),
         ("terminationGracePeriodSeconds".into(), json!(30)),
-        (
-            "volumes".into(),
-            json!([{
-                "name": "secret",
-                "secret": {"secretName": secret, "items": [{"key": key, "path": "secret"}]},
-            }]),
-        ),
+        ("volumes".into(), json!(volumes)),
     ]);
     let container = |env: &[Value]| {
-        json!([{
+        let mut c = json!({
             "name": "mentatd",
-            "image": str_at(spec, "/mentat/image").unwrap_or("ghcr.io/kindlingai/mentatd:0.29.0"),
+            "image": str_at(spec, "/mentat/image").unwrap_or(MENTAT_IMAGE),
             "args": ["daemon", "--port", MENTAT_CONTROL_PORT.to_string(), "--http-port", MENTAT_HTTP_PORT.to_string()],
             "env": env,
             "readinessProbe": {"httpGet": {"path": "/status", "port": MENTAT_HTTP_PORT}, "periodSeconds": 10},
             "livenessProbe": {"httpGet": {"path": "/healthz", "port": MENTAT_HTTP_PORT}, "periodSeconds": 30},
             "resources": {"requests": {"cpu": "50m", "memory": "64Mi"}, "limits": {"memory": "512Mi"}},
-            "volumeMounts": [{"name": "secret", "mountPath": "/run/mentat", "readOnly": true}],
-        }])
+            "volumeMounts": mounts,
+        });
+        if let Some(command) = &command {
+            c["command"] = command.clone();
+        }
+        json!([c])
     };
     // A peer-list change alone must not roll the DaemonSet (gossip covers it), so hash without it.
     pod.insert("containers".into(), container(&env));
@@ -533,11 +761,9 @@ fn mentat(spec: &Value, class: &Value, ns: &str, peers: &[String]) -> Value {
         env.push(json!({"name": "MENTAT_PEERS", "value": list.join(",")}));
         pod.insert("containers".into(), container(&env));
     }
-    let name = format!("{MENTAT_NAME}-{}", class_name(class));
     let mut ds = daemon_set(
         ns,
-        &name,
-        class,
+        MENTAT_NAME,
         json!({NAME_LABEL: MENTAT_NAME}),
         "OnDelete",
         Value::Object(pod),
@@ -576,6 +802,98 @@ mod tests {
             .unwrap_or_else(|| panic!("{kind}/{name} missing"))
     }
 
+    fn daemon<'a>(objs: &'a [Value], app: &str, class: &str) -> &'a Value {
+        let mut sets = objs.iter().filter(|o| {
+            o["kind"] == "DaemonSet"
+                && o["metadata"]["labels"][NAME_LABEL] == app
+                && o["metadata"]["annotations"][CLASSES_ANNOTATION]
+                    .as_str()
+                    .unwrap()
+                    .split(',')
+                    .any(|c| c == class)
+        });
+        let ds = sets.next().unwrap();
+        assert!(sets.next().is_none());
+        ds
+    }
+
+    #[test]
+    fn shared_workers_keep_runtime_and_interface_boundaries() {
+        let worker = |name, vendor: &str, runtime, tags| {
+            json!({
+                "name": name, "diskBudget": "73%", "gpu":{"runtimeClassName":runtime},
+                "mentatAnnounceIfaces":tags,
+                "tolerations":[{"key":format!("{vendor}.com/gpu"),"effect":"NoSchedule","operator":"Exists"}]
+            })
+        };
+        let mut spec = json!({"nodeClasses":[
+            worker("spark","nvidia","nvidia","en*=rdma"),
+            worker("strix","amd","",""),
+            worker("rtx","nvidia","nvidia","")
+        ], "mentat":{"image":MENTAT_IMAGE}});
+        let nodes = [
+            json!({"metadata":{"name":"s0"},"status":{"nodeClass":"spark"}}),
+            json!({"metadata":{"name":"a0"},"status":{"nodeClass":"strix"}}),
+        ];
+        let objects = render(&spec, "ns", &[], &nodes);
+        assert_eq!(
+            objects.iter().filter(|o| o["kind"] == "DaemonSet").count(),
+            4
+        );
+        let loader = daemon(&objects, LOADER_NAME, "rtx");
+        assert_eq!(
+            loader["metadata"]["annotations"][CLASSES_ANNOTATION],
+            "rtx,spark,strix"
+        );
+        assert!(args(loader).contains(&"--disk-budget=73%"));
+        assert_eq!(
+            crate::array(&loader["spec"]["template"]["spec"]["tolerations"]).len(),
+            2
+        );
+        let agent = daemon(&objects, AGENT_NAME, "spark");
+        assert_eq!(agent, daemon(&objects, AGENT_NAME, "rtx"));
+        assert_eq!(
+            agent["spec"]["template"]["spec"]["runtimeClassName"],
+            "nvidia"
+        );
+        assert!(
+            daemon(&objects, AGENT_NAME, "strix")["spec"]["template"]["spec"]["runtimeClassName"]
+                .is_null()
+        );
+        let cm = find(&objects, "ConfigMap", MENTAT_IFACES_CONFIGMAP);
+        assert_eq!(cm["data"], json!({"s0":"en*=rdma","a0":""}));
+        let mesh = daemon(&objects, MENTAT_NAME, "spark");
+        assert_eq!(mesh, daemon(&objects, MENTAT_NAME, "strix"));
+        let container = &mesh["spec"]["template"]["spec"]["containers"][0];
+        assert_eq!(container["command"][0], "/bin/sh");
+        let hashes = mesh["spec"]["template"]["metadata"]["annotations"][MENTAT_IFACES_HASHES]
+            .as_str()
+            .unwrap();
+        assert!(mentat_node_hash(hashes, "s0").is_some());
+        assert!(mentat_node_hash(hashes, "a0").is_none());
+
+        spec["nodeClasses"].as_array_mut().unwrap().reverse();
+        assert_eq!(render(&spec, "ns", &[], &nodes), objects);
+        spec["nodeClasses"][0]["diskBudget"] = json!("64G");
+        let split = render(&spec, "ns", &[], &nodes);
+        assert_ne!(
+            daemon(&split, LOADER_NAME, "spark"),
+            daemon(&split, LOADER_NAME, "rtx")
+        );
+        spec["modelStore"]["extraArgs"] = json!(["--disk-budget=10G"]);
+        spec["mentat"]["image"] = json!("custom:1");
+        let custom = render(&spec, "ns", &[], &nodes);
+        assert_eq!(
+            daemon(&custom, LOADER_NAME, "spark"),
+            daemon(&custom, LOADER_NAME, "rtx")
+        );
+        let direct = daemon(&custom, MENTAT_NAME, "spark");
+        assert_ne!(direct, daemon(&custom, MENTAT_NAME, "strix"));
+        let container = &direct["spec"]["template"]["spec"]["containers"][0];
+        assert!(container["command"].is_null());
+        assert!(container["env"].to_string().contains("en*=rdma"));
+    }
+
     fn args(o: &Value) -> Vec<&str> {
         let c = if o["kind"] == "Deployment" || o["kind"] == "DaemonSet" {
             &o["spec"]["template"]["spec"]["containers"][0]
@@ -600,13 +918,13 @@ mod tests {
         )
         .unwrap();
         let flags = |spec: &Value| {
-            let objects = render(spec, "ns", &[]);
+            let objects = render(spec, "ns", &[], &[]);
             assert!(
                 !args(find(&objects, "Deployment", ROOT_NAME))
                     .iter()
                     .any(|a| a.starts_with("--min-free") || a.starts_with("--disk-budget"))
             );
-            args(find(&objects, "DaemonSet", "kindling-model-loader-gpu"))
+            args(daemon(&objects, LOADER_NAME, "gpu"))
                 .into_iter()
                 .filter(|a| a.starts_with("--min-free") || a.starts_with("--disk-budget"))
                 .map(str::to_owned)
@@ -624,16 +942,19 @@ mod tests {
 
     #[test]
     fn full_spec_renders_everything() {
-        let objs = render(&full(), "ns", &["10.0.0.2".into(), "10.0.0.9".into()]);
-        // 3 DS per class x 2, root + selection, 2 services.
-        assert_eq!(objs.len(), 6 + 2 + 2);
+        let objs = render(&full(), "ns", &["10.0.0.2".into(), "10.0.0.9".into()], &[]);
+        // A custom toleration without an effect must not leak to the bare class.
+        assert_ne!(
+            daemon(&objs, MENTAT_NAME, "spark"),
+            daemon(&objs, MENTAT_NAME, "bare")
+        );
         for o in &objs {
             assert_eq!(o["metadata"]["namespace"], "ns");
             assert_eq!(o["metadata"]["labels"][MANAGED_BY], "kindling-operator");
             assert!(o["apiVersion"].is_string());
         }
 
-        let peer = find(&objs, "DaemonSet", "kindling-model-loader-spark");
+        let peer = daemon(&objs, LOADER_NAME, "spark");
         let a = args(peer);
         assert!(a.contains(&"--mode=peer") && a.contains(&"--seed-store=/seed"));
         assert!(a.contains(&"--k8s-service=kindling-model-loader.ns.svc.cluster.local"));
@@ -641,14 +962,14 @@ mod tests {
         let pod = &peer["spec"]["template"]["spec"];
         assert_eq!(
             pod["nodeSelector"],
-            json!({"t": "dgx", NODE_CLASS_LABEL: "spark"})
+            json!({LOADER_GROUP: crate::name(peer)})
         );
         assert_eq!(pod["imagePullSecrets"], json!([{"name": "pull"}]));
         assert_eq!(pod["volumes"][0]["hostPath"]["path"], "/mnt/ml");
         // Seed present: no HF token on node loaders.
         assert_eq!(pod["containers"][0]["env"].as_array().unwrap().len(), 1);
         assert_eq!(peer["spec"]["selector"]["matchLabels"][ROLE_LABEL], "peer");
-        let bare = find(&objs, "DaemonSet", "kindling-model-loader-bare");
+        let bare = daemon(&objs, LOADER_NAME, "bare");
         assert!(
             bare["spec"]["template"]["spec"]
                 .get("tolerations")
@@ -685,7 +1006,7 @@ mod tests {
             "None"
         );
 
-        let agent = find(&objs, "DaemonSet", "kindling-node-agent-spark");
+        let agent = daemon(&objs, AGENT_NAME, "spark");
         let pod = &agent["spec"]["template"]["spec"];
         assert_eq!(pod["runtimeClassName"], "nvidia");
         assert!(pod["hostPID"] == true && pod["hostNetwork"] == true);
@@ -701,13 +1022,13 @@ mod tests {
     #[test]
     fn minimal_spec_has_no_root_and_both_mode() {
         let spec = json!({"nodeClasses": [{"name": "c"}], "mentat": {"enabled": false}});
-        let objs = render(&spec, "ns", &[]);
+        let objs = render(&spec, "ns", &[], &[]);
         assert_eq!(objs.len(), 2 + 2);
-        let a = args(find(&objs, "DaemonSet", "kindling-model-loader-c"));
+        let a = args(daemon(&objs, LOADER_NAME, "c"));
         assert!(a.contains(&"--mode=both"));
         assert!(!a.iter().any(|x| x.starts_with("--seed-store")));
         // Absent spec parts must not panic.
-        assert_eq!(render(&json!({}), "ns", &[]).len(), 2);
+        assert_eq!(render(&json!({}), "ns", &[], &[]).len(), 2);
     }
 
     #[test]
@@ -716,8 +1037,8 @@ mod tests {
             "nodeClasses": [{"name": "c"}],
             "modelStore": {"discovery": "Mentat", "mentatPreferTags": ["connectx", "lan"]},
         });
-        let objs = render(&spec, "ns", &[]);
-        let ds = find(&objs, "DaemonSet", "kindling-model-loader-c");
+        let objs = render(&spec, "ns", &[], &[]);
+        let ds = daemon(&objs, LOADER_NAME, "c");
         let a = args(ds);
         assert!(
             a.contains(&"--discovery=mentat") && a.contains(&"--mentat-url=http://127.0.0.1:6380")
@@ -739,8 +1060,8 @@ mod tests {
     fn mentat_peers_do_not_change_template_hash() {
         let spec = full();
         let hash = |peers: &[String]| {
-            let objs = render(&spec, "ns", peers);
-            let ds = find(&objs, "DaemonSet", "kindling-mentat-spark").clone();
+            let objs = render(&spec, "ns", peers, &[]);
+            let ds = daemon(&objs, MENTAT_NAME, "spark").clone();
             (
                 ds["spec"]["template"]["metadata"]["annotations"][TEMPLATE_HASH].clone(),
                 ds,
@@ -757,13 +1078,13 @@ mod tests {
             ds1["spec"]["template"]["spec"]["volumes"][0]["secret"]["secretName"],
             "m"
         );
-        assert!(env(&ds1).contains("en*=lan"));
+        assert!(!env(&ds1).contains("en*=lan"));
 
         // A real template change does change it.
         let mut changed = spec.clone();
         changed["mentat"]["universe"] = json!("other");
-        let objs = render(&changed, "ns", &[]);
-        let ds = find(&objs, "DaemonSet", "kindling-mentat-spark");
+        let objs = render(&changed, "ns", &[], &[]);
+        let ds = daemon(&objs, MENTAT_NAME, "spark");
         assert_ne!(
             ds["spec"]["template"]["metadata"]["annotations"][TEMPLATE_HASH],
             h0
@@ -772,8 +1093,8 @@ mod tests {
 
     #[test]
     fn mentat_defaults_generated_secret() {
-        let objs = render(&json!({"nodeClasses": [{"name": "c"}]}), "ns", &[]);
-        let ds = find(&objs, "DaemonSet", "kindling-mentat-c");
+        let objs = render(&json!({"nodeClasses": [{"name": "c"}]}), "ns", &[], &[]);
+        let ds = daemon(&objs, MENTAT_NAME, "c");
         assert_eq!(
             ds["spec"]["template"]["spec"]["volumes"][0]["secret"],
             json!({"secretName": "kindling-mentat", "items": [{"key": "secret", "path": "secret"}]})

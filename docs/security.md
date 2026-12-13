@@ -20,7 +20,7 @@ Portal deployments cannot request privileged host compaction or reservation-only
 
 ## What the operator can do
 
-The operator ServiceAccount can, cluster-wide: list RuntimeClasses, get, list and watch Nodes and Pods, patch Nodes (it only sets the label `kindlingai.dev/node-class`), patch the release namespace, and do anything with the four `kindlingai.dev` CRDs. In the release namespace only: full access to Pods, Services, ConfigMaps, Secrets, DaemonSets and Deployments. Anyone who can create a `KindlingModel` or `KindlingWeights` there can therefore run a privileged-namespace pod (through `extraArgs`, `env` and `image`) and read the cluster's weights. Restrict create access to these kinds with RBAC as you would for Pods in the namespace.
+The operator ServiceAccount can, cluster-wide: list RuntimeClasses, get, list and watch Nodes and Pods, patch Nodes (the `kindlingai.dev/` class and [DaemonSet group labels](node-classes.md#shared-daemonsets)), patch the release namespace, and do anything with the four `kindlingai.dev` CRDs. In the release namespace only: full access to Pods, Services, ConfigMaps, Secrets, DaemonSets and Deployments. Anyone who can create a `KindlingModel` or `KindlingWeights` there can therefore run a privileged-namespace pod (through `extraArgs`, `env` and `image`) and read the cluster's weights. Restrict create access to these kinds with RBAC as you would for Pods in the namespace.
 
 Control who can set the labels used for enrollment. On shared clusters use NodeRestriction with administrator-only labels such as `example.org.node-restriction.kubernetes.io/inference`. A worker that can label itself could otherwise opt in to running workloads.
 

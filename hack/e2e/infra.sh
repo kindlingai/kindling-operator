@@ -80,6 +80,7 @@ cluster:
       gpu: {access: Runtime}
       storeHostPath: /var/lib/model-loader
       stateHostPath: /var/lib/kindling
+      mentatAnnounceIfaces: "eth0=lan"
   modelStore:
     image: $MODEL_LOADER_IMAGE
     seed:
@@ -109,7 +110,7 @@ YAML
 }
 
 loader_pods() { # name, uid, restartCount of node loaders (not the seed root)
-  k get pods -o json | jq -c '[.items[] | select(.metadata.name | test("^kindling-model-loader-") and (test("-root-")|not))
+  k get pods -l app.kubernetes.io/name=kindling-model-loader,kindlingai.dev/role=peer -o json | jq -c '[.items[]
     | {n: .metadata.name, uid: .metadata.uid, r: ([.status.containerStatuses[]?.restartCount] | add)}] | sort_by(.n)'
 }
 
@@ -178,7 +179,7 @@ cmd_test() {
   uid=$(k get pvc kindling-seed -o jsonpath='{.metadata.uid}')
   set_seed null
   wait_for 120 "seed root removed" "! k get deployment kindling-model-loader-root"
-  k rollout status ds/kindling-model-loader-e2e --timeout=180s
+  k rollout status ds -l app.kubernetes.io/name=kindling-model-loader,kindlingai.dev/role=peer --timeout=180s
   weights e2e-c c e2e3 "$w1"
   k wait kindlingweights/e2e-c --for=condition=Ready --timeout=300s
   path=$(k get kindlingweights e2e-c -o jsonpath='{.status.path}')
@@ -188,9 +189,29 @@ cmd_test() {
   log "7. attach the retained claim by name"
   set_seed '{"claimName":"kindling-seed"}'
   wait_for 120 "root restored" "k get deployment kindling-model-loader-root"
-  k rollout status ds/kindling-model-loader-e2e --timeout=180s
+  k rollout status ds -l app.kubernetes.io/name=kindling-model-loader,kindlingai.dev/role=peer --timeout=180s
   k rollout status deploy/kindling-model-loader-root --timeout=180s
   [[ $(k get pvc kindling-seed -o jsonpath='{.metadata.uid}') == "$uid" ]] || die "seed replaced"
+  log "8. replace a per-class loader without overlapping writers"
+  local label=kindlingai.dev/loader-group peer old=kindling-model-loader-e2e
+  peer=$(kc get node "$w1" -o json | jq -er --arg k "$label" '.metadata.labels[$k]')
+  k scale deployment/kindling-operator --replicas=0
+  k wait --for=delete pod -l app.kubernetes.io/name=kindling-operator --timeout=90s
+  # Recreate the old immutable selector on a running three-worker store.
+  k get ds "$peer" -o json | jq --arg key "$label" --arg name "$old" '
+    .metadata |= {name:$name,labels,ownerReferences}
+    | del(.status,.spec.template.spec.affinity)
+    | (.metadata.labels,.spec.selector.matchLabels,.spec.template.metadata.labels,.spec.template.spec.nodeSelector)
+        |= (del(.[$key]) | .["kindlingai.dev/node-class"]="e2e")' >"$RUN/legacy.json"
+  k delete ds "$peer" --cascade=foreground --wait --timeout=90s
+  kc label node "${NODES[@]}" "$label-"
+  k create -f "$RUN/legacy.json"
+  k rollout status "ds/$old" --timeout=180s
+  k scale deployment/kindling-operator --replicas=1
+  k wait --for=delete "ds/$old" --timeout=240s
+  wait_for 120 "three shared loaders ready" \
+    "k get ds '$peer' -o json | jq -e '.status.numberReady==3 and .status.desiredNumberScheduled==3'"
+  [[ $(loader_pods | jq length) == 3 ]] || die "expected one loader per worker"
   log "Infra e2e passed"
 }
 

@@ -236,6 +236,22 @@ fn status_is_agent(n: &Value) -> bool {
     n["status"]["encoder"]["kind"] != "contribution"
 }
 
+pub fn hosting_ranks(node: &mut Value, pods: &[Value]) -> bool {
+    if !pods.iter().any(|pod| {
+        pod["spec"]["nodeName"] == name(node)
+            && pod["metadata"]["labels"]["kindlingai.dev/rank"].is_string()
+            && pod["spec"]["hostNetwork"] == true
+    }) {
+        return false;
+    }
+    let pending = condition(&node["status"], "MentatUpdatePending", true, "HostingRanks");
+    node["status"]["conditions"]
+        .as_array_mut()
+        .unwrap()
+        .push(pending);
+    true
+}
+
 pub async fn roll(
     ctx: &Context,
     rendered: &[Value],
@@ -257,34 +273,27 @@ pub async fn roll(
         };
         let Some(ds) = rendered.iter().find(|ds| {
             ds["kind"] == "DaemonSet"
-                && name(ds)
-                    == format!(
-                        "kindling-mentat-{}",
-                        node["status"]["nodeClass"].as_str().unwrap_or_default()
-                    )
+                && array(&p["metadata"]["ownerReferences"]).iter().any(|r| {
+                    r["controller"] == true && r["kind"] == "DaemonSet" && r["name"] == name(ds)
+                })
         }) else {
             continue;
         };
-        if p["metadata"]["annotations"][infra::TEMPLATE_HASH]
-            == ds["spec"]["template"]["metadata"]["annotations"][infra::TEMPLATE_HASH]
+        let current = &p["metadata"]["annotations"];
+        let target = &ds["spec"]["template"]["metadata"]["annotations"];
+        let tags = |a: &Value| {
+            infra::mentat_node_hash(
+                a[infra::MENTAT_IFACES_HASHES].as_str().unwrap_or_default(),
+                name(node),
+            )
+        };
+        if current[infra::TEMPLATE_HASH] == target[infra::TEMPLATE_HASH]
+            && (current[infra::MENTAT_IFACES_HASHES] == target[infra::MENTAT_IFACES_HASHES]
+                || tags(current) == tags(target))
         {
             continue;
         }
-        if pods.iter().any(|pod| {
-            pod["spec"]["nodeName"] == *id
-                && pod["metadata"]["labels"]["kindlingai.dev/rank"].is_string()
-                && pod["spec"]["hostNetwork"] == true
-        }) {
-            let pending = condition(&node["status"], "MentatUpdatePending", true, "HostingRanks");
-            node["status"]["conditions"]
-                .as_array_mut()
-                .unwrap()
-                .push(pending);
-        } else if !updating
-            && array(&p["metadata"]["ownerReferences"])
-                .iter()
-                .any(|r| r["kind"] == "DaemonSet" && r["name"] == name(ds))
-        {
+        if !hosting_ranks(node, pods) && !updating {
             ctx.delete("Pod", name(p), false).await?;
             updating = true;
         }

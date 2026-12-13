@@ -104,7 +104,8 @@ wait_for 180 "discovered worker ready" \
   "kc get kindlingnode $w3 -o json | jq -e '.status.nodeClass == \"nvidia\" and any(.status.conditions[]; .type == \"Ready\" and .status == \"True\")'"
 kc label node "$w3" kindlingai.dev/consent-
 wait_for 120 "consent withdrawn" "! kc get kindlingnode $w3"
-wait_for 120 "discovered agent removed" "! k get ds kindling-node-agent-nvidia"
+wait_for 120 "discovered agent removed" \
+  "[[ -z \$(k get pods -l app.kubernetes.io/name=kindling-node-agent --field-selector spec.nodeName=$w3 -o name) ]]"
 kc patch node "$w3" --subresource=status --type=merge -p '{"status":{"capacity":{"nvidia.com/gpu":null}}}'
 kc patch kindlingcluster default --type=merge -p '{"spec":{"discovery":{"excludeSelector":null,"inferenceSelector":null}}}'
 kc label node "$w3" kindlingai.dev/e2e=true
