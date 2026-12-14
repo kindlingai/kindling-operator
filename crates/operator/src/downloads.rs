@@ -452,13 +452,17 @@ fn from_status(node: &str, m: &Value) -> Value {
         .filter(|e| !e.is_empty())
         .map(safe_error)
         .or((state == "error").then_some("transfer_failed"));
-    loc(
+    let mut location = loc(
         node,
         state,
         m["bytes_done"].as_u64().unwrap_or_default(),
         m["bytes_total"].as_u64().unwrap_or_default(),
         error,
-    )
+    );
+    if state == "partial" && m["selection"] == "partial" && error.is_none() {
+        location["selection_ready"] = json!(true);
+    }
+    location
 }
 
 fn rank(l: &Value) -> u8 {
@@ -620,17 +624,12 @@ pub fn inventory(o: &Observed, index: &Index) -> (Value, Option<Index>) {
         sources.push((SEED, r));
     }
     for (node, status) in &sources {
-        let held = array(&status["held"]).iter().map(|h| {
-            let bytes = h["bytes"].as_u64().unwrap_or_default();
-            let mut m = json!({"model": h["model"], "revision": h["revision"], "state": "ready",
-                "bytes_done": bytes, "bytes_total": bytes});
-            if let Some(s) = h["state"].as_str() {
-                m["state"] = json!(s);
-            }
-            m
-        });
-        let wanted = array(&status["models"]).iter().cloned();
-        for m in wanted.chain(held) {
+        // A disk snapshot can lag an active transfer. Only use it for unselected copies.
+        for (m, held) in array(&status["models"])
+            .iter()
+            .map(|m| (m, false))
+            .chain(array(&status["held"]).iter().map(|m| (m, true)))
+        {
             let key = (
                 m["model"].as_str().unwrap_or_default().to_owned(),
                 m["revision"].as_str().unwrap_or_default().to_owned(),
@@ -639,9 +638,20 @@ pub fn inventory(o: &Observed, index: &Index) -> (Value, Option<Index>) {
                 continue;
             };
             seen.insert(key.clone());
-            accs.entry((repo.clone(), key.1))
-                .or_default()
-                .put(from_status(node, &m));
+            let acc = accs.entry((repo.clone(), key.1)).or_default();
+            if held {
+                let bytes = m["bytes"].as_u64().unwrap_or_default();
+                let state = match m["state"].as_str() {
+                    Some("ready") | None => "ready",
+                    Some("partial") => "partial",
+                    _ => "pending",
+                };
+                acc.locs
+                    .entry((*node).to_owned())
+                    .or_insert_with(|| loc(node, state, bytes, bytes, None));
+            } else {
+                acc.put(from_status(node, m));
+            }
         }
     }
 
@@ -958,6 +968,63 @@ mod tests {
         );
         assert_eq!(inv["seed"], true);
         assert!(index.unwrap().contains_key(&format!("org--model@{REV}")));
+    }
+
+    #[test]
+    fn a_models_status_outranks_a_held_snapshot_of_the_same_revision() {
+        let cl = cluster();
+        let nodes = [
+            json!({"metadata":{"name":"n1"}}),
+            json!({"metadata":{"name":"n2"}}),
+            json!({"metadata":{"name":"n3"}}),
+            json!({"metadata":{"name":"n4"}}),
+        ];
+        let manual = json!({"kind":"KindlingWeights","metadata":{"name":"qwen"},"spec":{
+            "source":{"huggingFace":{"repo":"org/model"}},"revision":REV,
+            "nodes":{"names":["n1","n2","n3","n4"]}}});
+        let loaders: HashMap<_, _> = [
+            (
+                "n1".to_owned(),
+                json!({"models":[{"model":"org--model","revision":REV,"state":"downloading",
+                "bytes_done":5,"bytes_total":10}],
+                "held":[{"model":"org--model","revision":REV,"state":"partial","bytes":7}]}),
+            ),
+            (
+                "n2".to_owned(),
+                json!({"models":[{"model":"org--model","revision":REV,"state":"error",
+                "bytes_done":2,"bytes_total":10,"error":"connection timed out"}],
+                "held":[{"model":"org--model","revision":REV,"state":"partial","bytes":2}]}),
+            ),
+            (
+                "n3".to_owned(),
+                json!({"models":[],
+                "held":[{"model":"org--model","revision":REV,"state":"partial","bytes":3}]}),
+            ),
+            (
+                "n4".to_owned(),
+                json!({"models":[{"model":"org--model","revision":REV,"state":"partial",
+                "selection":"partial","bytes_done":3,"bytes_total":3}]}),
+            ),
+        ]
+        .into();
+        let d = desired(json!([]));
+        let (inv, _) = inventory(
+            &observed(&cl, &[manual], &d, &loaders, &nodes, None),
+            &Index::new(),
+        );
+        let l = &inv["entries"][0]["locations"];
+        assert_eq!(
+            l[0],
+            json!({"node":"n1","state":"downloading","bytes_done":5,"bytes_total":10})
+        );
+        assert_eq!(l[1]["state"], "error");
+        assert_eq!(l[1]["error"], "origin_unreachable");
+        assert_eq!(l[3]["selection_ready"], true);
+        // A held copy no status names is still reported.
+        assert_eq!(
+            l[2],
+            json!({"node":"n3","state":"partial","bytes_done":3,"bytes_total":3})
+        );
     }
 
     #[test]
