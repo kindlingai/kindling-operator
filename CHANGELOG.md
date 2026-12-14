@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.15](https://github.com/kindlingai/kindling-operator/compare/v0.3.14...v0.3.15) (2026-12-14)
+
+
+### Features
+
+* **gateway:** advertise and route live conversations and speech ([#46](https://github.com/kindlingai/kindling-operator/issues/46)) ([9435027](https://github.com/kindlingai/kindling-operator/commit/94350274b8d583bd8354023ece3f03b57d3670c9))
+* **operator:** admit and cache single-node Live Voice ensembles ([#45](https://github.com/kindlingai/kindling-operator/issues/45)) ([0d07609](https://github.com/kindlingai/kindling-operator/commit/0d0760939a0bf8c6a0ef5a7a9d6f9bfb73913fca))
+
 ## [0.3.14](https://github.com/kindlingai/kindling-operator/compare/v0.3.13...v0.3.14) (2026-12-14)
 
 
