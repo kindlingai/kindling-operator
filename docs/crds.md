@@ -22,7 +22,7 @@ The operator reconciles only the object named `default`; any other gets conditio
 | `portal.reportManualModels` | `false` | Also report hand-written `KindlingModel`s to the portal, read-only: name, workload, replicas, memory budget and each rank's node, state and resident bytes. No recipes, arguments, environment, secrets or logs. |
 | `discovery` | Inventory only | `enabled`, `inferenceSelector`, `donationSelector` (see [donation](node-classes.md#donation)), `excludeSelector`, `storeHostPath` and `profiles`. See [hardware discovery](node-classes.md#hardware-discovery). |
 | `nodeClasses[]` | `[]` | `name`, `selector`, `tolerations`, `gpu`, `rdma`, `storeHostPath`, `stateHostPath`, `diskBudget`, `minFree`, `headroomBytes`, `mentatAnnounceIfaces`. See [node-classes.md](node-classes.md). |
-| `modelStore.image` | `ghcr.io/kindlingai/model-loader:0.3.1` | |
+| `modelStore.image` | `ghcr.io/kindlingai/model-loader:0.3.2` | |
 | `modelStore.hfTokenSecretRef` | none | `{name, key}`. |
 | `modelStore.discovery` | `K8s` | `K8s` or `Mentat`. |
 | `modelStore.mentatPreferTags` | `[]` | With `Mentat` discovery. |
@@ -35,7 +35,7 @@ The operator reconciles only the object named `default`; any other gets conditio
 | `mentat.universe` | `default` | `MENTAT_UNIVERSE`. |
 | `mentat.secretRef` | none | Mesh key `{name, key}`; a 64-hex key is generated into Secret `kindling-mentat` when absent. |
 | `mentat.announcePort` | `6382` | `0` disables UDP announce. |
-| `engine.image` | `ghcr.io/kindlingai/tessera:0.7.6` | Default engine of every `KindlingModel`. |
+| `engine.image` | `ghcr.io/kindlingai/tessera:0.7.7` | Default engine of every `KindlingModel`. |
 | `nodeAgent.image` | `ghcr.io/kindlingai/kindling-node-agent:<operator version>` | |
 | `gateway.image`, `.replicas`, `.serviceType` | chart version, `2`, `ClusterIP` | Portal mode only; the gateway ships from 0.2.0 ([releases.md](releases.md)). |
 | `encoder.repository` | `ghcr.io/kindlingai/exlr8enc` | Donate and contribution workloads (portal mode). |

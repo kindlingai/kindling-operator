@@ -93,7 +93,7 @@ cluster:
       #   model-<manual model UID>: {existingClaim: my-model-data}
 
   modelStore:
-    image: ghcr.io/kindlingai/model-loader:0.3.1
+    image: ghcr.io/kindlingai/model-loader:0.3.2
     discovery: K8s                    # K8s | Mentat
     # hfTokenSecretRef: {name: model-loader-hf-token, key: token}
     # extraArgs: ["--dedup=copy"]
@@ -111,7 +111,7 @@ cluster:
     image: ghcr.io/kindlingai/mentatd:0.29.0
     # secretRef: {name: mentatd, key: MENTAT_SECRET}
   engine:
-    image: ghcr.io/kindlingai/tessera:0.7.6
+    image: ghcr.io/kindlingai/tessera:0.7.7
     # Admin gates for portal workloads that ask for execution.compact_memory or
     # execution.memory_policy: reservation. Portal requests are ignored while false.
     allowPortalCompaction: false
