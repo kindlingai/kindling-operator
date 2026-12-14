@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.13](https://github.com/kindlingai/kindling-operator/compare/v0.3.12...v0.3.13) (2026-12-14)
+
+
+### Bug Fixes
+
+* default to model-loader 0.3.2 and Tessera 0.7.7 ([#39](https://github.com/kindlingai/kindling-operator/issues/39)) ([252d239](https://github.com/kindlingai/kindling-operator/commit/252d239b3aa58f881b56c7fb53ecdb84a14bf4e7))
+
 ## [0.3.12](https://github.com/kindlingai/kindling-operator/compare/v0.3.11...v0.3.12) (2026-12-14)
 
 
