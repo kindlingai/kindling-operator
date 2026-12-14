@@ -12,7 +12,7 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, Utc};
 use kindling::proto::InstanceKnobs;
 use kindling::recipe::{ValidatedRecipe, validate_knobs, validate_recipe};
-use kindling_api::{LABEL_DEPLOYMENT_ID, LABEL_OWNER, OWNER_PORTAL};
+use kindling_api::{LABEL_DEPLOYMENT_ID, LABEL_OWNER, OWNER_PORTAL, resolve_weights};
 use rand::Rng;
 use serde_json::{Value, json};
 
@@ -30,7 +30,7 @@ const CRASH_RESTARTS: i64 = 6;
 const CRASH_WINDOW_SECS: i64 = 600;
 /// Allow this long for a newly created rank to appear for the first time.
 const SETTLE_SECS: i64 = 15;
-const WORKLOADS: [&str; 7] = [
+const WORKLOADS: [&str; 8] = [
     "llm",
     "embed",
     "image",
@@ -38,7 +38,10 @@ const WORKLOADS: [&str; 7] = [
     "diarize",
     "speech",
     "detect",
+    "live",
 ];
+/// First engine release with `--task live`.
+const LIVE_MIN_ENGINE: semver::Version = semver::Version::new(0, 8, 0);
 const BUSY: [&str; 3] = ["fetching", "armed", "loading"];
 /// Replica reason while a rank's loader has not listed a weights pin the replica needs.
 const WAITING: &str = "waiting_for_catalog";
@@ -156,7 +159,7 @@ fn execution(model: &Value, cluster: &Value) -> Result<(), Reject> {
             )));
         }
     }
-    if on("/spec/realtime") {
+    if on("/spec/realtime") && workload != "live" {
         only("realtime", "transcribe")?;
     }
     match s(model, "/spec/memoryPolicy") {
@@ -188,6 +191,51 @@ fn execution(model: &Value, cluster: &Value) -> Result<(), Reject> {
         return Err(invalid(format!(
             "placement.nodeClass `{c}` is not a node class of this cluster"
         )));
+    }
+    Ok(())
+}
+
+/// Live Voice: the recipe runs `task = "live"` exactly when the workload is `live` (and then on
+/// one rank), and the model streams (`realtime`), has one combined memory budget and runs on an
+/// engine that has the task. The recipe's own rules (`asr` required, speech knobs only with
+/// `tts`) belong to `validate_recipe`.
+fn live(model: &Value, cluster: &Value, recipe: &ValidatedRecipe) -> Result<(), Reject> {
+    let profile = s(model, "/spec/profile");
+    let workload = s(model, "/spec/workload").unwrap_or("llm");
+    let ranks = spec_u32(model, "ranks", 1);
+    if !recipe
+        .check_workload(workload, profile, ranks > 1)
+        .map_err(|e| invalid(e.message))?
+    {
+        return Ok(());
+    }
+    if model.pointer("/spec/realtime").and_then(Value::as_bool) != Some(true) {
+        return Err(invalid("workload live needs `realtime: true`"));
+    }
+    if n(model, "/spec/memoryBytes").unwrap_or(0) == 0 {
+        return Err(invalid(
+            "workload live needs `memoryBytes` for the text, ASR and speech models and their slots together",
+        ));
+    }
+    let image = mp::image(model, cluster);
+    if !mp::engine_version(&image).is_some_and(|v| v >= LIVE_MIN_ENGINE) {
+        return Err(invalid(format!(
+            "workload live needs an engine image tagged {LIVE_MIN_ENGINE} or later, not `{image}`"
+        )));
+    }
+    // The gateway advertises speech from the recipe, so every profile a start may pick agrees.
+    let table = s(model, "/spec/recipe/toml").and_then(|t| t.parse::<toml::Table>().ok());
+    if let (None, Some(table)) = (profile, table) {
+        let picks: Vec<_> = match table.get("profile").and_then(|p| p.as_table()) {
+            Some(t) if !t.is_empty() => t.keys().map(|k| Some(k.as_str())).collect(),
+            _ => vec![None],
+        };
+        let speech = |p| resolve_weights(&table, p).1.contains_key("tts");
+        if picks.iter().any(|p| speech(*p) != speech(picks[0])) {
+            return Err(invalid(
+                "profiles disagree on `[weights.extra].tts`; set `profile`",
+            ));
+        }
     }
     Ok(())
 }
@@ -255,6 +303,7 @@ fn check(
         return Err(invalid("ring shape needs 2..=4 ranks"));
     }
     execution(model, cluster)?;
+    live(model, cluster, &recipe)?;
     if auto(model) {
         if n(model, "/spec/memoryBytes").unwrap_or(0) == 0 {
             return Err(invalid("placement.mode Auto needs memoryBytes"));
@@ -1760,6 +1809,72 @@ mod tests {
             m["spec"][k] = v.clone();
         }
         m
+    }
+
+    const LIVE: &str = "name = \"talk\"\n[weights]\nhf = \"kindlingai/llm@0123456789abcdef0123456789abcdef01234567\"\n\
+        [weights.extra]\nasr = \"kindlingai/asr@1111111111111111111111111111111111111111\"\n\
+        tts = \"kindlingai/tts@2222222222222222222222222222222222222222\"\n[serve]\ntask = \"live\"\n";
+    const ENGINE: &str = "ghcr.io/kindlingai/tessera:0.8.0";
+
+    #[test]
+    fn live_voice_is_one_streaming_rank_with_a_budget_on_an_engine_that_has_it() {
+        let (c, ns) = (cluster(), nodes());
+        let desired = json!({"deployments": [{"deployment_id": "d1"}]});
+        let v = |m: &Value| validate(m, &c, &ns, &desired).err();
+        let live = |patch: Value| {
+            let mut m = portal_model(json!({"workload": "live", "realtime": true,
+                "recipe": {"toml": LIVE}, "image": ENGINE}));
+            for (k, v) in patch.as_object().unwrap() {
+                m["spec"][k] = v.clone();
+            }
+            m
+        };
+        assert_eq!(v(&live(json!({}))), None);
+        for bad in [
+            json!({"ranks": 2}),
+            json!({"realtime": false}),
+            json!({"guided": true}),
+            json!({"image": "ghcr.io/kindlingai/tessera:0.7.7"}),
+            json!({"image": "ghcr.io/kindlingai/tessera:0.8.0-rc1"}),
+            json!({"image": "ghcr.io/kindlingai/tessera@sha256:0123"}),
+            json!({"image": null}),
+            json!({"recipe": {"toml": RECIPE}}),
+            json!({"workload": "llm"}),
+            json!({"workload": "transcribe"}),
+        ] {
+            assert_eq!(v(&live(bad.clone())), Some("invalid_recipe"), "{bad}");
+        }
+        assert_eq!(
+            v(&live(json!({"image": format!("{ENGINE}@sha256:0123")}))),
+            None
+        );
+        // Placement and the engine's combined memory check both need the one budget.
+        let mut manual = live(json!({"placement": {"mode": "Manual", "nodes": [["a"]]}}));
+        manual["spec"]["memoryBytes"] = json!(0);
+        assert_eq!(v(&manual), Some("invalid_recipe"));
+        // The recipe's profiles must agree on speech, or the model names the one to use.
+        let split = LIVE.replace(
+            "tts = \"kindlingai/tts@2222222222222222222222222222222222222222\"\n",
+            "",
+        ) + "[profile.voice.weights.extra]\ntts = \"kindlingai/tts@2222222222222222222222222222222222222222\"\n\
+             [profile.text]\nabout = \"transcript replies only\"\n";
+        assert_eq!(
+            v(&live(json!({"recipe": {"toml": split}}))),
+            Some("invalid_recipe")
+        );
+        assert_eq!(
+            v(&live(
+                json!({"recipe": {"toml": split}, "profile": "voice"})
+            )),
+            None
+        );
+        // Transcription keeps its own rules.
+        accept_realtime_transcribe(&c, &ns, &desired);
+    }
+
+    fn accept_realtime_transcribe(c: &Value, ns: &[Value], desired: &Value) {
+        let m = portal_model(json!({"workload": "transcribe", "realtime": true}));
+        assert_eq!(validate(&m, c, ns, desired).err(), None);
     }
 
     #[test]

@@ -98,6 +98,12 @@ pub fn image(model: &Value, cluster: &Value) -> String {
         .to_string()
 }
 
+/// The release in an engine image's tag; `None` for a digest-only or non-semver tag.
+pub fn engine_version(image: &str) -> Option<semver::Version> {
+    let (_, tag) = image.split('@').next()?.rsplit_once(':')?;
+    semver::Version::parse(tag.trim_start_matches('v')).ok()
+}
+
 pub fn recipe_configmap(model: &Value, ns: &str) -> Value {
     let m = name(model);
     json!({
@@ -233,13 +239,7 @@ pub fn pod(i: &PodIn) -> Value {
     let mut key_args: &[&str] = &[];
     if let Some(k) = key {
         // Tessera releases through 0.7.2 only accept a key via argv.
-        let legacy = image
-            .split('@')
-            .next()
-            .unwrap()
-            .rsplit_once(':')
-            .and_then(|(_, tag)| semver::Version::parse(tag.trim_start_matches('v')).ok())
-            .is_some_and(|v| v <= semver::Version::new(0, 7, 2));
+        let legacy = engine_version(&image).is_some_and(|v| v <= semver::Version::new(0, 7, 2));
         if legacy {
             env.push(json!({"name": "KINDLING_API_KEY", "valueFrom": {"secretKeyRef": k}}));
             key_args = &["--api-key", "$(KINDLING_API_KEY)"];

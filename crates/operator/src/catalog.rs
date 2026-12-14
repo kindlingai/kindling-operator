@@ -2,6 +2,7 @@ use crate::downloads::{self, LABEL_PIN};
 use crate::infra::{CATALOG_CONFIGMAP, SELECTION_CONFIGMAP};
 use crate::{Context, array, condition, models, name, nodes::matches};
 use anyhow::Result;
+use kindling_api::resolve_weights;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -54,7 +55,7 @@ fn needed_pins(model: &Value, all: Vec<(String, String)>) -> Vec<(String, String
     else {
         return all;
     };
-    let (hf, extra) = resolve(&recipe, Some(profile));
+    let (hf, extra) = resolve_weights(&recipe, Some(profile));
     let mut pins: Vec<(String, String)> = Vec::new();
     for spec in hf.into_iter().chain(extra.into_values()) {
         if let Some((repo, rev)) = kindling::recipe::parse_pinned_hf_parts(spec) {
@@ -65,31 +66,6 @@ fn needed_pins(model: &Value, all: Vec<(String, String)>) -> Vec<(String, String
         }
     }
     pins
-}
-
-/// `hf` and `extra` of `[weights]`, overlaid per key by `[profile.<profile>.weights]`.
-fn resolve<'a>(
-    recipe: &'a toml::Table,
-    profile: Option<&str>,
-) -> (Option<&'a str>, BTreeMap<&'a str, &'a str>) {
-    let base = recipe.get("weights");
-    let over = profile.and_then(|p| recipe.get("profile")?.get(p)?.get("weights"));
-    let hf = [over, base]
-        .into_iter()
-        .flatten()
-        .find_map(|w| w.get("hf")?.as_str());
-    let mut extra = BTreeMap::new();
-    for w in [base, over].into_iter().flatten() {
-        for (k, v) in w
-            .get("extra")
-            .and_then(|e| e.as_table())
-            .into_iter()
-            .flatten()
-        {
-            extra.insert(k.as_str(), v.as_str().unwrap_or_default());
-        }
-    }
-    (hf, extra)
 }
 
 const TTS_TOKENIZER: &str = "Qwen/Qwen3-TTS-Tokenizer-12Hz";
@@ -117,24 +93,30 @@ pub fn dependency_error(model: &Value) -> Option<String> {
         );
     }
     sets.into_iter().find_map(|(p, label)| {
-        let (hf, extra) = resolve(&recipe, p);
-        let repo = kindling::recipe::parse_pinned_hf_parts(hf?)?.0;
-        let lower = repo.rsplit('/').next()?.to_ascii_lowercase();
-        if !lower.contains("qwen3-tts") || lower.contains("tokenizer") {
-            return None;
-        }
-        let codec = extra
-            .get("codec_path")
-            .and_then(|s| kindling::recipe::parse_pinned_hf_parts(s));
-        match codec {
-            Some((r, _)) if r == TTS_TOKENIZER => None,
-            Some((r, _)) => Some(format!(
-                "{label} `extra.codec_path` is `{r}`; Qwen3-TTS needs `{TTS_TOKENIZER}@<commit>`"
-            )),
-            None => Some(format!(
-                "{label} serves a Qwen3-TTS model, which needs `extra.codec_path = \"{TTS_TOKENIZER}@<commit>\"`"
-            )),
-        }
+        let (hf, extra) = resolve_weights(&recipe, p);
+        // A live recipe carries its speech model as `extra.tts`.
+        [hf, extra.get("tts").copied()]
+            .into_iter()
+            .flatten()
+            .find_map(|spec| {
+                let repo = kindling::recipe::parse_pinned_hf_parts(spec)?.0;
+                let lower = repo.rsplit('/').next()?.to_ascii_lowercase();
+                if !lower.contains("qwen3-tts") || lower.contains("tokenizer") {
+                    return None;
+                }
+                let codec = extra
+                    .get("codec_path")
+                    .and_then(|s| kindling::recipe::parse_pinned_hf_parts(s));
+                match codec {
+                    Some((r, _)) if r == TTS_TOKENIZER => None,
+                    Some((r, _)) => Some(format!(
+                        "{label} `extra.codec_path` is `{r}`; Qwen3-TTS needs `{TTS_TOKENIZER}@<commit>`"
+                    )),
+                    None => Some(format!(
+                        "{label} serves a Qwen3-TTS model, which needs `extra.codec_path = \"{TTS_TOKENIZER}@<commit>\"`"
+                    )),
+                }
+            })
     })
 }
 
@@ -516,6 +498,52 @@ mod tests {
                 .unwrap()
                 .contains("org/other")
         );
+    }
+
+    #[test]
+    fn live_recipes_cache_text_asr_speech_and_vad_pins() {
+        let pin = |c: char| format!("org/{c}@{}", c.to_string().repeat(40));
+        let recipe = format!(
+            "name = \"l\"\n[weights]\nhf = \"{a}\"\n[weights.extra]\nasr = \"{b}\"\ntts = \"{c}\"\nvad = \"{d}\"\n\
+             [serve]\ntask = \"live\"\n[profile.text.weights.extra]\ntts = \"{e}\"\n",
+            a = pin('a'),
+            b = pin('b'),
+            c = pin('c'),
+            d = pin('d'),
+            e = pin('e')
+        );
+        let all = validate_recipe(&recipe).unwrap().pinned_repos;
+        let repos = |profile: Value| {
+            let model = json!({"metadata":{"name":"l"},"spec":{"recipe":{"toml":recipe},"profile":profile}});
+            let mut r: Vec<_> = model_entries(&model, all.clone())
+                .into_iter()
+                .map(|((n, _), _)| n.chars().last().unwrap())
+                .collect();
+            r.sort();
+            r.into_iter().collect::<String>()
+        };
+        assert_eq!(repos(json!(null)), "abcde");
+        // The profile's speech model replaces the base one.
+        assert_eq!(repos(json!("text")), "abde");
+    }
+
+    #[test]
+    fn a_live_recipe_speech_model_needs_its_tokenizer_too() {
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let live = |codec: &str| {
+            let recipe = format!(
+                "name = \"l\"\n[weights]\nhf = \"org/llm@{a}\"\n[weights.extra]\n\
+                 asr = \"org/asr@{b}\"\ntts = \"org/qwen3-tts-1.7b@{c}\"\n{codec}\n"
+            );
+            json!({"spec":{"recipe":{"toml":recipe}}})
+        };
+        let err = dependency_error(&live("")).unwrap();
+        assert!(
+            err.contains("Qwen3-TTS") && err.contains("codec_path"),
+            "{err}"
+        );
+        let codec = format!("codec_path = \"Qwen/Qwen3-TTS-Tokenizer-12Hz@{c}\"");
+        assert_eq!(dependency_error(&live(&codec)), None);
     }
 
     #[test]

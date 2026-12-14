@@ -226,7 +226,7 @@ spec:
                 type: integer
               realtime:
                 default: false
-                description: The model streams audio over `/v1/realtime`. `transcribe` only.
+                description: The model streams audio over `/v1/realtime`. `transcribe` and `live` only; `live` needs it.
                 type: boolean
               recipe:
                 properties:
@@ -260,6 +260,7 @@ spec:
                 - diarize
                 - speech
                 - detect
+                - live
                 type: string
             required:
             - recipe

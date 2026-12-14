@@ -85,7 +85,7 @@ See [model-store.md](model-store.md). Spec: `source` (exactly one of `huggingFac
 | Field | Default | |
 |---|---|---|
 | `recipe.toml` | required | A Tessera recipe, validated by `kindling::recipe::validate_recipe`; its `[weights]` must pin a commit. |
-| `workload` | `llm` | `llm`, `embed`, `image`, `transcribe`, `diarize`, `speech`, `detect`. |
+| `workload` | `llm` | `llm`, `embed`, `image`, `transcribe`, `diarize`, `speech`, `detect`, `live`. See [Live Voice](#live-voice). |
 | `servedModelName` | recipe's | Else the recipe's `served_model_name`, its `name`, or the object name. |
 | `knobs` | | `maxModelLen`, `slots`, `kvCacheTokens`, `defaultReasoningEffort` (passed as `--default-reasoning-effort`; tesserax checks it against the model's chat template). |
 | `profile` | none | A `[profile.<name>]` of the recipe, passed as `--profile` ahead of `serve`. Absent lets tesserax pick. The recipe must define it. |
@@ -94,7 +94,7 @@ See [model-store.md](model-store.md). Spec: `source` (exactly one of `huggingFac
 | `placement.nodeClass` | none | Restrict every rank to a named cluster class. Changing class can move running replicas. |
 | `guided` | `false` | Enable structured output for LLMs. |
 | `defaultThinkingBudget` | none | Thinking token limit for LLM requests without their own budget, from 1 to 2147483647. |
-| `realtime` | `false` | Advertise a streaming `transcribe` recipe at `/v1/realtime?model=<name>`. With `[weights.extra].diarizer` it also serves `POST /v1/diarize`. This does not add streaming support to a file-only model. |
+| `realtime` | `false` | Advertise a streaming `transcribe` or `live` recipe at `/v1/realtime?model=<name>`. With `[weights.extra].diarizer` a `transcribe` model also serves `POST /v1/diarize`. `live` requires it. This does not add streaming support to a file-only model. |
 | `replicas` | `1` | |
 | `ranks` | `1` | Greater than 1: each replica spans this many nodes (at most 16) over mentat. |
 | `mentatShape` | `mesh` | `mesh` or `ring` (ring: 2 to 4 ranks). |
@@ -110,13 +110,51 @@ Rendered objects: ConfigMap `<model>-recipe`, Service `<model>` (port 8080 to th
 
 Status: `replicas[]` (`index`, `startSeq`, `state`, `reason`, `message`, `attempts`, `endpoint`, `peerPort`, `ranks[]` with `rank`, `node`, `pod`, `instanceId`, `state`, `progress`, `residentBytes`, `loadSeconds`), `readyReplicas` and conditions `Ready`, `Placed`. `state` and `reason` are `kindling::proto::InstanceState` and `InstanceReason` values: `pending`, `fetching`, `armed`, `loading`, `running`, `stopped`, `failed`, with reasons such as `no_fit`, `crashed`, `rank_exit` and the operator's own `no_free_port`.
 
+### Live Voice
+
+`workload: live` runs one `tesserax` process with the recipe's text model, a streaming ASR and, optionally, a speech model, and serves full voice sessions on `/v1/realtime`. The recipe sets `[serve] task = "live"`, pins the ASR as `[weights.extra].asr` and may pin `tts` and `vad`; every pin is `owner/name@<40-hex commit>`. The optional `[serve]` keys are `asr_manifest`, `tts_manifest`, `asr_batch`, `asr_priority`, `tts_slots`, `tts_context` and `live_tts_ahead_ms`. The recipe is validated by `kindling::recipe::validate_recipe`, which rejects speech keys without `tts` and a live profile without `asr`. Use `knobs.slots` and `knobs.maxModelLen` for the number of sessions and the context length. There are no other live fields, and `guided` and `defaultThinkingBudget` stay `llm` only.
+
+The operator accepts a `live` model only when:
+
+- the recipe's effective profile runs `task = "live"`, and a recipe that runs it has workload `live`;
+- `ranks` is `1`;
+- `realtime` is `true`;
+- `memoryBytes` is set to the budget of all models and their slots together, which the engine checks again at start;
+- the engine image carries a release tag of `0.8.0` or later. A digest-only image, a pre-release tag or the default engine image (older) is refused, so set `spec.image` or the cluster's `engine.image` deliberately;
+- without `profile`, every profile the recipe defines agrees on whether it has `tts`.
+
+The model loader caches the text, ASR, speech and VAD pins like any other recipe pins. The gateway advertises the model on `GET /v1/models` as `kindling_workload: live` with `realtime: true` and `conversation: true`, plus `speech: true` when the recipe has a speech model. `/v1/realtime?model=<name>&intent=conversation` and `GET /v1/audio/voices?model=<name>` select by those flags, so a transcription-only model never answers a conversation. Chat completions reach the text model. See the CLI guides [live.md](https://github.com/kindlingai/cli/blob/main/docs/live.md) and [realtime.md](https://github.com/kindlingai/cli/blob/main/docs/realtime.md) for the recipe, protocol and client details.
+
+```yaml
+apiVersion: kindlingai.dev/v1alpha1
+kind: KindlingModel
+metadata: {name: talk}
+spec:
+  workload: live
+  realtime: true
+  image: ghcr.io/kindlingai/tessera:0.8.0
+  memoryBytes: 56000000000
+  knobs: {slots: 2, maxModelLen: 4096}
+  placement: {nodes: [[spark-1]]}
+  recipe:
+    toml: |
+      name = "talk"
+      [weights]
+      hf = "owner/llm@0123456789abcdef0123456789abcdef01234567"
+      [weights.extra]
+      asr = "owner/asr@1111111111111111111111111111111111111111"
+      tts = "owner/tts@2222222222222222222222222222222222222222"
+      [serve]
+      task = "live"
+```
+
 A model that fails validation gets `Ready=False` and creates nothing. Reasons:
 
 | Reason | Cause |
 |---|---|
-| `invalid_recipe` | Bad recipe, knobs, profile or workload; `Manual` node lists not matching `replicas` x `ranks` or repeating a node; a named node that is not a joined `KindlingNode`; `ranks > 1` with mentat disabled; `ranks > 16`; ring outside 2 to 4 ranks; `Auto` without `memoryBytes`. |
+| `invalid_recipe` | Bad recipe, knobs, profile or workload; `Manual` node lists not matching `replicas` x `ranks` or repeating a node; a named node that is not a joined `KindlingNode`; `ranks > 1` with mentat disabled; `ranks > 16`; ring outside 2 to 4 ranks; `Auto` without `memoryBytes`; a `live` workload that breaks the [Live Voice](#live-voice) rules. |
 | `storage_unavailable` | Check the model condition, claim, access modes and storage class. |
-| `missing_speech_codec` | Pin the Qwen3-TTS tokenizer in `weights.extra.codec_path`. |
+| `missing_speech_codec` | Pin the Qwen3-TTS tokenizer in `weights.extra.codec_path`. Applies to a Qwen3-TTS `hf` and to a `weights.extra.tts` of a live recipe. |
 | `node_not_joined` | A previously assigned manual node left the cluster. Its replica waits for it to rejoin. |
 | `node_cordoned` | A manual replica is waiting for the node to accept new pods. |
 | `waiting_for_catalog` | Check `status.replicas[].catalogWait` for the node, missing pin or loader error. |
