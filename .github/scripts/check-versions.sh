@@ -8,6 +8,9 @@ crate=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo
 chart=$(sed -n 's/^version: \([^ ]*\).*/\1/p' charts/kindling-operator/Chart.yaml)
 app=$(sed -n 's/^appVersion: \([^ ]*\).*/\1/p' charts/kindling-operator/Chart.yaml)
 echo "Cargo.toml $crate, chart $chart, appVersion $app"
-[ -n "$crate" ] && [ "$crate" = "$chart" ] && [ "$crate" = "$app" ] || { echo "::error::versions disagree"; exit 1; }
+if [[ -z "$crate" || "$crate" != "$chart" || "$crate" != "$app" ]]; then
+  echo "::error::versions disagree"
+  exit 1
+fi
 [ -z "${1:-}" ] || [ "$1" = "$crate" ] || { echo "::error::expected version $1, found $crate"; exit 1; }
 awk -v want="\"$crate\"" '/^name = "kindling-/ { n = $3; getline; if ($3 != want) { print "::error::Cargo.lock " n " is " $3; bad = 1 } } END { exit bad }' Cargo.lock
