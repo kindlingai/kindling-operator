@@ -1,11 +1,12 @@
+use crate::downloads::{self, LABEL_PIN};
 use crate::infra::{CATALOG_CONFIGMAP, SELECTION_CONFIGMAP};
 use crate::{Context, array, condition, models, name, nodes::matches};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
-type Key = (String, String);
-fn entry(s: &Value, id: &str) -> Option<(Key, Value)> {
+pub type Key = (String, String);
+pub fn entry(s: &Value, id: &str) -> Option<(Key, Value)> {
     let revision = s["revision"].as_str()?;
     let repo = s["source"]["huggingFace"]["repo"].as_str();
     let (default, source) = match (repo, s["source"]["http"]["url"].as_str()) {
@@ -177,6 +178,31 @@ pub fn pins(model: &Value, all: Vec<(String, String)>) -> Vec<Pin> {
         .collect()
 }
 
+/// Weights that recipes and portal `prewarm` items need, with the repo each comes from: what
+/// protects a revision from a download removal. Weights objects are not included.
+pub fn consumers(
+    cluster: &Value,
+    nodes: &[Value],
+    models: &[Value],
+    desired: &Value,
+) -> HashMap<Key, String> {
+    let mut out = HashMap::new();
+    let repo = |e: &Value| e["source"]["repo"].as_str().map(str::to_owned);
+    for m in models {
+        if let Ok(recipe) = models::validate(m, cluster, nodes, desired) {
+            for (k, e) in model_entries(m, recipe.pinned_repos) {
+                out.extend(repo(&e).map(|r| (k, r)));
+            }
+        }
+    }
+    for p in array(&desired["prewarm"]) {
+        for (k, e) in prewarm_entries(p).into_iter().flatten() {
+            out.extend(repo(&e).map(|r| (k, r)));
+        }
+    }
+    out
+}
+
 /// Catalog entries of one portal `prewarm` item, or `None` when its recipe is not one the
 /// operator would run: invalid, an undefined profile, or a missing Qwen3-TTS codec pin.
 fn prewarm_entries(p: &Value) -> Option<Vec<(Key, Value)>> {
@@ -252,6 +278,9 @@ fn status_for(node: &str, loader: Option<&Value>, key: &Key) -> Value {
     json!({"name":node,"state":model["state"].as_str().unwrap_or("unknown"),"bytesDone":model["bytes_done"].as_u64().unwrap_or_default(),"bytesTotal":model["bytes_total"].as_u64().unwrap_or_default(),"error":model["error"].as_str().unwrap_or_default()})
 }
 
+/// Writes the catalog and the selections. Returns what the root loader must select and purge,
+/// which the caller renders into the root selection.
+#[allow(clippy::too_many_arguments)]
 pub async fn sync(
     ctx: &Context,
     cluster: &Value,
@@ -260,11 +289,29 @@ pub async fn sync(
     models: &mut [Value],
     desired: &Value,
     loaders: &HashMap<String, Value>,
-) -> Result<()> {
+    root: Option<&Value>,
+    purge: bool,
+) -> Result<downloads::Root> {
     let weights = ctx.list("KindlingWeights").await?;
+    let pins = downloads::parse(desired).unwrap_or_default();
+    let removing = downloads::removing_ids(&pins);
+    let mut needed = downloads::weight_keys(&weights, &removing);
+    needed.extend(consumers(cluster, nodes, models, desired).into_keys());
+    let removals = downloads::removals(&pins, &needed);
+    let mut control = downloads::Root::default();
+    let root_selects = downloads::root_selects(cluster);
     let mut sources = BTreeMap::new();
     let mut selections: BTreeMap<_, Vec<Value>> = nodes.iter().map(|n| (name(n), vec![])).collect();
-    let mut inputs: Vec<_> = weights.iter().chain(models.iter()).collect();
+    // The object of a pin being removed selects nothing; it is deleted by the portal link.
+    let mut inputs: Vec<_> = weights
+        .iter()
+        .filter(|w| {
+            !w["metadata"]["labels"][LABEL_PIN]
+                .as_str()
+                .is_some_and(|id| removing.contains(id))
+        })
+        .chain(models.iter())
+        .collect();
     inputs.sort_by_key(|o| (o["metadata"]["creationTimestamp"].as_str(), name(o)));
     let mut conflicts = Vec::new();
     for obj in inputs {
@@ -300,6 +347,12 @@ pub async fn sync(
             sources.entry(key.clone()).or_insert(record.clone())["source"] != record["source"];
         let mut statuses = vec![];
         if !conflict {
+            if root_selects && downloads::mine(obj, cluster) {
+                let item = json!({"model":key.0,"revision":key.1,"include":array(&s["include"]),"exclude":array(&s["exclude"])});
+                if !control.partial.contains(&item) {
+                    control.partial.push(item);
+                }
+            }
             let target = &s["nodes"];
             let mut names: Vec<_> = array(&target["names"])
                 .iter()
@@ -320,7 +373,10 @@ pub async fn sync(
             names.dedup();
             for node in names {
                 if let Some(list) = selections.get_mut(node) {
-                    list.push(json!({"model":key.0,"revision":key.1,"include":array(&s["include"]),"exclude":array(&s["exclude"])}));
+                    let item = json!({"model":key.0,"revision":key.1,"include":array(&s["include"]),"exclude":array(&s["exclude"])});
+                    if !list.contains(&item) {
+                        list.push(item);
+                    }
                 }
                 statuses.push(status_for(node, loaders.get(node), &key));
             }
@@ -354,8 +410,17 @@ pub async fn sync(
     prewarm(desired, &mut sources, &mut selections);
     let catalog = toml::to_string(&json!({"models":sources.into_values().collect::<Vec<_>>()}))?;
     let mut data = json!({});
+    // Loaders that predate download control reject the field: only ones that report it get it.
+    if downloads::seed_configured(cluster) {
+        control.remove = downloads::purges(&removals, root, purge);
+    }
     for (n, list) in selections {
-        data[format!("{n}.toml")] = json!(toml::to_string(&json!({"partial":list}))?);
+        let mut doc = json!({"partial":list});
+        let remove = downloads::purges(&removals, loaders.get(n), purge);
+        if !remove.is_empty() {
+            doc["remove"] = json!(remove);
+        }
+        data[format!("{n}.toml")] = json!(toml::to_string(&doc)?);
     }
     for (id, files) in [
         (CATALOG_CONFIGMAP, json!({"catalog.toml":catalog})),
@@ -367,7 +432,7 @@ pub async fn sync(
         )
         .await?;
     }
-    Ok(())
+    Ok(control)
 }
 
 #[cfg(test)]

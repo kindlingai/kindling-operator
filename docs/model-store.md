@@ -5,7 +5,9 @@ model-loader keeps verified model segments on every node (`storeHostPath`) and s
 - `kindling-model-catalog` (`catalog.toml`): every known (name, revision) and where it comes from. Built from every `KindlingWeights` and every `KindlingModel` recipe (`[weights] hf` and extra repos pinned as `owner/name@<commit>`). A model with `spec.profile` adds only the weights that profile resolves to; without one, the weights of every `[profile.*]` are added.
 - `kindling-model-selection` (`<node>.toml`, one key per joined node): what each node must hold. Built from the `nodes` of each `KindlingWeights`.
 
-Loaders re-read both files every pass, so adding or editing a model never restarts a loader pod. Tessera pods need no selection entry: they ask the node's loader for exactly the files and ranges their recipe needs.
+Loaders re-read both files every pass, so adding or editing a model never restarts a loader pod. When a loader's `/status` reports `download_control: true`, its selection may also carry `[[remove]]` entries (`id`, `model`, `revision`) that purge an exact revision the portal asked to remove (see [portal-protocol.md](portal-protocol.md#downloads)); the loader answers in `removals` and lists everything it holds in `held`. Older loaders never get the field.
+
+Tessera pods need no selection entry: they ask the node's loader for exactly the files and ranges their recipe needs.
 
 Two objects naming the same (name, revision) with different sources conflict: the later-created one gets condition `Conflict` and is left out.
 
@@ -95,7 +97,7 @@ cluster:
       mirror: OnDemand
 ```
 
-The default `OnDemand` mode fetches weights as nodes request them. Cache limits apply to local loaders only. The shared store needs its own capacity monitoring.
+The default `OnDemand` mode fetches weights as nodes request them. Cache limits apply to local loaders only. The shared store needs its own capacity monitoring. A weights pin made in the portal also selects its revision (with its `include` globs) on the root, so a pin with no node keeps the files on the shared store only.
 
 NFS caveat: nodes read files the root is still writing. A segment is marked held only after it is synced, and a reader that sees a held segment whose bytes are not yet visible fails the hash check and falls through to the next source. If that happens often, mount the volume with `actimeo=0` in the PV `mountOptions`.
 

@@ -21,7 +21,9 @@ use kindling_api::{ANNOTATION_MATCH, LABEL_DEPLOYMENT_ID, LABEL_OWNER, OWNER_POR
 use serde_json::{Map, Value, json};
 use tracing::{info, warn};
 
+use crate::downloads;
 use crate::infra::MENTAT_SECRET;
+use crate::nodes::Reports;
 use crate::usage::Usage;
 use crate::{Context, array, condition, name, owned, ready};
 
@@ -98,9 +100,22 @@ pub struct Portal {
     verified: Option<Instant>,
     /// Problems applying desired state, shown in the status next to the sync error.
     notes: Vec<String>,
+    /// Which repo each loader model name came from (`kindling-download-index`); `None` until read.
+    index: Option<downloads::Index>,
 }
 
 impl Portal {
+    /// Whether the desired state is fresh enough to purge files by: this process has synced
+    /// recently. A state loaded from the Secret after a restart, or left over from a long
+    /// outage, may hold a removal the user has since cancelled.
+    pub fn purge_allowed(&self) -> bool {
+        purge_fresh(
+            self.last_sync,
+            self.interval.unwrap_or(Duration::from_secs(10)),
+            Utc::now(),
+        )
+    }
+
     /// The last desired state; `Null` offline or while unknown.
     pub fn desired(&self) -> &Value {
         &self.desired
@@ -159,8 +174,7 @@ impl Portal {
         c
     }
 
-    /// A Campfire encoder key for `node`. `None` when the portal refuses (donation disabled,
-    /// 403) or rate-limits (429): the caller keeps the key it has or reports `unsupported`.
+    /// A Campfire encoder key for `node`. A disabled grant returns `None`; rate limits are transient.
     pub async fn encoder_key(
         &self,
         ctx: &Context,
@@ -178,6 +192,7 @@ impl Portal {
         nodes: &mut [Value],
         models: &[Value],
         pods: &[Value],
+        reports: &Reports,
     ) -> Result<bool> {
         if cluster["spec"]["portal"].is_null() {
             for node in nodes {
@@ -206,7 +221,7 @@ impl Portal {
                 return self.apply(ctx, cluster, models).await;
             }
         }
-        self.sync(ctx, cluster, nodes, models, pods).await;
+        self.sync(ctx, cluster, nodes, models, pods, reports).await;
         self.apply(ctx, cluster, models).await
     }
 
@@ -223,6 +238,12 @@ impl Portal {
             ctx.delete("KindlingModel", name(m), false).await?;
             changed = true;
         }
+        // Only the pins' objects go; the files they fetched stay on the nodes.
+        for w in ctx.list("KindlingWeights").await? {
+            if downloads::mine(&w, cluster) {
+                ctx.delete("KindlingWeights", name(&w), false).await?;
+            }
+        }
         for secret in [STATE_SECRET, INTERNAL_KEY_SECRET] {
             if ctx
                 .get("Secret", secret)
@@ -231,6 +252,14 @@ impl Portal {
             {
                 ctx.delete("Secret", secret, false).await?;
             }
+        }
+        if ctx
+            .get("ConfigMap", downloads::INDEX_CONFIGMAP)
+            .await?
+            .is_some_and(|c| owned(&c, cluster))
+        {
+            ctx.delete("ConfigMap", downloads::INDEX_CONFIGMAP, false)
+                .await?;
         }
         self.swept = true;
         Ok(changed)
@@ -264,13 +293,17 @@ impl Portal {
         nodes: &mut [Value],
         models: &[Value],
         pods: &[Value],
+        reports: &Reports,
     ) {
         if self.next.is_some_and(|t| Instant::now() < t) {
             return;
         }
         let now = Utc::now();
         self.last_attempt = Some(now);
-        let link = match self.exchange(ctx, cluster, nodes, models, pods).await {
+        let link = match self
+            .exchange(ctx, cluster, nodes, models, pods, reports)
+            .await
+        {
             Ok(link) => link,
             Err(e) => Link::Failed(format!("{e:#}")),
         };
@@ -303,6 +336,63 @@ impl Portal {
         self.next = Some(Instant::now() + delay);
     }
 
+    /// The `download_inventory` of the sync request. Updates the index of loader model names
+    /// when it changed.
+    async fn inventory(
+        &mut self,
+        ctx: &Context,
+        cluster: &Value,
+        nodes: &[Value],
+        models: &[Value],
+        reports: &Reports,
+    ) -> Result<Value> {
+        let weights = ctx.list("KindlingWeights").await?;
+        let index = match self.index.take() {
+            Some(i) => i,
+            None => ctx
+                .get("ConfigMap", downloads::INDEX_CONFIGMAP)
+                .await?
+                .filter(|c| owned(c, cluster))
+                .map(|c| downloads::parse_index(&c))
+                .unwrap_or_default(),
+        };
+        // Recipes read the way the rest of the pass reads them, with their defaults filled in.
+        let models: Vec<Value> = models
+            .iter()
+            .filter(|m| m["metadata"]["deletionTimestamp"].is_null())
+            .filter_map(|m| {
+                let mut m = m.clone();
+                let spec =
+                    serde_json::from_value::<kindling_api::ModelSpec>(m["spec"].take()).ok()?;
+                m["spec"] = serde_json::to_value(spec).ok()?;
+                Some(m)
+            })
+            .collect();
+        let (inventory, changed) = downloads::inventory(
+            &downloads::Observed {
+                cluster,
+                nodes,
+                models: &models,
+                weights: &weights,
+                desired: &self.desired,
+                loaders: &reports.loaders,
+                root: reports.root.as_ref(),
+            },
+            &index,
+        );
+        self.index = Some(index);
+        if let Some(next) = changed {
+            let text = serde_json::to_string(&next)?;
+            let cm = json!({"kind":"ConfigMap","metadata":{"name":downloads::INDEX_CONFIGMAP},
+                "data":{"index.json": text}});
+            match ctx.apply(cluster, cm).await {
+                Ok(()) => self.index = Some(next),
+                Err(e) => warn!("download index: {e:#}"),
+            }
+        }
+        Ok(inventory)
+    }
+
     async fn exchange(
         &mut self,
         ctx: &Context,
@@ -310,6 +400,7 @@ impl Portal {
         nodes: &mut [Value],
         models: &[Value],
         pods: &[Value],
+        reports: &Reports,
     ) -> Result<Link> {
         let (url, token) = endpoint(ctx, cluster).await?;
         let buckets = match self.usage.prepare(ctx, models, pods).await {
@@ -347,6 +438,12 @@ impl Portal {
             Ok(r) => body["retained_data"] = r,
             Err(e) => warn!("retained data: {e:#}"),
         }
+        // Absent only when the cluster cannot be read: the portal then shows downloads as
+        // unavailable rather than showing stale rows.
+        match self.inventory(ctx, cluster, nodes, models, reports).await {
+            Ok(inv) => body["download_inventory"] = inv,
+            Err(e) => warn!("download inventory: {e:#}"),
+        }
         // Absent when not opted in: the portal then drops what it had.
         if cluster["spec"]["portal"]["reportManualModels"] == true {
             body["manual_models"] = json!(manual_models_report(models));
@@ -365,7 +462,14 @@ impl Portal {
                     if buckets.is_some() {
                         self.usage.ack();
                     }
-                    let desired = self.absorb(&resp)?;
+                    let mut desired = self.absorb(&resp)?;
+                    // No `downloads` in a new desired state leaves the managed pins alone.
+                    if let Some(d) = desired.as_mut()
+                        && d["downloads"].is_null()
+                        && !self.desired["downloads"].is_null()
+                    {
+                        d["downloads"] = self.desired["downloads"].clone();
+                    }
                     assign_machines(nodes, &resp["nodes"]);
                     if let Some(desired) = desired {
                         self.persist(ctx, cluster, &url, &desired)
@@ -451,6 +555,26 @@ impl Portal {
                 first.get_or_insert(e);
             }
         }
+        match ctx.list("KindlingWeights").await {
+            Ok(weights) => {
+                let pins = downloads::plan(cluster, &weights, &self.desired);
+                self.notes.extend(pins.notes);
+                for obj in pins.apply {
+                    if let Err(e) = ctx.apply(cluster, obj.clone()).await {
+                        self.notes.push(format!("{}: {e:#}", name(&obj)));
+                        first.get_or_insert(e);
+                    }
+                }
+                for stale in pins.delete {
+                    if let Err(e) = ctx.delete("KindlingWeights", &stale, false).await {
+                        first.get_or_insert(e);
+                    }
+                }
+            }
+            Err(e) => {
+                first.get_or_insert(e);
+            }
+        }
         first.map_or(Ok(changed), Err)
     }
 
@@ -496,6 +620,15 @@ impl Portal {
 
 fn valid_mentat_secret(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A sync within three intervals (and a minute) ago.
+fn purge_fresh(last_sync: Option<DateTime<Utc>>, interval: Duration, now: DateTime<Utc>) -> bool {
+    last_sync.is_some_and(|t| {
+        (now - t)
+            .to_std()
+            .is_ok_and(|age| age <= interval * 3 + Duration::from_secs(60))
+    })
 }
 
 fn rfc3339(t: DateTime<Utc>) -> String {
@@ -1166,7 +1299,7 @@ async fn mint_key(
             Some(k) => Ok(Some(k.to_owned())),
             None => bail!("the portal returned no encoder key"),
         },
-        Reply::Rejected(403 | 429, _) => Ok(None),
+        Reply::Rejected(403, _) => Ok(None),
         Reply::Unauthorized => bail!("the portal rejected the cluster token (401)"),
         Reply::Unsupported(m) | Reply::Failed(m) => bail!(m),
         Reply::Rejected(code, m) => bail!("portal returned {code}: {m}"),
@@ -1195,6 +1328,19 @@ mod tests {
         let mut m = render(&deployment(id, n)).unwrap();
         m["metadata"]["ownerReferences"] = json!([{"controller": true, "uid": owner_uid}]);
         m
+    }
+
+    #[test]
+    fn purges_wait_for_a_fresh_sync() {
+        let now = Utc::now();
+        let ago = |s: i64| Some(now - chrono::Duration::seconds(s));
+        let ten = Duration::from_secs(10);
+        // After a restart nothing has synced yet.
+        assert!(!purge_fresh(None, ten, now));
+        assert!(purge_fresh(ago(5), ten, now));
+        assert!(!purge_fresh(ago(600), ten, now));
+        // A slow portal interval stretches the window.
+        assert!(purge_fresh(ago(900), Duration::from_secs(300), now));
     }
 
     #[test]
@@ -1844,7 +1990,7 @@ mod tests {
         let key = || mint_key(&http, &url, "kdk_x", "spark-1");
         assert_eq!(key().await.unwrap().as_deref(), Some("cf_abc"));
         assert_eq!(key().await.unwrap(), None);
-        assert_eq!(key().await.unwrap(), None);
+        assert!(key().await.unwrap_err().to_string().contains("429"));
         assert!(key().await.unwrap_err().to_string().contains("502"));
         assert!(key().await.is_err());
     }

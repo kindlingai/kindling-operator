@@ -133,6 +133,8 @@ async fn probe(ctx: &Context, addr: &str, port: u16) -> Option<Value> {
 #[derive(Default)]
 pub struct Reports {
     pub loaders: HashMap<String, Value>,
+    /// The seed root loader's status; `None` without a seed or while it does not answer.
+    pub root: Option<Value>,
     mesh: HashMap<String, Value>,
     last: Option<std::time::Instant>,
 }
@@ -172,6 +174,19 @@ impl Reports {
                 (name(n).to_owned(), l, m)
             }))
             .buffer_unordered(16);
+            let root_ip = pods
+                .iter()
+                .find(|p| {
+                    p["metadata"]["labels"]["app.kubernetes.io/name"] == infra::LOADER_NAME
+                        && p["metadata"]["labels"]["kindlingai.dev/role"] == "root"
+                        && p["metadata"]["deletionTimestamp"].is_null()
+                })
+                .and_then(|p| p["status"]["podIP"].as_str())
+                .map(str::to_owned);
+            self.root = match root_ip {
+                Some(ip) => probe(ctx, &ip, 7762).await,
+                None => None,
+            };
             self.loaders.clear();
             self.mesh.clear();
             while let Some((id, l, m)) = probes.next().await {

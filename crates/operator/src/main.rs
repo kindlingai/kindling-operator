@@ -1,5 +1,6 @@
 mod catalog;
 mod discovery;
+mod downloads;
 mod encoder;
 mod gateway;
 mod handoff;
@@ -31,6 +32,7 @@ async fn infrastructure(
     kube_nodes: &[Value],
     pods: &[Value],
     desired: &Value,
+    root: &downloads::Root,
 ) -> Result<()> {
     let spec = &cluster["spec"];
     let mut peers: Vec<_> = nodes
@@ -50,7 +52,7 @@ async fn infrastructure(
         let secret = hex::encode(rand::random::<[u8; 32]>());
         ctx.apply(cluster,json!({"kind":"Secret","metadata":{"name":infra::MENTAT_SECRET},"data":{"secret":STANDARD.encode(secret)}})).await?;
     }
-    let mut rendered = infra::render(spec, &ctx.ns, &peers, nodes);
+    let mut rendered = infra::render(spec, &ctx.ns, &peers, nodes, root);
     // Mentat reads its key at startup. Roll one peer at a time when linking an offline mesh.
     if spec["mentat"]["secretRef"].is_null() && desired["mentat_secret"].is_string() {
         for obj in &mut rendered {
@@ -157,7 +159,7 @@ async fn reconcile(
     reports.refresh(ctx, &mut nodes, &pods, spec).await;
     let mut models = ctx.list("KindlingModel").await?;
     if portal
-        .reconcile(ctx, cluster, &mut nodes, &models, &pods)
+        .reconcile(ctx, cluster, &mut nodes, &models, &pods, reports)
         .await?
     {
         models = ctx.list("KindlingModel").await?;
@@ -167,7 +169,7 @@ async fn reconcile(
     for m in &mut models {
         m["spec"] = serde_json::to_value(serde_json::from_value::<ModelSpec>(m["spec"].take())?)?;
     }
-    catalog::sync(
+    let root = catalog::sync(
         ctx,
         cluster,
         &nodes,
@@ -175,9 +177,11 @@ async fn reconcile(
         &mut models,
         desired,
         &reports.loaders,
+        reports.root.as_ref(),
+        portal.purge_allowed(),
     )
     .await?;
-    infrastructure(ctx, cluster, &mut nodes, &kube_nodes, &pods, desired).await?;
+    infrastructure(ctx, cluster, &mut nodes, &kube_nodes, &pods, desired, &root).await?;
     gateway::reconcile(ctx, cluster, desired).await?;
     encoder::reconcile(ctx, cluster, &mut nodes, &models, &pods, portal).await?;
     models.sort_by_key(|m| {

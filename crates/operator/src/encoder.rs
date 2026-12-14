@@ -524,8 +524,8 @@ struct State {
     /// (contribution id, seconds) per node; the seconds seed from the saved status after a restart.
     totals: HashMap<String, (String, u64)>,
     sampled: HashMap<String, Instant>,
-    /// Earliest next key request per node, and whether the portal refused it.
-    key_retry: HashMap<String, (Instant, bool)>,
+    /// Earliest next key request per node.
+    key_retry: HashMap<String, Instant>,
     /// Last observed encoder state for the next portal sync.
     view: HashMap<String, Value>,
     swept: bool,
@@ -889,14 +889,12 @@ pub async fn reconcile(
         }
 
         // The node's Campfire key, minted by the portal once.
-        let have_key = secrets.iter().any(|s| name(s) == key_name(&slug));
-        let mut denied = false;
-        let mut have_key = have_key;
+        let mut have_key = secrets.iter().any(|s| name(s) == key_name(&slug));
         if !have_key {
             let due = state()
                 .key_retry
                 .get(&want.node)
-                .is_none_or(|(at, _)| Instant::now() >= *at);
+                .is_none_or(|at| Instant::now() >= *at);
             if due {
                 match portal.encoder_key(ctx, cluster, &want.node).await {
                     Ok(Some(key)) => {
@@ -908,18 +906,15 @@ pub async fn reconcile(
                     Ok(None) => {
                         state()
                             .key_retry
-                            .insert(want.node.clone(), (Instant::now() + KEY_RETRY_DENIED, true));
-                        denied = true;
+                            .insert(want.node.clone(), Instant::now() + KEY_RETRY_DENIED);
                     }
                     Err(e) => {
                         warn!(node = want.node, "encoder key: {e:#}");
                         state()
                             .key_retry
-                            .insert(want.node.clone(), (Instant::now() + KEY_RETRY_ERROR, false));
+                            .insert(want.node.clone(), Instant::now() + KEY_RETRY_ERROR);
                     }
                 }
-            } else {
-                denied = state().key_retry.get(&want.node).is_some_and(|(_, d)| *d);
             }
         }
 
@@ -962,7 +957,7 @@ pub async fn reconcile(
             want.node.clone(),
             want.kind,
             want.id.clone(),
-            denied.then(|| "unsupported".to_owned()),
+            (!have_key).then(|| "key_pending".to_owned()),
         ));
     }
 
