@@ -43,6 +43,31 @@ jobs:
       - name: CRDs match the committed chart templates
         run: cargo run --locked -q -p kindling-api --bin crdgen -- --check
 
+  # Release and promotion logic: workflow syntax, shell and the evidence script's unit tests.
+  workflows:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint and shellcheck
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "$ACTIONLINT_SHA256  actionlint.tgz" | sha256sum -c -
+          tar -xzf actionlint.tgz actionlint
+          cd "$GITHUB_WORKSPACE"
+          command -v shellcheck >/dev/null || sudo apt-get install -y --no-install-recommends shellcheck
+          "$RUNNER_TEMP/actionlint" -shellcheck="$(command -v shellcheck)"
+          shellcheck .github/scripts/*.sh
+      - name: release scripts
+        run: python3 -m unittest discover -s .github/scripts
+
   chart:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10

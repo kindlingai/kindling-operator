@@ -1,0 +1,133 @@
+# Owner-only. Makes one verified candidate the stable operator release: the chart in the stable OCI
+# repository, the `latest` tag of every image, then the GitHub `latest` release, in that order.
+# Only existing digests move. Nothing is rebuilt, re-signed or pulled from a branch.
+#
+# Inputs: the candidate version and the version that is stable now ("none" before the first stable).
+# `plan` fetches the candidate evidence from the release, re-reads every fact (tagged commit, producer
+# run and its jobs including Candidate ready and Canary, image and chart digests, withdrawal, dependency
+# pins) and compares each destination with the expected prior stable. It prints the diff and fails
+# before any write. A failed run can be re-run with the same inputs: destinations that already
+# carry the candidate are skipped, and the final readback covers all of them.
+name: promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Candidate version to make stable (X.Y.Z, a prerelease created by the release workflow)"
+        type: string
+        required: true
+      expected_previous:
+        description: "Version that is stable now (X.Y.Z), or none"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  SCRIPT: .github/scripts/release_evidence.py
+  CANARY_CHART: ghcr.io/kindlingai/charts-canary/kindling-operator
+  STABLE_CHART: ghcr.io/kindlingai/charts/kindling-operator
+
+jobs:
+  # A refused dispatch fails visibly instead of showing a skipped, green run.
+  denied:
+    name: Promote refused
+    if: >-
+      !(github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["137969418", "512240"]'), github.actor_id) &&
+      github.triggering_actor == github.actor)
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 2
+    steps:
+      - run: |
+          echo "::error::Promote runs only from main, started by a release owner without a re-run by someone else"
+          exit 1
+
+  promote:
+    name: Promote
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["137969418", "512240"]'), github.actor_id) &&
+      github.triggering_actor == github.actor
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 30
+    # Shared with the canary job: aliases and stable destinations never move at the same time.
+    concurrency:
+      group: kindling-operator-delivery
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ inputs.version }}
+      PREVIOUS: ${{ inputs.expected_previous }}
+    steps:
+      - name: check the inputs
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must be X.Y.Z"; exit 1; }
+          [[ "$PREVIOUS" =~ ^([0-9]+\.[0-9]+\.[0-9]+|none)$ ]] || { echo "::error::expected_previous must be X.Y.Z or none"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: 1.4.0
+      - name: log in to the registry
+        env:
+          GH_ACTOR: ${{ github.actor }}
+        run: oras login ghcr.io --username "$GH_ACTOR" --password-stdin <<< "$GH_TOKEN"
+      - name: verify the candidate and show the diff
+        run: |
+          python3 "$SCRIPT" plan --repo "$GITHUB_REPOSITORY" --version "$VERSION" \
+            --expected-previous "$PREVIOUS" --dir "$RUNNER_TEMP/candidate" --root .
+      - name: copy the staged chart into the stable repository
+        run: |
+          set -euo pipefail
+          plan="$RUNNER_TEMP/candidate/plan.json"
+          jq -e .chart "$plan" >/dev/null || { echo "stable chart already carries $VERSION"; exit 0; }
+          digest=$(jq -r .chart.digest "$RUNNER_TEMP/candidate/candidate.json")
+          oras cp "$CANARY_CHART@$digest" "$STABLE_CHART:$VERSION"
+          [ "$(oras resolve "$STABLE_CHART:$VERSION")" = "$digest" ]
+      - name: move the image latest tags
+        run: |
+          set -euo pipefail
+          for name in $(jq -r '.images[]' "$RUNNER_TEMP/candidate/plan.json"); do
+            read -r repo digest < <(jq -r --arg n "$name" '.images[] | select(.name == $n) | "\(.repository) \(.digest)"' "$RUNNER_TEMP/candidate/candidate.json")
+            oras tag "$repo@$digest" latest
+            [ "$(oras resolve "$repo:latest")" = "$digest" ]
+          done
+      - name: mark the GitHub release stable and latest
+        run: |
+          set -euo pipefail
+          plan="$RUNNER_TEMP/candidate/plan.json"
+          jq -e .release "$plan" >/dev/null || { echo "release already stable"; exit 0; }
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$(jq -r .release_id "$plan")" \
+            -F draft=false -F prerelease=false -f make_latest=true >/dev/null
+      - name: read every destination back
+        run: |
+          python3 "$SCRIPT" check-promoted --repo "$GITHUB_REPOSITORY" --version "$VERSION" \
+            --expected-previous "$PREVIOUS" --dir "$RUNNER_TEMP/readback"
+      - name: record the promotion
+        env:
+          ACTOR: ${{ github.actor }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          if gh release view "$tag" --json assets --jq '.assets[].name' | grep -qx promotion.json; then
+            echo "promotion.json already recorded"
+            exit 0
+          fi
+          jq -n --arg v "$VERSION" --arg p "$PREVIOUS" --arg actor "$ACTOR" --argjson run "$RUN_ID" \
+            --slurpfile c "$RUNNER_TEMP/candidate/candidate.json" \
+            '{schema: 1, version: $v, previous: $p, actor: $actor, run: $run, commit: $c[0].commit,
+              chart: $c[0].chart.digest, images: [$c[0].images[] | {name, digest}]}' > promotion.json
+          gh release upload "$tag" promotion.json

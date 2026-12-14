@@ -3,6 +3,7 @@
 #
 #   infra.sh up     create the cluster (idempotent), build/load images, install the chart
 #   infra.sh test   run the Phase 1 checks against it (calls `up` first)
+#   infra.sh restart restart the operator and wait for every KindlingNode to be Ready again
 #   infra.sh all    up, test, down (on failure the cluster is kept for debugging)
 #   infra.sh down   delete the cluster and its state
 #   infra.sh env    print `export KUBECONFIG=...` for the isolated cluster
@@ -122,6 +123,13 @@ set_seed() {
     kc apply --server-side --field-manager=helm-kindling-operator -f -
 }
 
+cmd_restart() {
+  require_cluster
+  k rollout restart deploy/kindling-operator
+  k rollout status deploy/kindling-operator --timeout=180s
+  wait_for 300 "3 KindlingNodes Ready" "[[ \$(ready_nodes) == 3 ]]"
+}
+
 cmd_test() {
   cmd_up
   local w1=${NODES[0]} w2=${NODES[1]} w3=${NODES[2]}
@@ -225,8 +233,9 @@ cmd_down() {
 case ${1:-} in
   up) cmd_up ;;
   test) cmd_test ;;
+  restart) cmd_restart ;;
   all) cmd_test && cmd_down ;;
   down) cmd_down ;;
   env) echo "export KUBECONFIG=$KUBECONFIG" ;;
-  *) sed -n '2,9p' "${BASH_SOURCE[0]}"; exit 2 ;;
+  *) sed -n '2,10p' "${BASH_SOURCE[0]}"; exit 2 ;;
 esac
