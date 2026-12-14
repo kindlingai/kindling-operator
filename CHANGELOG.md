@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.12](https://github.com/kindlingai/kindling-operator/compare/v0.3.11...v0.3.12) (2026-12-14)
+
+
+### Features
+
+* reconcile model pins and report sharing key retries ([#37](https://github.com/kindlingai/kindling-operator/issues/37)) ([043343f](https://github.com/kindlingai/kindling-operator/commit/043343f3a8338d14495d446abbbbd8644f8d5682))
+
 ## [0.3.11](https://github.com/kindlingai/kindling-operator/compare/v0.3.10...v0.3.11) (2026-12-13)
 
 
