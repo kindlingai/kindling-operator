@@ -15,7 +15,7 @@
 #                    default kindling-{operator,node-agent,fake-engine}:e2e, built from
 #                    images/operator.Dockerfile, hack/e2e/node-agent.Dockerfile, images/fake-engine.Dockerfile.
 #                    When set, never built: prebuild them yourself (local images are kind-loaded).
-#   MODEL_LOADER_IMAGE (ghcr.io/kindlingai/model-loader:0.3.1), MENTAT_IMAGE (ghcr.io/kindlingai/mentatd:0.29.0),
+#   MODEL_LOADER_IMAGE (ghcr.io/kindlingai/model-loader:0.3.2), MENTAT_IMAGE (ghcr.io/kindlingai/mentatd:0.29.0),
 #   FIXTURE_IMAGE (nginx:1.27-alpine), KUBECTL_IMAGE (registry.k8s.io/kubectl:v1.34.9, the chart's apply Job)
 #                    any image present in the local docker daemon is kind-loaded, others are pulled by the nodes.
 set -euo pipefail
@@ -74,7 +74,7 @@ img_default() { # <var> <default>: sets <var>_OURS=1 when the default is used
 img_default OPERATOR_IMAGE kindling-operator:e2e
 img_default NODE_AGENT_IMAGE kindling-node-agent:e2e
 img_default FAKE_ENGINE_IMAGE kindling-fake-engine:e2e
-: "${MODEL_LOADER_IMAGE:=ghcr.io/kindlingai/model-loader:0.3.1}"
+: "${MODEL_LOADER_IMAGE:=ghcr.io/kindlingai/model-loader:0.3.2}"
 : "${MENTAT_IMAGE:=ghcr.io/kindlingai/mentatd:0.29.0}"
 : "${FIXTURE_IMAGE:=nginx:1.27-alpine}"
 : "${KUBECTL_IMAGE:=registry.k8s.io/kubectl:v1.34.9}"

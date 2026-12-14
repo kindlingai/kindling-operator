@@ -466,7 +466,7 @@ fn d_state_path() -> String {
 fn d_gpu_resource() -> String {
     "nvidia.com/gpu".into()
 }
-pub const DEFAULT_LOADER_IMAGE: &str = "ghcr.io/kindlingai/model-loader:0.3.1";
+pub const DEFAULT_LOADER_IMAGE: &str = "ghcr.io/kindlingai/model-loader:0.3.2";
 fn d_loader_image() -> String {
     DEFAULT_LOADER_IMAGE.into()
 }
@@ -483,8 +483,9 @@ fn d_universe() -> String {
 fn d_announce_port() -> u16 {
     6382
 }
+pub const DEFAULT_ENGINE_IMAGE: &str = "ghcr.io/kindlingai/tessera:0.7.7";
 fn d_engine_image() -> String {
-    "ghcr.io/kindlingai/tessera:0.7.6".into()
+    DEFAULT_ENGINE_IMAGE.into()
 }
 fn d_gateway_replicas() -> u32 {
     2

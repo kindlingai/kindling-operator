@@ -201,7 +201,7 @@ spec:
                 default:
                   allowPortalCompaction: false
                   allowReservationOnly: false
-                  image: ghcr.io/kindlingai/tessera:0.7.6
+                  image: ghcr.io/kindlingai/tessera:0.7.7
                 properties:
                   allowPortalCompaction:
                     default: false
@@ -212,7 +212,7 @@ spec:
                     description: Allow portal workloads to reserve capacity without imposing a runtime limit.
                     type: boolean
                   image:
-                    default: ghcr.io/kindlingai/tessera:0.7.6
+                    default: ghcr.io/kindlingai/tessera:0.7.7
                     type: string
                 type: object
               failoverAfterSeconds:
@@ -295,7 +295,7 @@ spec:
                   extraArgs: []
                   hfTokenSecretRef: null
                   hostNetwork: false
-                  image: ghcr.io/kindlingai/model-loader:0.3.1
+                  image: ghcr.io/kindlingai/model-loader:0.3.2
                   mentatPreferTags: []
                   seed: null
                 properties:
@@ -328,7 +328,7 @@ spec:
                     description: Forced on when discovery is `Mentat`.
                     type: boolean
                   image:
-                    default: ghcr.io/kindlingai/model-loader:0.3.1
+                    default: ghcr.io/kindlingai/model-loader:0.3.2
                     type: string
                   mentatPreferTags:
                     default: []
