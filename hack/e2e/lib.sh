@@ -11,6 +11,7 @@
 #   E2E_RUN_DIR      state dir (default hack/e2e/.run): cluster.env, kubeconfig, nas/, values.yaml
 #   E2E_NAMESPACE    release namespace (default kindling-system)
 #   E2E_PRELOADED    1 if images were imported directly into the kind nodes
+#   E2E_CHART_DIR    chart directory to install (default: the checkout's chart); a pulled, untarred release chart tests the package
 #   E2E_BUILD_CONTEXT  override each Dockerfile's build stage with CI's prebuilt Linux binaries
 #   OPERATOR_IMAGE, NODE_AGENT_IMAGE, FAKE_ENGINE_IMAGE
 #                    default kindling-{operator,node-agent,fake-engine}:e2e, built from
@@ -28,7 +29,7 @@ NS=${E2E_NAMESPACE:-kindling-system}
 NAS_DIR=$RUN/nas
 KUBECONFIG=$RUN/kubeconfig
 export KUBECONFIG
-CHART_SRC=$ROOT/charts/kindling-operator
+CHART_SRC=${E2E_CHART_DIR:-$ROOT/charts/kindling-operator}
 
 log() { printf '\033[1m[e2e]\033[0m %s\n' "$*" >&2; }
 need() { for t in "$@"; do command -v "$t" >/dev/null || die "missing tool: $t"; done; }
