@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.14](https://github.com/kindlingai/kindling-operator/compare/v0.3.13...v0.3.14) (2026-12-14)
+
+
+### Bug Fixes
+
+* report live transfers and completed file selections ([#42](https://github.com/kindlingai/kindling-operator/issues/42)) ([46f2d31](https://github.com/kindlingai/kindling-operator/commit/46f2d319e0a38e388c254e4c66d430f07037d9ab))
+
 ## [0.3.13](https://github.com/kindlingai/kindling-operator/compare/v0.3.12...v0.3.13) (2026-12-14)
 
 
