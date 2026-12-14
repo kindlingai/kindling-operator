@@ -39,6 +39,7 @@ How a linked operator talks to the Kindling portal. This is the contract for 0.2
 - A rejected start reports `failed` with empty `ranks` and reason `invalid_recipe`, `missing_speech_codec`, `storage_unavailable`, `catalog_conflict` or `name_conflict`. A replica waiting for a loader reports `waiting_for_catalog`. The affected rank reports `report_missing`, `report_stale`, `loader_unreachable` or `catalog_missing`. Claim names, catalog entries, condition messages and logs stay in the cluster.
 - `manual_models` is optional. The operator sends it only when `cluster.portal.reportManualModels` is `true`, and the portal replaces what it held for the cluster with each array it receives. A sync without the field clears it. It lists hand-written `KindlingModel`s as `name` (the resource name), `workload`, `replicas` (the desired count, 0 included), `memory_bytes` (per-rank `spec.memoryBytes`, `null` when unset) and `ranks`. Each rank has `node`, `replica`, `rank`, `state` (the rank state, else the replica state, else `pending`) and `resident_bytes` (`null` when the engine has not reported a figure). Ranks come from `status`, or from `spec.placement.nodes` before the first status, for replica indexes below `replicas`. Portal-managed, `placement.mode: Auto` and deleting models are left out. The field carries no recipes, arguments, environment, secrets or logs. These models stay under their owner's control: they are not part of desired state, placement accounting, instances or gateway routing.
 - `buckets` are usage buckets (requests, tokens, busy time) merged from gateways; see Usage.
+- `download_inventory` is `{seed, entries, applied_ids}`; see Downloads.
 
 Response:
 
@@ -81,10 +82,46 @@ The operator writes `{generation, desired}` to Secret `kindling-portal-state` fi
 | a portal-managed model absent from `deployments[]` | deleted |
 | a model with the portal labels whose id is not in `deployments[]` | not reconciled; condition `NotInPortal` |
 | `prewarm[]` | `{deployment_id, recipe_toml, profile, nodes}` requests the full pinned revisions for the profile on the named nodes, even for stopped deployments. With no profile the loader requests all pins. Explicit `KindlingWeights` selections take precedence. Removing a node releases the selection; eviction still follows the loader's safety rules. |
+| `downloads[]` | a `KindlingWeights` per pin, see Downloads. Absent leaves the portal's pins as they are; `[]` means none |
 | `keys` | Secret `kindling-gateway-keys` (JSON array of `{id, sha256}`), read by the gateways |
 | `mentat_secret` | Secret `kindling-mentat`, unless `cluster.mentat.secretRef` is set |
 
 Hand-written `KindlingModel`s are never touched, and are reported only with `reportManualModels`. Nodes appear in the portal as machines keyed by (cluster, node); a node missing from a sync is revoked there.
+
+## Downloads
+
+Weights can be kept on the nodes and the shared store without running a model.
+
+`desired.downloads` is a list of `{id, repo, revision, nodes, include, remove}`. `id` is 12 lowercase letters or digits and is new for every change. `repo` is `owner/name`, `revision` a full 40-character commit, `nodes` Kubernetes node names (at most 128), `include` globs (at most 128, each up to 256 characters). The operator validates every field and reports a bad entry in `status.portal.error` without touching the object it names.
+
+| Pin | Becomes |
+|---|---|
+| `remove: false`, `nodes` set | `KindlingWeights` `kindling-dl-<id>` (labels `kindlingai.dev/managed-by: portal` and `kindlingai.dev/download-pin: <id>`) selecting the revision on those nodes. With a seed, the shared store selects it too, also in `OnDemand` mode |
+| `remove: false`, `nodes: []` | the same object with no node: the revision is kept on the shared store only (needs a seed) |
+| dropped from the list | the object is deleted. Files stay on disk (unpinned) |
+| `remove: true` | the object is deleted and the exact repo and revision is purged from every node store and the shared store |
+
+The operator creates only objects with its own labels and owner reference. Hand-written `KindlingWeights` are never changed, deleted or adopted, so a pin may coexist with a manual object for the same revision.
+
+A purge adds `[[remove]]` entries (`id`, `model`, `revision`) to the selection of every loader that reports `download_control: true`, and to the shared store's selection. It is not sent while any hand-written object (reported or not), another pin, a recipe or a `prewarm` item names the revision. A purge removes only the loader model named after the repo (`owner/name` as `owner--name`); a hand-written object with another `name` is a different model and is not touched. The entry is repeated until the loader reports `removed`. Purges are sent only while the desired state is fresh: nothing is sent after a restart until the first successful sync, nor after an outage longer than three sync intervals and a minute, since the user may have cancelled the removal meanwhile. The files of an unpinned revision are never touched by that. Loaders without `download_control` get no `remove` field and report `pending` with `loader_unsupported`.
+
+`download_inventory` is sent on every sync:
+
+```json
+{"seed": true, "applied_ids": ["a1b2c3d4e5f6"],
+ "entries": [{"repo": "org/model", "revision": "<40 hex>", "nodes": ["node-1"], "include": ["*.json"],
+              "external": false, "in_use": false,
+              "locations": [{"node": "node-1", "state": "ready", "bytes_done": 10, "bytes_total": 10},
+                            {"node": "@seed", "state": "removed", "bytes_done": 0, "bytes_total": 0, "removal_id": "a1b2c3d4e5f6"}]}]}
+```
+
+- `seed` is whether a shared store is configured. The inventory is always present.
+- An entry merges every source of one repo and revision: hand-written objects (`external: true` as long as one exists, with their exact `nodes` and `include`), pins, recipes and `prewarm` (`in_use: true`) and copies a loader holds that nothing selects any more. At most 512 entries and 128 locations each.
+- A hand-written object is reported only when a pin can restate it exactly: one object for the repo and revision, Hugging Face source, the default name, a 40-character commit, named nodes and `include` within the limits above, and no `exclude`, node selector, `segmentSizes` or conflict. For any other object the revision is left out of `entries` entirely, whatever else names it (a pin, a recipe, a loader's status or held copies, a removal), because a row for it could be imported without the object's filters. Such an object still blocks a purge of its revision, and a removal asked for that revision stays unacknowledged. The operator never changes or deletes an object it did not create.
+- `locations` come from each loader's `/status`: `node` is the node name or `@seed` for the shared store. `state` is the loader's (`pending`, `downloading`, `partial`, `ready`, `error`), or `removed`, `blocked` for a purge. A target no loader answers for is `pending` with `error` `loader_unreachable` or `node_not_joined`. `error` is one of `origin_denied`, `not_found`, `disk_full`, `origin_unreachable`, `transfer_failed`, `removal_failed`, `in_use`, `loader_unreachable`, `loader_unsupported`, `node_not_joined`: never a path or a token.
+- A purge is reported with `removal_id` equal to the pin's `id` on every node and `@seed`, for as long as the pin is desired, including copies that were already absent. A missing location never confirms a purge.
+- `applied_ids` are the pins whose object exists with exactly the pin's spec, plus removals whose object is gone.
+- The repo of a held copy is remembered in ConfigMap `kindling-download-index` for as long as a loader holds the revision, because loaders report names only.
 
 ## Placement
 

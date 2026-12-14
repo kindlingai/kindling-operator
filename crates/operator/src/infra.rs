@@ -41,7 +41,13 @@ const NAME_LABEL: &str = "app.kubernetes.io/name";
 const ROLE_LABEL: &str = "kindlingai.dev/role";
 const OWN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub fn render(spec: &Value, ns: &str, peers: &[String], nodes: &[Value]) -> Vec<Value> {
+pub fn render(
+    spec: &Value,
+    ns: &str,
+    peers: &[String],
+    nodes: &[Value],
+    root: &crate::downloads::Root,
+) -> Vec<Value> {
     let classes: Vec<&Value> = spec
         .get("nodeClasses")
         .and_then(Value::as_array)
@@ -114,9 +120,9 @@ pub fn render(spec: &Value, ns: &str, peers: &[String], nodes: &[Value]) -> Vec<
         .chain(loaders)
         .chain(mentats)
         .collect();
-    if let Some(root) = loader_root(spec, &classes, ns) {
-        out.push(root);
-        out.push(root_selection(spec, ns));
+    if let Some(deployment) = loader_root(spec, &classes, ns) {
+        out.push(deployment);
+        out.push(root_selection(spec, ns, root));
     }
     out.push(service(
         ns,
@@ -602,16 +608,30 @@ fn loader_root(spec: &Value, classes: &[&Value], ns: &str) -> Option<Value> {
     }))
 }
 
-fn root_selection(spec: &Value, ns: &str) -> Value {
+/// What the seed root holds: the mirror mode's `wanted`, plus the portal's pins (`partial`, for
+/// the `OnDemand` mode) and the purges it asks for (`remove`).
+fn root_selection(spec: &Value, ns: &str, root: &crate::downloads::Root) -> Value {
     let wanted = if str_at(spec, "/modelStore/seed/mirror") == Some("All") {
         "[\"*\"]"
     } else {
         "[]"
     };
+    let mut text = format!("wanted = {wanted}\n");
+    let mut extra = Map::new();
+    if !root.partial.is_empty() {
+        extra.insert("partial".into(), json!(root.partial));
+    }
+    if !root.remove.is_empty() {
+        extra.insert("remove".into(), json!(root.remove));
+    }
+    if !extra.is_empty() {
+        // Values are plain strings and lists the operator built; serialization cannot fail.
+        text.push_str(&toml::to_string(&extra).expect("root selection serializes"));
+    }
     json!({
         "apiVersion": "v1", "kind": "ConfigMap",
         "metadata": meta(ns, ROOT_SELECTION, json!({NAME_LABEL: LOADER_NAME})),
-        "data": {"selection.toml": format!("wanted = {wanted}\n")},
+        "data": {"selection.toml": text},
     })
 }
 
@@ -791,6 +811,34 @@ fn mentat(spec: &Value, class: &Value, ns: &str, peers: &[String]) -> Value {
 mod tests {
     use super::*;
 
+    #[test]
+    fn root_selection_adds_pins_and_purges_to_the_mirror_mode() {
+        let spec = json!({"modelStore": {"seed": {"claimName": "nas", "mirror": "OnDemand"}}});
+        let root = crate::downloads::Root {
+            partial: vec![
+                json!({"model": "org--m", "revision": "a".repeat(40), "include": ["*.json"], "exclude": []}),
+            ],
+            remove: vec![
+                json!({"id": "abcdefghijkl", "model": "org--n", "revision": "b".repeat(40)}),
+            ],
+        };
+        let cm = root_selection(&spec, "ns", &root);
+        let parsed: toml::Table = cm["data"]["selection.toml"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(parsed["wanted"].as_array().unwrap().len(), 0);
+        assert_eq!(parsed["partial"][0]["model"].as_str(), Some("org--m"));
+        assert_eq!(parsed["partial"][0]["include"][0].as_str(), Some("*.json"));
+        assert_eq!(parsed["remove"][0]["id"].as_str(), Some("abcdefghijkl"));
+        // Nothing asked: the file is what it always was.
+        assert_eq!(
+            root_selection(&spec, "ns", &Default::default())["data"]["selection.toml"],
+            "wanted = []\n"
+        );
+    }
+
     fn full() -> Value {
         json!({
             "nodeClasses": [
@@ -850,7 +898,7 @@ mod tests {
             json!({"metadata":{"name":"s0"},"status":{"nodeClass":"spark"}}),
             json!({"metadata":{"name":"a0"},"status":{"nodeClass":"strix"}}),
         ];
-        let objects = render(&spec, "ns", &[], &nodes);
+        let objects = render(&spec, "ns", &[], &nodes, &Default::default());
         assert_eq!(
             objects.iter().filter(|o| o["kind"] == "DaemonSet").count(),
             4
@@ -888,16 +936,19 @@ mod tests {
         assert!(mentat_node_hash(hashes, "a0").is_none());
 
         spec["nodeClasses"].as_array_mut().unwrap().reverse();
-        assert_eq!(render(&spec, "ns", &[], &nodes), objects);
+        assert_eq!(
+            render(&spec, "ns", &[], &nodes, &Default::default()),
+            objects
+        );
         spec["nodeClasses"][0]["diskBudget"] = json!("64G");
-        let split = render(&spec, "ns", &[], &nodes);
+        let split = render(&spec, "ns", &[], &nodes, &Default::default());
         assert_ne!(
             daemon(&split, LOADER_NAME, "spark"),
             daemon(&split, LOADER_NAME, "rtx")
         );
         spec["modelStore"]["extraArgs"] = json!(["--disk-budget=10G"]);
         spec["mentat"]["image"] = json!("custom:1");
-        let custom = render(&spec, "ns", &[], &nodes);
+        let custom = render(&spec, "ns", &[], &nodes, &Default::default());
         assert_eq!(
             daemon(&custom, LOADER_NAME, "spark"),
             daemon(&custom, LOADER_NAME, "rtx")
@@ -933,7 +984,7 @@ mod tests {
         )
         .unwrap();
         let flags = |spec: &Value| {
-            let objects = render(spec, "ns", &[], &[]);
+            let objects = render(spec, "ns", &[], &[], &Default::default());
             assert!(
                 !args(find(&objects, "Deployment", ROOT_NAME))
                     .iter()
@@ -957,7 +1008,13 @@ mod tests {
 
     #[test]
     fn full_spec_renders_everything() {
-        let objs = render(&full(), "ns", &["10.0.0.2".into(), "10.0.0.9".into()], &[]);
+        let objs = render(
+            &full(),
+            "ns",
+            &["10.0.0.2".into(), "10.0.0.9".into()],
+            &[],
+            &Default::default(),
+        );
         // A custom toleration without an effect must not leak to the bare class.
         assert_ne!(
             daemon(&objs, MENTAT_NAME, "spark"),
@@ -1037,13 +1094,16 @@ mod tests {
     #[test]
     fn minimal_spec_has_no_root_and_both_mode() {
         let spec = json!({"nodeClasses": [{"name": "c"}], "mentat": {"enabled": false}});
-        let objs = render(&spec, "ns", &[], &[]);
+        let objs = render(&spec, "ns", &[], &[], &Default::default());
         assert_eq!(objs.len(), 2 + 2);
         let a = args(daemon(&objs, LOADER_NAME, "c"));
         assert!(a.contains(&"--mode=both"));
         assert!(!a.iter().any(|x| x.starts_with("--seed-store")));
         // Absent spec parts must not panic.
-        assert_eq!(render(&json!({}), "ns", &[], &[]).len(), 2);
+        assert_eq!(
+            render(&json!({}), "ns", &[], &[], &Default::default()).len(),
+            2
+        );
     }
 
     #[test]
@@ -1052,7 +1112,7 @@ mod tests {
             "nodeClasses": [{"name": "c"}],
             "modelStore": {"discovery": "Mentat", "mentatPreferTags": ["connectx", "lan"]},
         });
-        let objs = render(&spec, "ns", &[], &[]);
+        let objs = render(&spec, "ns", &[], &[], &Default::default());
         let ds = daemon(&objs, LOADER_NAME, "c");
         let a = args(ds);
         assert!(
@@ -1075,7 +1135,7 @@ mod tests {
     fn mentat_peers_do_not_change_template_hash() {
         let spec = full();
         let hash = |peers: &[String]| {
-            let objs = render(&spec, "ns", peers, &[]);
+            let objs = render(&spec, "ns", peers, &[], &Default::default());
             let ds = daemon(&objs, MENTAT_NAME, "spark").clone();
             (
                 ds["spec"]["template"]["metadata"]["annotations"][TEMPLATE_HASH].clone(),
@@ -1098,7 +1158,7 @@ mod tests {
         // A real template change does change it.
         let mut changed = spec.clone();
         changed["mentat"]["universe"] = json!("other");
-        let objs = render(&changed, "ns", &[], &[]);
+        let objs = render(&changed, "ns", &[], &[], &Default::default());
         let ds = daemon(&objs, MENTAT_NAME, "spark");
         assert_ne!(
             ds["spec"]["template"]["metadata"]["annotations"][TEMPLATE_HASH],
@@ -1112,7 +1172,7 @@ mod tests {
             "name": "cpu",
             "gpu": {"access": "None", "runtimeClassName": "nvidia", "resourceName": "nvidia.com/gpu"}
         }]});
-        let objs = render(&spec, "ns", &[], &[]);
+        let objs = render(&spec, "ns", &[], &[], &Default::default());
         let ds = daemon(&objs, AGENT_NAME, "cpu");
         assert!(
             ds["metadata"]["name"]
@@ -1139,7 +1199,7 @@ mod tests {
             {"name": "gpu-default", "gpu": {"access": "Resource", "resourceName": "nvidia.com/gpu"}},
             {"name": "gpu-runtime", "gpu": {"access": "Runtime", "runtimeClassName": "nvidia"}}
         ]});
-        let objs = render(&spec, "ns", &[], &[]);
+        let objs = render(&spec, "ns", &[], &[], &Default::default());
 
         let cpu_a = daemon(&objs, AGENT_NAME, "cpu-a");
         let cpu_b = daemon(&objs, AGENT_NAME, "cpu-b");
@@ -1205,7 +1265,13 @@ mod tests {
 
     #[test]
     fn mentat_defaults_generated_secret() {
-        let objs = render(&json!({"nodeClasses": [{"name": "c"}]}), "ns", &[], &[]);
+        let objs = render(
+            &json!({"nodeClasses": [{"name": "c"}]}),
+            "ns",
+            &[],
+            &[],
+            &Default::default(),
+        );
         let ds = daemon(&objs, MENTAT_NAME, "c");
         assert_eq!(
             ds["spec"]["template"]["spec"]["volumes"][0]["secret"],

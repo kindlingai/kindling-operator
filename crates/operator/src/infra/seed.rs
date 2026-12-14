@@ -226,7 +226,7 @@ mod tests {
             "enP2p1s0f1np1=rdma,enp1s0f0np0=rdma+lan,enp1s0f1np1=rdma+lan"
         );
         // The rendered root keeps the affinity as a preference only.
-        let root = super::super::render(&s, "ns", &[], &nodes);
+        let root = super::super::render(&s, "ns", &[], &nodes, &Default::default());
         let root = root.iter().find(|o| o["kind"] == "Deployment").unwrap();
         assert!(
             root["spec"]["template"]["spec"]["affinity"]["nodeAffinity"]
