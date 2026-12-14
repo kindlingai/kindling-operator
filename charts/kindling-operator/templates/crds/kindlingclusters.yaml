@@ -1125,6 +1125,7 @@ spec:
                           - diarize
                           - speech
                           - detect
+                          - live
                           type: string
                         type: array
                     type: object

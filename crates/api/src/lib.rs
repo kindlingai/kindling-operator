@@ -10,12 +10,14 @@ mod cluster;
 mod common;
 mod model;
 mod node;
+mod recipe;
 mod weights;
 
 pub use cluster::*;
 pub use common::*;
 pub use model::*;
 pub use node::*;
+pub use recipe::*;
 pub use weights::*;
 
 pub const GROUP: &str = "kindlingai.dev";

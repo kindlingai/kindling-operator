@@ -60,7 +60,7 @@ pub struct ModelSpec {
     /// memory request or limit derived from it.
     #[serde(default)]
     pub memory_policy: MemoryPolicy,
-    /// The model streams audio over `/v1/realtime`. `transcribe` only.
+    /// The model streams audio over `/v1/realtime`. `transcribe` and `live` only; `live` needs it.
     #[serde(default)]
     pub realtime: bool,
     /// Raise to restart every replica.
@@ -88,6 +88,8 @@ pub enum Workload {
     Diarize,
     Speech,
     Detect,
+    /// One single-rank process with the recipe's text model, a streaming ASR and optional speech.
+    Live,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
