@@ -20,7 +20,9 @@ use kindling::{
     recipe::validate_recipe,
     supervisor::{DecodedApiKey, decode_api_keys},
 };
-use kindling_api::{KindlingModel, LABEL_DEPLOYMENT_ID, LABEL_OWNER, ModelStatus, OWNER_PORTAL};
+use kindling_api::{
+    KindlingModel, LABEL_DEPLOYMENT_ID, LABEL_OWNER, ModelStatus, OWNER_PORTAL, resolve_weights,
+};
 use kube::{ResourceExt, runtime::reflector::Store};
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -35,8 +37,8 @@ const INTERNAL_KEY_FIELD: &str = "api-key";
 /// One replica of a routable model, keyed by its head rank.
 struct Replica {
     model: String,
-    /// Only streaming transcription models carry a diarization capability.
-    realtime: Option<bool>,
+    /// Capabilities of a streaming model: transcription (`diarize`) or live voice (`conversation`, `speech`).
+    card: Option<serde_json::Value>,
     workload: String,
     instance_id: String,
     state: String,
@@ -48,7 +50,7 @@ struct State {
     /// Persistent per instance so least-in-flight balancing sees requests across calls.
     in_flight: HashMap<String, Arc<AtomicUsize>>,
     /// Parse the name and streaming capabilities once per model generation.
-    names: HashMap<String, (Option<i64>, String, Option<bool>)>,
+    names: HashMap<String, (Option<i64>, String, Option<serde_json::Value>)>,
     /// Raw `keys.json` -> decoded keys.
     keys: Option<(String, Vec<DecodedApiKey>)>,
 }
@@ -106,9 +108,9 @@ impl KubeRouteTable {
             let Some(status) = routable(&m) else { continue };
             let uid = m.uid().unwrap_or_default();
             let generation = m.metadata.generation;
-            let (model, realtime) = match st.names.remove(&uid) {
-                Some((g, name, realtime)) if g == generation => (name, realtime),
-                _ => (served_name(&m), realtime_capabilities(&m)),
+            let (model, card) = match st.names.remove(&uid) {
+                Some((g, name, card)) if g == generation => (name, card),
+                _ => (served_name(&m), realtime_card(&m)),
             };
             let workload = serde_json::to_value(m.spec.workload)
                 .ok()
@@ -125,14 +127,14 @@ impl KubeRouteTable {
                 };
                 out.push(Replica {
                     model: model.clone(),
-                    realtime,
+                    card: card.clone(),
                     workload: workload.clone(),
                     instance_id,
                     state: r.state.clone().unwrap_or_default(),
                     endpoint: r.endpoint.clone(),
                 });
             }
-            names.insert(uid, (generation, model, realtime));
+            names.insert(uid, (generation, model, card));
         }
         st.names = names;
         out
@@ -163,12 +165,7 @@ impl KubeRouteTable {
                 workload: r.workload,
                 authority,
                 bearer: bearer.clone(),
-                model_card: r.realtime.map(|diarize| {
-                    serde_json::json!({
-                        "object": "model", "owned_by": "kindling",
-                        "realtime": true, "diarize": diarize,
-                    })
-                }),
+                model_card: r.card,
                 meter: true,
             });
         }
@@ -261,8 +258,11 @@ fn routable(m: &KindlingModel) -> Option<&ModelStatus> {
     (portal && internal_key && !blocked).then_some(status)
 }
 
-fn realtime_capabilities(m: &KindlingModel) -> Option<bool> {
-    if !m.spec.realtime || m.spec.workload != kindling_api::Workload::Transcribe {
+/// The card of a streaming model, from its recipe: transcription may add a diarizer, live voice
+/// is a conversation and speaks when it has a speech model. File-only models have none.
+fn realtime_card(m: &KindlingModel) -> Option<serde_json::Value> {
+    use kindling_api::Workload::{Live, Transcribe};
+    if !m.spec.realtime || !matches!(m.spec.workload, Transcribe | Live) {
         return None;
     }
     let recipe = m.spec.recipe.toml.parse::<toml::Table>().ok()?;
@@ -271,15 +271,15 @@ fn realtime_capabilities(m: &KindlingModel) -> Option<bool> {
         .profile
         .as_deref()
         .or_else(|| recipe.get("default_profile")?.as_str());
-    let weights = profile
-        .and_then(|name| recipe.get("profile")?.get(name)?.get("weights"))
-        .or_else(|| recipe.get("weights"))?;
-    Some(
-        weights
-            .get("extra")
-            .and_then(|v| v.get("diarizer"))
-            .is_some(),
-    )
+    let (_, extra) = resolve_weights(&recipe, profile);
+    let mut card = serde_json::json!({"object": "model", "owned_by": "kindling", "realtime": true});
+    if m.spec.workload == Live {
+        card["conversation"] = true.into();
+        card["speech"] = extra.contains_key("tts").into();
+    } else {
+        card["diarize"] = extra.contains_key("diarizer").into();
+    }
+    Some(card)
 }
 
 /// Same precedence as the operator: spec, recipe `served_model_name`, recipe `name`, object name.
@@ -497,6 +497,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_voice_advertises_conversation_and_speech_only_with_its_speech_model() {
+        let with = |extra: &str| {
+            format!(
+                "{RECIPE}[weights.extra]\nasr = \"demo/asr@0123456789abcdef0123456789abcdef01234567\"\n{extra}"
+            )
+        };
+        let tts = "tts = \"demo/tts@0123456789abcdef0123456789abcdef01234567\"\n";
+        let live = |toml: String, realtime: bool| json!({"spec":{"workload":"live","realtime":realtime,"recipe":{"toml":toml}}});
+        let t = table(vec![
+            model("voice", live(with(tts), true)),
+            model("text", live(with(""), true)),
+            // Without `realtime` the replica still serves chat but is no conversation.
+            model("off", live(with(tts), false)),
+            // A profile's own speech model counts only for the profile that is chosen.
+            model(
+                "picked",
+                json!({"spec":{"workload":"live","realtime":true,"profile":"talk","recipe":{"toml":
+                    format!("{}[profile.talk.weights.extra]\n{tts}", with(""))}}}),
+            ),
+            // Transcription does not claim a conversation.
+            model(
+                "asr",
+                json!({"spec":{"workload":"transcribe","realtime":true}}),
+            ),
+        ]);
+        let cards: HashMap<_, _> = t
+            .endpoints()
+            .await
+            .into_iter()
+            .map(|u| {
+                (
+                    u.instance_id,
+                    (u.workload, u.model_card.unwrap_or_default()),
+                )
+            })
+            .collect();
+        let flags = |id: &str| {
+            let (workload, card) = &cards[id];
+            let flag = |k: &str| card.get(k).and_then(Value::as_bool);
+            (
+                workload.as_str(),
+                flag("realtime"),
+                flag("conversation"),
+                flag("speech"),
+            )
+        };
+        assert_eq!(
+            flags("voice-i0"),
+            ("live", Some(true), Some(true), Some(true))
+        );
+        assert_eq!(
+            flags("text-i0"),
+            ("live", Some(true), Some(true), Some(false))
+        );
+        assert_eq!(flags("off-i0"), ("live", None, None, None));
+        assert_eq!(
+            flags("picked-i0"),
+            ("live", Some(true), Some(true), Some(true))
+        );
+        assert_eq!(flags("asr-i0"), ("transcribe", Some(true), None, None));
+    }
+
+    #[tokio::test]
     async fn served_name_follows_spec_then_recipe_then_object() {
         let t = table(vec![
             model("spec", json!({"spec": {"servedModelName": "chosen"}})),
@@ -555,27 +618,23 @@ mod tests {
         assert!(!t.ready());
     }
 
-    #[tokio::test]
-    async fn gateway_routes_detect_workload_over_multipart_json_and_query() {
+    /// A loopback mock Tessera pod that answers every request with its model, path and whether
+    /// the internal bearer arrived (HTTP/1.1 keep-alive).
+    async fn mock_pod(
+        model: &'static str,
+    ) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
         use bytes::Bytes;
         use http_body_util::{BodyExt, Full};
         use hyper::{
-            Method, Request, Response, StatusCode, body::Incoming, server::conn::http1,
-            service::service_fn,
+            Request, Response, StatusCode, body::Incoming, server::conn::http1, service::service_fn,
         };
         use hyper_util::rt::TokioIo;
-        use kindling::{
-            metrics::MetricsStore,
-            proxy::{IdleTracker, ProxyContext, handle_request},
-        };
-        use tokio::net::TcpListener;
 
-        // Spin up a loopback mock Tessera pod for `yolo26m` (handles HTTP/1.1 keep-alive).
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_srv = Arc::clone(&hits);
-        let backend = tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
@@ -596,7 +655,7 @@ mod tests {
                                 .to_owned();
                             let _ = req.into_body().collect().await;
                             let body = json!({
-                                "model": "yolo26m",
+                                "model": model,
                                 "path": path,
                                 "auth_ok": auth == "Bearer internal",
                                 "detections": []
@@ -614,6 +673,20 @@ mod tests {
                 });
             }
         });
+        (addr, hits, task)
+    }
+
+    #[tokio::test]
+    async fn gateway_routes_detect_workload_over_multipart_json_and_query() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::{Method, Request, StatusCode};
+        use kindling::{
+            metrics::MetricsStore,
+            proxy::{IdleTracker, ProxyContext, handle_request},
+        };
+
+        let (addr, hits, backend) = mock_pod("yolo26m").await;
 
         let yolo_recipe = "name = \"yolo26m\"\n[weights]\nhf = \"Ultralytics/YOLO26@070ac3c51435984d992ba92eb3f234daf4e4500d\"\nfile = \"yolo26m.pt\"\n[serve]\ntask = \"detect\"\nserved_model_name = \"yolo26m\"\n";
         let m = model(
@@ -694,6 +767,130 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
 
         assert_eq!(hits.load(Ordering::SeqCst), 3);
+        backend.abort();
+    }
+    #[tokio::test]
+    async fn gateway_selects_conversation_and_voices_by_model_card_behind_an_api_key() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::{Method, Request, StatusCode};
+        use kindling::{
+            metrics::MetricsStore,
+            proxy::{IdleTracker, ProxyContext, handle_request},
+        };
+
+        let (addr, hits, backend) = mock_pod("voice").await;
+        let weights = |extra: &str| {
+            format!(
+                "{RECIPE}[weights.extra]\nasr = \"demo/asr@0123456789abcdef0123456789abcdef01234567\"\n{extra}"
+            )
+        };
+        let tts = "tts = \"demo/tts@0123456789abcdef0123456789abcdef01234567\"\n";
+        let running = |id: &str| {
+            json!({"status": {"replicas": [{"index": 0, "state": "running",
+                "endpoint": addr.to_string(), "ranks": [{"rank": 0, "instanceId": id}]}]}})
+        };
+        let served = |name: &str, workload: &str, toml: String, id: &str| {
+            let mut m = model(name, running(id));
+            m.spec.workload = serde_json::from_value(json!(workload)).unwrap();
+            m.spec.realtime = true;
+            m.spec.served_model_name = name.into();
+            m.spec.recipe.toml = toml;
+            m
+        };
+        let t = Arc::new(KubeRouteTable::new(
+            fill(vec![
+                served("voice", "live", weights(tts), "voice-i0"),
+                served("also", "live", weights(tts), "also-i0"),
+                served("text", "live", weights(""), "text-i0"),
+                served("asr", "transcribe", RECIPE.into(), "asr-i0"),
+            ]),
+            fill(vec![secret(
+                GATEWAY_KEYS_SECRET,
+                KEYS_FIELD,
+                // sha256("voice-key")
+                r#"[{"id":"k","sha256":"167396264e420ea2bde3583b380953c061abf43c0614e1253107aab644eb7a18"}]"#,
+            )]),
+            fill(vec![secret(
+                INTERNAL_KEY_SECRET,
+                INTERNAL_KEY_FIELD,
+                "internal",
+            )]),
+        ));
+        // The default bind is not loopback: every route needs a key.
+        let ctx = ProxyContext::with_route_table(
+            Arc::clone(&t) as Arc<dyn RouteTable>,
+            None,
+            MetricsStore::new(),
+            IdleTracker::new(),
+        );
+        let peer: SocketAddr = "10.1.2.3:40000".parse().unwrap();
+        let get = |uri: &str, key: bool, upgrade: bool| {
+            let mut r = Request::builder().method(Method::GET).uri(uri);
+            if key {
+                r = r.header("authorization", "Bearer voice-key");
+            }
+            if upgrade {
+                r = r
+                    .header("upgrade", "websocket")
+                    .header("connection", "upgrade")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+            }
+            r.body(Full::new(Bytes::new()).map_err(|e| match e {}).boxed())
+                .unwrap()
+        };
+        let status = |req| {
+            let ctx = ctx.clone();
+            async move {
+                let resp = handle_request(ctx, peer, req).await;
+                let code = resp.status();
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                (
+                    code,
+                    serde_json::from_slice::<Value>(&body).unwrap_or_default(),
+                )
+            }
+        };
+
+        // Voices come from the named model with a speech model; the pod sees the internal bearer.
+        // (A second speech model keeps a lone candidate from answering for any name.)
+        let (code, body) = status(get("/v1/audio/voices?model=voice", true, false)).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(
+            (&body["path"], &body["auth_ok"]),
+            (&json!("/v1/audio/voices"), &json!(true))
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // A live model without speech and a transcription model have no voices.
+        for model in ["text", "asr"] {
+            let (code, _) =
+                status(get(&format!("/v1/audio/voices?model={model}"), true, false)).await;
+            assert_eq!(code, StatusCode::NOT_FOUND, "{model}");
+        }
+        // A conversation never lands on a transcription model.
+        let (code, body) = status(get(
+            "/v1/realtime?model=asr&intent=conversation",
+            true,
+            true,
+        ))
+        .await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        let mut models: Vec<_> = body["models"].as_array().unwrap().iter().collect();
+        models.sort_by_key(|m| m.as_str());
+        assert_eq!(models, ["also", "text", "voice"]);
+        // No credential, no pod traffic.
+        for (uri, upgrade) in [
+            ("/v1/audio/voices?model=voice", false),
+            ("/v1/realtime?model=voice&intent=conversation", true),
+        ] {
+            assert_eq!(
+                status(get(uri, false, upgrade)).await.0,
+                StatusCode::UNAUTHORIZED,
+                "{uri}"
+            );
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
         backend.abort();
     }
 }

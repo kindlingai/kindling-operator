@@ -426,6 +426,7 @@ impl Portal {
             "applied_generation": self.applied,
             "hf_token_set": hf_token_set(ctx, cluster).await,
             "cache_control": true,
+            "live_workload": true,
             "execution_control": {
                 "allow_portal_compaction": cluster["spec"]["engine"]["allowPortalCompaction"] == true,
                 "allow_reservation_only": cluster["spec"]["engine"]["allowReservationOnly"] == true,
