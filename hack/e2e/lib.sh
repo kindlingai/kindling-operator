@@ -11,6 +11,7 @@
 #   E2E_RUN_DIR      state dir (default hack/e2e/.run): cluster.env, kubeconfig, nas/, values.yaml
 #   E2E_NAMESPACE    release namespace (default kindling-system)
 #   E2E_PRELOADED    1 if images were imported directly into the kind nodes
+#   E2E_BUILD_CONTEXT  override each Dockerfile's build stage with CI's prebuilt Linux binaries
 #   OPERATOR_IMAGE, NODE_AGENT_IMAGE, FAKE_ENGINE_IMAGE
 #                    default kindling-{operator,node-agent,fake-engine}:e2e, built from
 #                    images/operator.Dockerfile, hack/e2e/node-agent.Dockerfile, images/fake-engine.Dockerfile.
@@ -84,7 +85,7 @@ build_image() { # <image> <ours-flag> <docker build args...>
   local image=$1 ours=$2; shift 2
   [[ $ours == 1 ]] || return 0
   log "building $image"
-  docker build -t "$image" "$@"
+  docker build ${E2E_BUILD_CONTEXT:+--build-context="build=$E2E_BUILD_CONTEXT"} -t "$image" "$@"
 }
 build_images() {
   build_image "$FAKE_ENGINE_IMAGE" "${FAKE_ENGINE_IMAGE_OURS:-0}" -f "$ROOT/images/fake-engine.Dockerfile" "$ROOT"

@@ -7,7 +7,8 @@ COPY crates/fake-engine crates/fake-engine
 RUN sed -i 's|members = \["crates/\*"\]|members = ["crates/fake-engine"]|' Cargo.toml \
  && cargo build --release -p kindling-fake-engine
 
-FROM debian:bookworm-slim
+# CI builds on Ubuntu 24.04, which has a newer glibc than bookworm.
+FROM debian:trixie-slim
 COPY --from=build /src/target/release/fake-tesserax /usr/local/bin/tesserax
 COPY --from=build /src/target/release/fake-tesserax /usr/local/bin/fake-tesserax
 ENTRYPOINT ["tesserax"]
