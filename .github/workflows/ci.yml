@@ -129,6 +129,17 @@ jobs:
       - uses: ./.github/actions/setup-helm
         with:
           kind: "true"
+      - uses: ./.github/actions/setup-rust
+      - name: Build e2e binaries
+        run: |
+          cargo build --locked --release \
+            -p kindling-operator -p kindling-node-agent -p kindling-fake-engine \
+            --features kindling-node-agent/kind-e2e
+          # Match the output paths in the Dockerfiles' build stages.
+          out="$RUNNER_TEMP/e2e/src/target/release"
+          mkdir -p "$out"
+          mv target/release/{kindling-operator,kindling-node-agent,fake-tesserax} "$out/"
+          echo "E2E_BUILD_CONTEXT=$RUNNER_TEMP/e2e" >> "$GITHUB_ENV"
       - name: infra
         run: hack/e2e/infra.sh test
       - name: models

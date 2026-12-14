@@ -5,6 +5,11 @@ kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
   - role: control-plane
+    # Refresh mounted loader catalog and selection ConfigMaps faster on all nodes.
+    kubeadmConfigPatches:
+      - |
+        kind: KubeletConfiguration
+        syncFrequency: 5s
   - role: worker
     extraMounts: [{hostPath: "@NAS_DIR@", containerPath: /nas}]
   - role: worker
