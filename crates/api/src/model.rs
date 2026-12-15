@@ -77,21 +77,73 @@ pub struct Recipe {
     pub toml: String,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Workload {
-    #[default]
-    Llm,
-    Embed,
-    Image,
-    Transcribe,
-    Diarize,
-    Speech,
-    Detect,
-    /// One single-rank process with the recipe's text model, a streaming ASR and optional speech.
-    Live,
-    /// SystemOne structured decision model (`/v1/systemone`).
-    Decide,
+/// Open workload identifier (`^[a-z][a-z0-9_-]{0,31}$`, default `llm`).
+/// Stored as a validated string rather than a closed enum so new engine workloads pass through
+/// the operator and CRDs without requiring CRD upgrades.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, JsonSchema)]
+#[serde(transparent)]
+#[schemars(extend("pattern" = "^[a-z][a-z0-9_-]{0,31}$"))]
+pub struct Workload(String);
+
+impl Workload {
+    pub const LLM: &'static str = "llm";
+    pub const SPEECH: &'static str = "speech";
+    pub const TRANSCRIBE: &'static str = "transcribe";
+    pub const LIVE: &'static str = "live";
+
+    pub fn is_valid(s: &str) -> bool {
+        let bytes = s.as_bytes();
+        (1..=32).contains(&bytes.len())
+            && bytes[0].is_ascii_lowercase()
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn speech() -> Self {
+        Self(Self::SPEECH.into())
+    }
+}
+
+impl Default for Workload {
+    fn default() -> Self {
+        Self(Self::LLM.into())
+    }
+}
+
+impl AsRef<str> for Workload {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for Workload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq<&str> for Workload {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl<'de> Deserialize<'de> for Workload {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        if Self::is_valid(&s) {
+            Ok(Self(s))
+        } else {
+            Err(serde::de::Error::custom(format!(
+                "invalid workload `{s}`: must match ^[a-z][a-z0-9_-]{{0,31}}$"
+            )))
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -266,5 +318,22 @@ mod tests {
             (v["guided"].as_bool(), v["realtime"].as_bool()),
             (Some(true), Some(true))
         );
+    }
+
+    #[test]
+    fn workload_accepts_open_lowercase_identifiers_and_rejects_invalid() {
+        let default_m: ModelSpec = serde_json::from_str(r#"{"recipe":{"toml":"x"}}"#).unwrap();
+        assert_eq!(default_m.workload.as_str(), "llm");
+
+        for ok in ["llm", "decide", "rerank", "ocr_v2", "a-1"] {
+            let w: Workload = serde_json::from_value(serde_json::json!(ok)).unwrap();
+            assert_eq!(w.as_str(), ok);
+        }
+        for bad in ["", "LLM", "1bad", "bad/path", "bad space", &"a".repeat(33)] {
+            assert!(
+                serde_json::from_value::<Workload>(serde_json::json!(bad)).is_err(),
+                "{bad:?} should fail"
+            );
+        }
     }
 }

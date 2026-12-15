@@ -152,7 +152,7 @@ fn data_modes() -> Vec<String> {
 }
 
 fn data_workloads() -> Vec<crate::Workload> {
-    vec![crate::Workload::Speech]
+    vec![crate::Workload::speech()]
 }
 
 impl Default for ClusterSpec {

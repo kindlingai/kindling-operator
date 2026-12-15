@@ -1139,16 +1139,11 @@ spec:
                         - speech
                         description: Workloads that get a claim automatically. An explicit binding also enables a model.
                         items:
-                          enum:
-                          - llm
-                          - embed
-                          - image
-                          - transcribe
-                          - diarize
-                          - speech
-                          - detect
-                          - live
-                          - decide
+                          description: |-
+                            Open workload identifier (`^[a-z][a-z0-9_-]{0,31}$`, default `llm`).
+                            Stored as a validated string rather than a closed enum so new engine workloads pass through
+                            the operator and CRDs without requiring CRD upgrades.
+                          pattern: ^[a-z][a-z0-9_-]{0,31}$
                           type: string
                         type: array
                     type: object
