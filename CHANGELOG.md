@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.23](https://github.com/kindlingai/kindling-operator/compare/v0.3.22...v0.3.23) (2026-12-15)
+
+
+### Features
+
+* **operator:** add decide workload, rebalancing, and rich replica status ([#64](https://github.com/kindlingai/kindling-operator/issues/64)) ([164416c](https://github.com/kindlingai/kindling-operator/commit/164416c96b8b64461f30b63d192a90dea0dab558))
+
 ## [0.3.22](https://github.com/kindlingai/kindling-operator/compare/v0.3.21...v0.3.22) (2026-12-15)
 
 
