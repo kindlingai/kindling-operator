@@ -9,28 +9,14 @@ One version covers the workspace, the container images and the chart: chart `ver
 | Gateway (0.2.0 and later) | `ghcr.io/kindlingai/kindling-gateway:<version>` |
 | Chart | `oci://ghcr.io/kindlingai/charts/kindling-operator`, version `<version>` |
 
-## Candidate, canary and stable
+## Canary and stable
 
-A release moves through three states. Only the last one changes a default.
+Every release follows a simple two-step flow:
 
-1. **Candidate.** Merging the release-please PR creates the `vX.Y.Z` tag and a draft GitHub release. The tag starts the `release` workflow on the tagged commit. It runs the unit tests, the dependency check (below), builds both architectures, writes `ghcr.io/kindlingai/<image>:<version>` once, and stages the chart in `oci://ghcr.io/kindlingai/charts-canary/kindling-operator`. It then starts every packaged image on its own architecture and installs the staged chart, with the registry's operator image, on a kind cluster. The job `Candidate ready` fails unless all of that succeeded and the evidence matches the registry and GitHub. Only then does the release become a prerelease that is not the latest release. The evidence is `candidate.json` and `SHA256SUMS` next to the chart on the release: repository, tagged commit, producer run and attempt, image and chart digests, dependency pins and Kubernetes range. A rerun never overwrites it. An existing image tag must hold the same per-architecture digests.
-2. **Canary.** The `Canary` job moves the `canary` alias of each image and of the staged chart, installs the previous stable chart on kind, upgrades it to the candidate, restarts the operator and runs the model checks. The canary chart has no semver range to resolve: install it with an explicit `--version` from `charts-canary`.
-3. **Stable.** An owner runs [Promote](https://github.com/kindlingai/kindling-operator/actions/workflows/promote.yml) from `main` with the candidate version and the version that is stable now (`none` before the first stable release). Promote re-reads the evidence, the producer run (including `Candidate ready` and `Canary`), the digests, the dependency pins and any `WITHDRAWN` asset on the release, prints the diff, and stops before writing when something differs from what the owner expected. It then copies the staged chart manifest into `oci://ghcr.io/kindlingai/charts/kindling-operator`, points each image's `latest` tag at the recorded digest, marks the GitHub release as latest, and reads every destination back. A failed run can be re-run with the same inputs; destinations that already carry the candidate are skipped.
+1. **Canary.** Merging the release-please PR creates the `vX.Y.Z` tag and a draft GitHub Release. That tag triggers `release.yml`, which builds each multi-arch image once (`linux/amd64` + `linux/arm64`), tags `:<version>` and `:canary`, packages and pushes the Helm chart to `oci://ghcr.io/kindlingai/charts-canary/kindling-operator` (`<version>` and `canary`), uploads the chart tarball and `SHA256SUMS`, and publishes the GitHub Release as a non-latest prerelease.
+2. **Stable.** Run [Promote](https://github.com/kindlingai/kindling-operator/actions/workflows/promote.yml) from `main` with the canary `version` (e.g. `0.3.19`). Without rebuilding, Promote copies the staged chart manifest into `oci://ghcr.io/kindlingai/charts/kindling-operator:<version>`, tags each image's `:latest` pointer to the same `:<version>` digest, and marks the GitHub Release as latest.
 
-To withdraw a candidate, attach an asset named `WITHDRAWN` to its release. Promote refuses it from then on.
-
-### Dependency check
-
-The chart and the node-agent image pin model-loader, mentatd and Tessera, and `Cargo.toml` pins a released `kindling` crate. Each pin must have an image for `linux/amd64` and `linux/arm64` and a published GitHub release. A candidate may depend on a prerelease. Promote requires every pin to be a stable release, and requires the digests to equal the ones recorded in the evidence.
-
-### Limits
-
-- The binaries take no flags, so the image smoke proves that each one starts on its architecture. Behavior is covered by the kind checks, which use the fake engine. GPU backends are covered by the Tessera release that the node-agent image builds on.
-- The upgrade check installs the previous stable chart with the current e2e values. A release that changes a chart value the old chart rejects fails it and needs a reviewed change to `hack/e2e`.
-- Releasing needs the release app (`RELEASE_PLEASE_APP_ID`, `RELEASE_PLEASE_APP_PRIVATE_KEY`). Tags made with the default token would not start the candidate workflow, so the release-please job fails without the app.
-- GitHub release assets can be edited by repository writers. Promote verifies them against the producer run and the registry, so a changed asset fails the check.
-
-Before 1.0, `feat:` and `fix:` commits bump the patch version. Breaking changes (`feat!:` or a `BREAKING CHANGE:` footer) bump the minor version.
+Before 1.0, `feat:` and `fix:` commits bump the patch version. Breaking changes (`feat!:` or a `BREAKING CHANGE:` footer) bump the minor version. Releasing requires the release app (`RELEASE_PLEASE_APP_ID`, `RELEASE_PLEASE_APP_PRIVATE_KEY`) so tags created by release-please trigger the tag workflow.
 
 ## Artifact Hub
 
@@ -72,6 +58,4 @@ Change a pin deliberately, one box at a time for mentat (see the rollout rule in
 
 ## Verification before a release
 
-Every PR and push to `main` checks version agreement, workflow and shell syntax, and release scripts. Documentation and release automation changes stop there. Chart and e2e changes also run Helm checks and the three-worker kind tests. Generated CRDs, Rust, image inputs and unrecognized changes run the full suite, including `cargo fmt`, Clippy, tests, `crdgen --check` and native builds of every image on both architectures.
-
-Tagged releases always run the full release checks. Canary reuses the test node agent and fake engine from the packaged chart smoke test. Both stages use the published operator image by digest.
+Every PR checks version agreement, workflow and shell syntax, and release scripts. Documentation and release automation changes stop there. Chart and e2e changes also run Helm checks and the three-worker kind tests. Generated CRDs, Rust, image inputs and unrecognized changes run the full suite, including `cargo fmt`, Clippy, tests, `crdgen --check`, native multi-arch image builds, and kind e2e. Because PR CI already gates every merge to `main`, tagged releases build and publish artifacts once without re-running CI or booting duplicate kind clusters.

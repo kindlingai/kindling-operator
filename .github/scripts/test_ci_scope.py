@@ -5,7 +5,7 @@ from ci_scope import scope
 
 class ScopeTests(unittest.TestCase):
     def test_release_fix_needs_no_build(self):
-        self.assertEqual(scope([".github/workflows/release.yml", ".github/scripts/test_release_evidence.py",
+        self.assertEqual(scope([".github/workflows/release.yml", ".github/workflows/promote.yml",
                                 "docs/releases.md"]), "light")
 
     def test_chart_still_runs_with_docs(self):
