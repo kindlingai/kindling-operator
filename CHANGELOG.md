@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.21](https://github.com/kindlingai/kindling-operator/compare/v0.3.20...v0.3.21) (2026-12-15)
+
+
+### Features
+
+* **operator:** auto-update tessera, model-loader, and mentat via cluster channel ([#60](https://github.com/kindlingai/kindling-operator/issues/60)) ([68822b8](https://github.com/kindlingai/kindling-operator/commit/68822b80c58d64c33b4385a453d3a9dcef2aed95))
+
 ## [0.3.20](https://github.com/kindlingai/kindling-operator/compare/v0.3.19...v0.3.20) (2026-12-15)
 
 
