@@ -1,6 +1,8 @@
 """Run with: python3 -m unittest discover -s .github/scripts"""
 import copy
+import hashlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -150,13 +152,28 @@ class Candidate(unittest.TestCase):
         f["assets"].append(re_.WITHDRAWN)
         self.assertTrue(re_.check_candidate(ev, f, "ready"))
 
-    def test_checksum_file_binds_assets(self):
-        with tempfile.TemporaryDirectory() as d:
-            (Path(d) / "candidate.json").write_text("{}")
-            sums = re_.sums_text([Path(d) / "candidate.json"])
-            self.assertEqual(re_.check_sums(d, sums), [])
-            (Path(d) / "candidate.json").write_text('{"x":1}')
-            self.assertTrue(re_.check_sums(d, sums))
+    def test_fetch_candidate_verifies_both_downloads_in_a_clean_directory(self):
+        ev = evidence()
+        chart = ev["chart"]["asset"]
+        files = {chart: b"packaged chart", "candidate.json": json.dumps(ev).encode()}
+        files["SHA256SUMS"] = b"".join(
+            f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode() for name, data in files.items()
+        )
+        release = {"assets": [{"name": name} for name in files]}
+
+        def download(repo, asset, dest):
+            dest.write_bytes(files[asset["name"]])
+
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(re_, "find_release", return_value=release), \
+                mock.patch.object(re_, "download_asset", download):
+            fetched, _, digest = re_.fetch_candidate(ev["repository"], ev["tag"], d)
+            self.assertEqual(fetched, ev)
+            self.assertEqual(digest, hashlib.sha256(files[chart]).hexdigest())
+            for name in tuple(files):
+                with self.subTest(name=name), mock.patch.dict(files, {name: b""}):
+                    with self.assertRaisesRegex(re_.Failure, "SHA256SUMS"):
+                        re_.fetch_candidate(ev["repository"], ev["tag"], d)
 
 
 class Promotion(unittest.TestCase):

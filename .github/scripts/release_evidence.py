@@ -21,7 +21,6 @@ REGISTRY = "ghcr.io/kindlingai"
 STABLE_CHART = f"{REGISTRY}/charts/kindling-operator"
 CANARY_CHART = f"{REGISTRY}/charts-canary/kindling-operator"
 PLATFORMS = ("linux/amd64", "linux/arm64")
-ASSETS = ("candidate.json", "SHA256SUMS")
 WITHDRAWN = "WITHDRAWN"
 # image name in values.yaml / the node-agent Dockerfile -> repository that releases it
 DEPENDENCIES = {
@@ -132,16 +131,6 @@ def build_candidate(repo, tag, commit, run, chart, images, deps, kube):
 
 def sums_text(files):
     return "".join(f"{sha256_file(p)}  {Path(p).name}\n" for p in files)
-
-
-def check_sums(directory, sums):
-    errors = []
-    for line in sums.splitlines():
-        digest, _, name = line.partition("  ")
-        path = Path(directory) / name
-        if not path.is_file() or sha256_file(path) != digest:
-            errors.append(f"SHA256SUMS does not match {name}")
-    return errors
 
 
 def check_candidate(ev, facts, mode):
@@ -370,19 +359,20 @@ def fetch_candidate(repo, tag, directory):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     assets = {a["name"]: a for a in rel["assets"]}
-    for name in ASSETS:
-        if name not in assets:
-            raise Failure(f"release {tag} has no {name}")
-        download_asset(repo, assets[name], directory / name)
-    errors = check_sums(directory, (directory / "SHA256SUMS").read_text())
-    if errors:
-        raise Failure("; ".join(errors))
-    ev = json.loads((directory / "candidate.json").read_text())
-    chart_file = directory / ev["chart"]["asset"]
-    if ev["chart"]["asset"] not in assets:
-        raise Failure(f"release {tag} has no {ev['chart']['asset']}")
-    download_asset(repo, assets[ev["chart"]["asset"]], chart_file)
-    return ev, rel, sha256_file(chart_file)
+    vkey(tag[1:])
+    chart = directory / f"kindling-operator-{tag[1:]}.tgz"
+    candidate = directory / "candidate.json"
+    sums = directory / "SHA256SUMS"
+    for path in (chart, candidate, sums):
+        if path.name not in assets:
+            raise Failure(f"release {tag} has no {path.name}")
+        download_asset(repo, assets[path.name], path)
+    if sums.read_text() != sums_text([chart, candidate]):
+        raise Failure(f"SHA256SUMS does not match the chart and candidate.json for {tag}")
+    ev = json.loads(candidate.read_text())
+    if ev["tag"] != tag or ev["chart"]["asset"] != chart.name:
+        raise Failure(f"candidate does not match the tag and chart for {tag}")
+    return ev, rel, sha256_file(chart)
 
 
 def gather_facts(ev, rel, chart_sha, repo):
