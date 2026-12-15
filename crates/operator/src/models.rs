@@ -30,17 +30,6 @@ const CRASH_RESTARTS: i64 = 6;
 const CRASH_WINDOW_SECS: i64 = 600;
 /// Allow this long for a newly created rank to appear for the first time.
 const SETTLE_SECS: i64 = 15;
-const WORKLOADS: [&str; 9] = [
-    "llm",
-    "embed",
-    "image",
-    "transcribe",
-    "diarize",
-    "speech",
-    "detect",
-    "live",
-    "decide",
-];
 /// First engine release with `--task live`.
 const LIVE_MIN_ENGINE: semver::Version = semver::Version::new(0, 8, 0);
 const BUSY: [&str; 3] = ["fetching", "armed", "loading"];
@@ -275,9 +264,9 @@ fn check(
         return Err(("missing_speech_codec", msg));
     }
     if let Some(w) = s(model, "/spec/workload")
-        && !WORKLOADS.contains(&w)
+        && !kindling_api::Workload::is_valid(w)
     {
-        return Err(invalid(format!("unknown workload `{w}`")));
+        return Err(invalid(format!("invalid workload `{w}`")));
     }
     let (replicas, ranks) = (
         spec_u32(model, "replicas", 1) as usize,
@@ -2842,6 +2831,20 @@ mod tests {
             }
         });
         validate(&m, &cluster(), &nodes(), &Value::Null).expect("decide workload must validate");
+
+        // Future workloads pass through without operator changes; invalid identifiers are rejected.
+        let mut future = m.clone();
+        future["spec"]["workload"] = json!("rerank");
+        future["spec"]["recipe"]["toml"] = json!(
+            "name = \"reranker\"\n[weights]\nhf = \"kindlingai/reranker@070ac3c51435984d992ba92eb3f234daf4e4500d\"\n[serve]\ntask = \"rerank\"\n"
+        );
+        validate(&future, &cluster(), &nodes(), &Value::Null)
+            .expect("arbitrary valid lowercase workload must validate");
+        future["spec"]["workload"] = json!("Bad Workload");
+        assert_eq!(
+            validate(&future, &cluster(), &nodes(), &Value::Null).unwrap_err(),
+            "invalid_recipe"
+        );
 
         let wait_init = json!({
             "status": {

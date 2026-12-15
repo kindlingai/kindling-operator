@@ -112,10 +112,7 @@ impl KubeRouteTable {
                 Some((g, name, card)) if g == generation => (name, card),
                 _ => (served_name(&m), realtime_card(&m)),
             };
-            let workload = serde_json::to_value(m.spec.workload)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default();
+            let workload = m.spec.workload.as_str().to_owned();
             for r in &status.replicas {
                 let Some(instance_id) = r
                     .ranks
@@ -261,8 +258,13 @@ fn routable(m: &KindlingModel) -> Option<&ModelStatus> {
 /// The card of a streaming model, from its recipe: transcription may add a diarizer, live voice
 /// is a conversation and speaks when it has a speech model. File-only models have none.
 fn realtime_card(m: &KindlingModel) -> Option<serde_json::Value> {
-    use kindling_api::Workload::{Live, Transcribe};
-    if !m.spec.realtime || !matches!(m.spec.workload, Transcribe | Live) {
+    let workload = m.spec.workload.as_str();
+    if !m.spec.realtime
+        || !matches!(
+            workload,
+            kindling_api::Workload::TRANSCRIBE | kindling_api::Workload::LIVE
+        )
+    {
         return None;
     }
     let recipe = m.spec.recipe.toml.parse::<toml::Table>().ok()?;
@@ -273,7 +275,7 @@ fn realtime_card(m: &KindlingModel) -> Option<serde_json::Value> {
         .or_else(|| recipe.get("default_profile")?.as_str());
     let (_, extra) = resolve_weights(&recipe, profile);
     let mut card = serde_json::json!({"object": "model", "owned_by": "kindling", "realtime": true});
-    if m.spec.workload == Live {
+    if workload == kindling_api::Workload::LIVE {
         card["conversation"] = true.into();
         card["speech"] = extra.contains_key("tts").into();
     } else {
