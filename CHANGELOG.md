@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.20](https://github.com/kindlingai/kindling-operator/compare/v0.3.19...v0.3.20) (2026-12-15)
+
+
+### Bug Fixes
+
+* **ci:** pass --repo to gh release upload in publish job ([#58](https://github.com/kindlingai/kindling-operator/issues/58)) ([e2dc53c](https://github.com/kindlingai/kindling-operator/commit/e2dc53c72f4d608f623ff2993b7ca196bb9a5153))
+
 ## [0.3.19](https://github.com/kindlingai/kindling-operator/compare/v0.3.18...v0.3.19) (2026-12-15)
 
 
