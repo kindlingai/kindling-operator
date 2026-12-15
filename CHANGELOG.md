@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.24](https://github.com/kindlingai/kindling-operator/compare/v0.3.23...v0.3.24) (2026-12-15)
+
+
+### Features
+
+* **api:** make workload an open validated string instead of a closed enum ([#66](https://github.com/kindlingai/kindling-operator/issues/66)) ([6bab06f](https://github.com/kindlingai/kindling-operator/commit/6bab06f4655b5e05610bf8d4033340c3b8f3097b))
+* **operator:** surface engine container log tail before /health binds ([#68](https://github.com/kindlingai/kindling-operator/issues/68)) ([ef84847](https://github.com/kindlingai/kindling-operator/commit/ef8484778a518b7ec54cd9ab1d345efc4879d6ac))
+
 ## [0.3.23](https://github.com/kindlingai/kindling-operator/compare/v0.3.22...v0.3.23) (2026-12-15)
 
 
