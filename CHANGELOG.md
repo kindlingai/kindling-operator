@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.18](https://github.com/kindlingai/kindling-operator/compare/v0.3.17...v0.3.18) (2026-12-15)
+
+
+### Bug Fixes
+
+* download the operator chart before checking candidate checksums ([#54](https://github.com/kindlingai/kindling-operator/issues/54)) ([0df7224](https://github.com/kindlingai/kindling-operator/commit/0df72241da80b02135a7a12ebc05b438e917c6b7))
+
 ## [0.3.17](https://github.com/kindlingai/kindling-operator/compare/v0.3.16...v0.3.17) (2026-12-15)
 
 
