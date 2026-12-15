@@ -429,6 +429,17 @@ fn safe_error(text: &str) -> &'static str {
     }
 }
 
+fn block_reason(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("pinned") => "pinned",
+        Some("requested") => "requested",
+        Some("dedup_copy") => "dedup_copy",
+        Some("reconciling") => "reconciling",
+        Some("serving_peer") => "serving_peer",
+        _ => "in_use",
+    }
+}
+
 fn loc(node: &str, state: &str, done: u64, total: u64, error: Option<&str>) -> Value {
     let mut l = json!({"node": node, "state": state, "bytes_done": done, "bytes_total": total});
     if let Some(e) = error {
@@ -719,7 +730,7 @@ pub fn inventory(o: &Observed, index: &Index) -> (Value, Option<Index>) {
             }) {
                 match a["state"].as_str() {
                     Some("removed") => ("removed", None),
-                    Some("blocked") => ("blocked", Some("in_use")),
+                    Some("blocked") => ("blocked", Some(block_reason(a["reason"].as_str()))),
                     Some("error") => ("error", Some("removal_failed")),
                     _ => ("pending", None),
                 }
@@ -1123,6 +1134,37 @@ mod tests {
         let needed = weight_keys(&[manual], &HashSet::new());
         let r = removals(&parse(&d).unwrap(), &needed);
         assert!(r[0].blocked);
+
+        // Loader-supplied blocked reasons are forwarded within the fixed vocabulary;
+        // missing or unknown reasons fall back to `in_use`.
+        let blocked_ack = |reason: Option<&str>| {
+            let mut item =
+                json!({"id":"abcdefghijkl","model":"org--model","revision":REV,"state":"blocked"});
+            if let Some(r) = reason {
+                item["reason"] = json!(r);
+            }
+            json!({"download_control": true, "models": [], "removals": [item]})
+        };
+        let loaders: HashMap<_, _> = [
+            ("n1".to_owned(), blocked_ack(Some("dedup_copy"))),
+            ("n2".to_owned(), blocked_ack(Some("unknown_reason"))),
+        ]
+        .into();
+        let root = blocked_ack(None);
+        let (inv, _) = inventory(
+            &observed(&cl, &[], &d, &loaders, &nodes, Some(&root)),
+            &Index::new(),
+        );
+        let errs: Vec<_> = inv["entries"][0]["locations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| (l["node"].as_str().unwrap(), l["error"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            errs,
+            [("@seed", "in_use"), ("n1", "dedup_copy"), ("n2", "in_use"),]
+        );
     }
 
     #[test]
