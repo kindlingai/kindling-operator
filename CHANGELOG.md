@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.17](https://github.com/kindlingai/kindling-operator/compare/v0.3.16...v0.3.17) (2026-12-15)
+
+
+### Bug Fixes
+
+* **ci:** scope operator checks and reuse release fixtures ([#52](https://github.com/kindlingai/kindling-operator/issues/52)) ([4c93187](https://github.com/kindlingai/kindling-operator/commit/4c931874a17d34124a11379d37b66743386261c1))
+
 ## [0.3.16](https://github.com/kindlingai/kindling-operator/compare/v0.3.15...v0.3.16) (2026-12-15)
 
 
