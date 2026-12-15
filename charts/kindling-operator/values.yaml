@@ -39,8 +39,9 @@ applyJob:
 cluster:
   create: true
   # Release channel for automatic component updates (Tessera, model-loader, Mentat).
-  # stable (default) | canary | pinned. Requires cluster.portal (offline mode keeps images pinned).
-  channel: stable
+  # Defaults to `stable` via the CRD/operator; keep commented in chart defaults so Argo CD
+  # ServerSideDiff can upgrade the CRD and KindlingCluster together from older versions.
+  # channel: stable                   # stable | canary | pinned (requires cluster.portal)
   # Absent `portal` = offline mode: infra, hand-written models and multi-box runs only.
   # portal:
   #   url: https://app.kindlingai.dev
