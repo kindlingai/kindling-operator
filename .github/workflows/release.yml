@@ -427,6 +427,12 @@ jobs:
           export OPERATOR_IMAGE E2E_CHART_DIR="$PWD/pulled/kindling-operator"
           hack/e2e/infra.sh test
           hack/e2e/models.sh
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: e2e-fixtures
+          path: ${{ runner.temp }}/e2e/src/target/release/
+          if-no-files-found: error
+          retention-days: 7
       - name: delete cluster
         if: always()
         run: hack/e2e/infra.sh down
@@ -579,7 +585,14 @@ jobs:
       - uses: ./.github/actions/setup-helm
         with:
           kind: "true"
-      - uses: ./.github/actions/setup-rust
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: e2e-fixtures
+          path: ${{ runner.temp }}/e2e/src/target/release/
+      - name: reuse the packaged smoke fixtures
+        run: |
+          chmod +x "$RUNNER_TEMP/e2e/src/target/release/"{kindling-node-agent,fake-tesserax}
+          echo "E2E_BUILD_CONTEXT=$RUNNER_TEMP/e2e" >> "$GITHUB_ENV"
       - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
         with:
           version: 1.4.0
@@ -597,15 +610,6 @@ jobs:
           chart=$(jq -r .chart.digest candidate/candidate.json)
           oras tag "$CANARY_CHART@$chart" canary
           [ "$(oras resolve "$CANARY_CHART:canary")" = "$chart" ]
-      - name: build the e2e fixtures
-        run: |
-          set -euo pipefail
-          cargo build --locked --release -p kindling-node-agent -p kindling-fake-engine \
-            --features kindling-node-agent/kind-e2e
-          out="$RUNNER_TEMP/e2e/src/target/release"
-          mkdir -p "$out"
-          mv target/release/{kindling-node-agent,fake-tesserax} "$out/"
-          echo "E2E_BUILD_CONTEXT=$RUNNER_TEMP/e2e" >> "$GITHUB_ENV"
       # Install the previous stable chart and operator, upgrade in place to the canary chart through
       # its alias, run the Phase 1 checks, restart the operator, then the model checks.
       - name: upgrade from the previous stable, restart, test
