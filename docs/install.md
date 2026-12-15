@@ -110,29 +110,21 @@ Changing `modelStore.image`, `mentat.image` or node class fields rolls the match
 
 Changes to model pod settings such as the engine image or pull secrets replace one replica at a time across the cluster. A single-replica service is unavailable while it reloads. If an update stalls, check `status.replicas[].updating` on the KindlingModels and fix or roll back the affected settings before the next service rolls.
 
-## Engine channels
+## Release channels
 
-By default the engine is the pinned `cluster.engine.image`, and a new Tessera release needs a chart or values change. Set `cluster.engine.channel` to `stable` or `canary` (lower case) to let the operator follow the portal instead:
+Portal-connected clusters automatically track signed component releases (`tessera`, `model-loader`, and `mentat`) on the `stable` channel by default. Set `cluster.channel` to `canary` to opt into canary releases, or `pinned` to keep all configured image tags fixed:
 
 ```yaml
 cluster:
+  channel: stable   # stable (default) | canary | pinned
   portal: {tokenSecretRef: {name: kindling-portal, key: token}}
-  engine:
-    channel: stable
 ```
 
-The operator checks two settings before it follows a channel. If either check fails, it keeps the configured image and reports the reason in the `EngineChannelReady` condition.
+You can also override only the engine track via `cluster.engine.channel` (`stable` or `canary`), or pin any single component by specifying a digest (`@sha256:...`) or custom repository on its `image` field. A `KindlingModel` with its own `image` stays pinned. Offline clusters (without `cluster.portal`) never contact a portal and keep configured images pinned.
 
-- `cluster.portal` is set (offline mode has no portal).
-- `engine.image` is the default `ghcr.io/kindlingai/tessera:<version>` image without a digest. A digest or another repository stays pinned.
+The operator checks the signed channels at startup and every 5 minutes, using each component's configured image tag as a minimum floor. If `canary` cannot be verified, it falls back to `stable`. Resolved versions are recorded in `status.channel`, `status.engineChannel`, `status.engineVersion`, `status.loaderVersion`, and `status.mentatVersion` (with condition `ChannelsReady`) before workloads roll, so versions never move backwards within a channel across restarts or portal outages.
 
-A model with its own `image` stays pinned.
-
-The operator checks the signed tesserax channel at startup and every 5 minutes. If it cannot verify the canary channel, it checks stable. It uses the version tag in `cluster.engine.image` as a floor. It records the selected channel and version in `status.engineChannel` and `status.engineVersion` before it rolls model pods. The version never moves backwards within a channel, even across restarts and portal outages.
-
-The operator reports the selected engine version to the portal. It replaces one model replica at a time. A single-replica service is unavailable while its replica reloads.
-
-To go back to a fixed version, remove `engine.channel` and set `engine.image` to the version you want. The models roll to that image the same way. Changing the channel moves to the version the new channel resolves, which can be older than the one running now.
+To freeze a cluster on specific versions, set `cluster.channel: pinned` (and remove any `cluster.engine.channel` override) with the image tags you want.
 
 ## Uninstall
 

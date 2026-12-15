@@ -24,6 +24,11 @@ pub struct ClusterSpec {
     /// Absent means offline mode.
     #[serde(default)]
     pub portal: Option<PortalSpec>,
+    /// Release channel for automatic component image updates (`stable`, `canary`, or `pinned`).
+    /// Applies to Tessera, model-loader, and Mentat when `portal.url` is set and the component's
+    /// image uses its official Kindling repository with a numeric release tag.
+    #[serde(default)]
+    pub channel: ReleaseChannel,
     /// Inventory by default. Joining a GPU worker requires an inference selector or a manual class.
     #[serde(default)]
     pub discovery: HardwareDiscovery,
@@ -339,14 +344,24 @@ pub struct EngineSpec {
     /// Allow portal workloads to reserve capacity without imposing a runtime limit.
     #[serde(default, rename = "allowReservationOnly")]
     pub allow_reservation_only: bool,
-    /// Opt in to portal-signed engine versions. Absent keeps `image` pinned. Needs
-    /// `portal.url`, the default Kindling engine repository without a digest, and a model
-    /// without its own `image`.
+    /// Override `spec.channel` for the engine alone (`stable` or `canary`). Absent inherits
+    /// `spec.channel`. Needs `portal.url`, the default Kindling engine repository without a
+    /// digest, and a model without its own `image`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<EngineChannel>,
 }
 
-/// Release track of the default engine.
+/// Cluster-wide release channel for automatic component updates.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReleaseChannel {
+    #[default]
+    Stable,
+    Canary,
+    Pinned,
+}
+
+/// Release track of the default engine (overrides `spec.channel` for the engine when set).
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum EngineChannel {
@@ -418,12 +433,21 @@ pub struct ClusterStatus {
     /// Recorded once, before the operator first acts on the cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub donation_default: Option<DonationDefault>,
-    /// The `engine.channel` that `engineVersion` was resolved for.
+    /// The `spec.channel` that `loaderVersion` and `mentatVersion` were resolved for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// The effective channel (`engine.channel` or `spec.channel`) that `engineVersion` was resolved for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_channel: Option<String>,
     /// Last good engine version resolved from the channel. Kept across operator restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_version: Option<String>,
+    /// Last good model-loader version resolved from the channel. Kept across operator restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loader_version: Option<String>,
+    /// Last good mentat version resolved from the channel. Kept across operator restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentat_version: Option<String>,
     /// `Ready`, `PortalLinked`, `MeshReady`, `ModelStoreReady`, `Ignored`, ...
     #[serde(default)]
     pub conditions: Vec<Condition>,
@@ -493,8 +517,9 @@ fn d_loader_image() -> String {
 fn d_disk_budget() -> String {
     "70%".into()
 }
+pub const DEFAULT_MENTAT_IMAGE: &str = "ghcr.io/kindlingai/mentatd:0.29.0";
 fn d_mentat_image() -> String {
-    "ghcr.io/kindlingai/mentatd:0.29.0".into()
+    DEFAULT_MENTAT_IMAGE.into()
 }
 fn d_universe() -> String {
     "default".into()

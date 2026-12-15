@@ -38,6 +38,9 @@ applyJob:
 # The KindlingCluster named `default`: every key except `create` is a spec field.
 cluster:
   create: true
+  # Release channel for automatic component updates (Tessera, model-loader, Mentat).
+  # stable (default) | canary | pinned. Requires cluster.portal (offline mode keeps images pinned).
+  channel: stable
   # Absent `portal` = offline mode: infra, hand-written models and multi-box runs only.
   # portal:
   #   url: https://app.kindlingai.dev
@@ -112,9 +115,8 @@ cluster:
     # secretRef: {name: mentatd, key: MENTAT_SECRET}
   engine:
     image: ghcr.io/kindlingai/tessera:0.7.7
-    # stable | canary. Absent keeps image pinned. Needs cluster.portal and the default image
-    # above without a digest. See docs/crds.md.
-    # channel: stable
+    # Optional engine-only channel override (stable | canary). Absent inherits cluster.channel.
+    # channel: canary
     # Admin gates for portal workloads that ask for execution.compact_memory or
     # execution.memory_policy: reservation. Portal requests are ignored while false.
     allowPortalCompaction: false

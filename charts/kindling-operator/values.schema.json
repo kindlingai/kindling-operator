@@ -28,6 +28,7 @@
       "type": "object",
       "properties": {
         "create": {"type": "boolean"},
+        "channel": {"enum": ["stable", "canary", "pinned"]},
         "portal": {
           "type": ["object", "null"],
           "required": ["url", "tokenSecretRef"],
