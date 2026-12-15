@@ -183,7 +183,8 @@
           "properties": {
             "image": {"type": "string"},
             "allowPortalCompaction": {"type": "boolean"},
-            "allowReservationOnly": {"type": "boolean"}
+            "allowReservationOnly": {"type": "boolean"},
+            "channel": {"enum": ["stable", "canary"]}
           }
         },
         "failoverAfterSeconds": {"type": "integer", "minimum": 0}

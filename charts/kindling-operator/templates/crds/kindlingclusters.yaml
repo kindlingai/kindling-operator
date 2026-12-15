@@ -211,6 +211,17 @@ spec:
                     default: false
                     description: Allow portal workloads to reserve capacity without imposing a runtime limit.
                     type: boolean
+                  channel:
+                    description: |-
+                      Opt in to portal-signed engine versions. Absent keeps `image` pinned. Needs
+                      `portal.url`, the default Kindling engine repository without a digest, and a model
+                      without its own `image`.
+                    enum:
+                    - stable
+                    - canary
+                    - null
+                    nullable: true
+                    type: string
                   image:
                     default: ghcr.io/kindlingai/tessera:0.7.7
                     type: string
@@ -1171,6 +1182,14 @@ spec:
                 enum:
                 - Portal
                 - Legacy
+                nullable: true
+                type: string
+              engineChannel:
+                description: The `engine.channel` that `engineVersion` was resolved for.
+                nullable: true
+                type: string
+              engineVersion:
+                description: Last good engine version resolved from the channel. Kept across operator restarts.
                 nullable: true
                 type: string
               mode:
