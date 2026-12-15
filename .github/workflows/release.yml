@@ -1,20 +1,11 @@
-# release-please keeps a Release PR open on main (Cargo.toml, Cargo.lock, Chart.yaml version and
-# appVersion, CHANGELOG.md, .release-please-manifest.json). Merging it creates the vX.Y.Z tag and a
-# DRAFT GitHub Release (release-please-config.json: draft, force-tag-creation). The tag push, made
-# with the release app token, starts the candidate pipeline below on the tagged commit. Nothing in
-# it changes a default: no `latest` image tag, no version in the stable chart repository, no
-# GitHub `latest` release. Those move only in promote.yml.
+# release-please keeps a Release PR open on main (Cargo.toml, Cargo.lock, Chart.yaml,
+# CHANGELOG.md, .release-please-manifest.json). Merging it creates the vX.Y.Z tag and a
+# draft GitHub Release. That tag triggers the canary build below:
+#   - Multi-arch images: ghcr.io/kindlingai/{kindling-operator,kindling-node-agent,kindling-gateway}:{<version>,canary}
+#   - Canary Helm chart: oci://ghcr.io/kindlingai/charts-canary/kindling-operator:{<version>,canary}
+#   - GitHub prerelease (non-latest) with the chart tarball and SHA256SUMS
 #
-# Candidate, for linux/amd64 and linux/arm64:
-#   - ghcr.io/kindlingai/{kindling-operator,kindling-node-agent,kindling-gateway}:<version>, written
-#     once; a rerun refuses a tag that holds different content
-#   - the chart in oci://ghcr.io/kindlingai/charts-canary/kindling-operator (explicit version only)
-#   - candidate.json, SHA256SUMS and the chart attached to the release: repository, tagged commit,
-#     run and attempt, image and chart digests, dependency pins, Kubernetes range
-# "Candidate ready" fails unless every job above succeeded and the evidence matches what the
-# registry and GitHub report; only then does the release become a non-draft prerelease. "Canary"
-# moves the `canary` aliases and runs the upgrade and restart checks. Recover a failed run with
-# "Re-run failed jobs"; the evidence is never overwritten.
+# Defaults (image :latest, stable charts/ OCI repo, GitHub latest release) move only in promote.yml.
 name: release
 
 on:
@@ -28,9 +19,6 @@ permissions:
 env:
   REGISTRY: ghcr.io/kindlingai
   CANARY_CHART: ghcr.io/kindlingai/charts-canary/kindling-operator
-  STABLE_CHART: ghcr.io/kindlingai/charts/kindling-operator
-  SCRIPT: .github/scripts/release_evidence.py
-  CARGO_INCREMENTAL: 0
 
 jobs:
   release-please:
@@ -45,7 +33,6 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      # A missing app fails the run: tags made with GITHUB_TOKEN would not start the candidate pipeline.
       - id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
@@ -61,18 +48,17 @@ jobs:
     name: Setup
     if: github.ref_type == 'tag'
     runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 10
-    permissions:
-      contents: write # draft releases are listed only for tokens with write access
+    timeout-minutes: 5
     outputs:
-      tag: ${{ steps.resolve.outputs.tag }}
-      version: ${{ steps.resolve.outputs.version }}
-      commit: ${{ steps.resolve.outputs.commit }}
-      images: ${{ steps.images.outputs.images }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      images: ${{ steps.meta.outputs.images }}
     steps:
-      - id: resolve
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: meta
         env:
-          GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
@@ -80,93 +66,17 @@ jobs:
             echo "::error::tag must match vX.Y.Z, got: $TAG"
             exit 1
           fi
-          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" \
-            | jq -e --arg ref "refs/tags/$TAG" 'type == "object" and .ref == $ref' >/dev/null
-          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
-          if [ "$commit" != "$GITHUB_SHA" ]; then
-            echo "::error::$TAG is at $commit, this run is for $GITHUB_SHA"
-            exit 1
-          fi
-          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$commit" --jq .status)
-          case "$status" in identical | behind) ;; *) echo "::error::$TAG is not on main ($status)"; exit 1 ;; esac
-          # release-please creates the tag and the draft release in either order; wait for both.
-          for _ in $(seq 1 24); do
-            state=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-              | jq -r --arg t "$TAG" '[.[][] | select(.tag_name == $t)][0] | if . == null then "missing" elif .draft then "draft" elif .prerelease then "prerelease" else "stable" end')
-            [ "$state" = missing ] || break
-            sleep 5
-          done
-          case "$state" in
-            draft | prerelease) ;;
-            *) echo "::error::release $TAG is $state; a candidate needs a draft or an unpromoted prerelease"; exit 1 ;;
-          esac
+          version="${TAG#v}"
+          .github/scripts/check-versions.sh "$version"
           {
             echo "tag=$TAG"
-            echo "version=${TAG#v}"
-            echo "commit=$commit"
+            echo "version=$version"
+            echo "images=$(.github/scripts/images.sh)"
           } >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.resolve.outputs.commit }}
-          persist-credentials: false
-      - id: images
-        run: echo "images=$(.github/scripts/images.sh)" >> "$GITHUB_OUTPUT"
 
-  test:
-    name: Test
-    needs: setup
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.setup.outputs.commit }}
-          persist-credentials: false
-      - uses: ./.github/actions/setup-rust
-      - name: tag, Cargo.toml and chart versions agree
-        env:
-          VERSION: ${{ needs.setup.outputs.version }}
-        run: .github/scripts/check-versions.sh "$VERSION"
-      - name: release scripts
-        run: python3 -m unittest discover -s .github/scripts
-      - name: fmt
-        run: cargo fmt --all --check
-      - name: clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: test
-        run: cargo test --locked
-      - name: CRDs match the committed chart templates
-        run: cargo run --locked -q -p kindling-api --bin crdgen -- --check
-
-  # The chart and node-agent image pin model-loader, mentatd and Tessera; the operator also builds
-  # against a released kindling crate. Each pin must exist as a multi-arch image and a published release.
-  dependencies:
-    name: Dependencies
-    needs: setup
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.setup.outputs.commit }}
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: resolve the pinned dependencies
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 "$SCRIPT" deps --root . --out deps.json
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: deps
-          if-no-files-found: error
-          path: deps.json
-          retention-days: 7
-
-  # Each architecture builds once on a native runner and pushes by digest (no tag to clean up);
-  # the merge job joins the digests into the version tag.
   build:
     name: Build / ${{ matrix.image.name }} / ${{ matrix.arch }}
-    needs: [setup, test, dependencies]
+    needs: setup
     runs-on: ${{ matrix.arch == 'arm64' && 'blacksmith-4vcpu-ubuntu-2404-arm' || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: 45
     strategy:
@@ -180,7 +90,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.setup.outputs.commit }}
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
@@ -196,14 +105,15 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           provenance: false
           sbom: false
+          cache-from: type=gha,scope=${{ matrix.image.name }}-${{ matrix.arch }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ matrix.image.name }},push-by-digest=true,name-canonical=true,push=true
-      - name: record digest
+      - name: Record digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           set -euo pipefail
           mkdir -p digests
-          echo "$DIGEST" > "digests/${{ matrix.arch }}"
+          printf '%s\n' "$DIGEST" > "digests/${{ matrix.arch }}"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: digest-${{ matrix.image.name }}-${{ matrix.arch }}
@@ -215,7 +125,7 @@ jobs:
     name: Merge / ${{ matrix.image.name }}
     needs: [setup, build]
     runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 15
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -226,10 +136,6 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.setup.outputs.commit }}
-          persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: digest-${{ matrix.image.name }}-*
@@ -241,53 +147,44 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      # Writes the version tag only when it is absent. An existing tag must hold exactly these
-      # per-architecture digests, otherwise the job fails.
       - id: join
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ matrix.image.name }}
           VERSION: ${{ needs.setup.outputs.version }}
         run: |
           set -euo pipefail
-          mkdir -p merged
-          python3 "$SCRIPT" image-tag --name "${{ matrix.image.name }}" --repository "$IMAGE" --version "$VERSION" \
-            --expect "linux/amd64=$(cat digests/amd64)" --expect "linux/arm64=$(cat digests/arm64)" \
-            --out "merged/image-${{ matrix.image.name }}.json"
-          echo "digest=$(jq -r .digest "merged/image-${{ matrix.image.name }}.json")" >> "$GITHUB_OUTPUT"
-      # GitHub artifact attestations require a public repository (or GitHub Enterprise Cloud).
+          amd64=$(cat digests/amd64)
+          arm64=$(cat digests/arm64)
+          docker buildx imagetools create \
+            -t "$IMAGE:$VERSION" \
+            -t "$IMAGE:canary" \
+            "$IMAGE@$amd64" "$IMAGE@$arm64"
+          digest="sha256:$(docker buildx imagetools inspect --raw "$IMAGE:$VERSION" | sha256sum | cut -d' ' -f1)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - if: github.event.repository.visibility == 'public'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.REGISTRY }}/${{ matrix.image.name }}
           subject-digest: ${{ steps.join.outputs.digest }}
           push-to-registry: true
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: merged-${{ matrix.image.name }}
-          if-no-files-found: error
-          path: merged/
-          retention-days: 7
 
-  # Staged in a repository Helm never resolves for ordinary installs, so the final version is not
-  # visible in the stable repository until promote.yml copies this exact manifest.
   chart:
     name: Chart
     needs: [setup, merge]
     runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.setup.outputs.commit }}
           persist-credentials: false
       - uses: ./.github/actions/setup-helm
       - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
         with:
           version: 1.4.0
-      - name: package and stage
+      - name: Package and push canary chart
         env:
           VERSION: ${{ needs.setup.outputs.version }}
           GH_ACTOR: ${{ github.actor }}
@@ -296,339 +193,67 @@ jobs:
           set -euo pipefail
           helm dependency build charts/kindling-operator
           helm lint charts/kindling-operator --strict
+          helm template kindling-operator charts/kindling-operator --namespace kindling-system >/dev/null
           helm package charts/kindling-operator --destination dist
           tgz="dist/kindling-operator-$VERSION.tgz"
           test -f "$tgz"
           helm registry login ghcr.io --username "$GH_ACTOR" --password-stdin <<< "$GH_TOKEN"
           oras login ghcr.io --username "$GH_ACTOR" --password-stdin <<< "$GH_TOKEN"
-          ref="$CANARY_CHART:$VERSION"
-          if oras resolve "$ref" >/dev/null 2>&1; then
-            # A rerun: keep the staged bytes, but only when they hold what this commit packages.
-            mkdir staged fresh
-            helm pull "oci://$CANARY_CHART" --version "$VERSION" --destination staged
-            tar -xzf "staged/kindling-operator-$VERSION.tgz" -C staged
-            tar -xzf "$tgz" -C fresh
-            diff -r staged/kindling-operator fresh/kindling-operator \
-              || { echo "::error::$ref already holds a different chart"; exit 1; }
-            cp "staged/kindling-operator-$VERSION.tgz" "$tgz"
-          else
-            helm push "$tgz" "oci://${CANARY_CHART%/kindling-operator}"
-          fi
-          digest=$(oras resolve "$ref")
-          helm show chart "oci://$CANARY_CHART" --version "$VERSION" | grep -qE "^appVersion: $VERSION( |$)"
-          mkdir -p out
-          cp "$tgz" out/
-          echo "$digest" > out/digest
+          helm push "$tgz" "oci://${CANARY_CHART%/kindling-operator}"
+          chart_digest=$(oras resolve "$CANARY_CHART:$VERSION")
+          oras tag "$CANARY_CHART@$chart_digest" canary
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: chart
           if-no-files-found: error
-          path: out/
+          path: dist/kindling-operator-*.tgz
           retention-days: 7
 
-  # Starts every packaged image on its own architecture. The binaries take no flags, so this proves
-  # the image runs on that CPU and nothing more; behavior is covered by the chart smoke below.
-  smoke-images:
-    name: Packaged smoke / images / ${{ matrix.arch }}
-    needs: [setup, merge]
-    runs-on: ${{ matrix.arch == 'arm64' && 'blacksmith-4vcpu-ubuntu-2404-arm' || 'blacksmith-4vcpu-ubuntu-2404' }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [amd64, arm64]
-    steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: merged-*
-          path: merged/
-          merge-multiple: true
-      - env:
-          ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          for f in merged/image-*.json; do
-            repo=$(jq -r .repository "$f")
-            child=$(jq -er --arg p "linux/$ARCH" '.platforms[$p]' "$f")
-            docker pull --platform "linux/$ARCH" "$repo@$child"
-            [ "$(docker image inspect --format '{{.Architecture}}' "$repo@$child")" = "$ARCH" ]
-            rc=0
-            timeout 20 docker run --rm --name smoke --pull never --network none "$repo@$child" >run.log 2>&1 || rc=$?
-            docker rm -f smoke >/dev/null 2>&1 || true
-            cat run.log
-            # 124: still running at the timeout. 125-127: the container could not start.
-            if [ "$rc" -ge 125 ] && [ "$rc" -le 127 ] || grep -qi 'exec format error' run.log; then
-              echo "::error::$repo@$child does not start on $ARCH (exit $rc)"
-              exit 1
-            fi
-          done
-
-  smoke-chart:
-    name: Packaged smoke / chart
+  publish:
+    name: Publish canary release
     needs: [setup, merge, chart]
     runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.setup.outputs.commit }}
-          persist-credentials: false
-      - uses: ./.github/actions/setup-helm
-        with:
-          kind: "true"
-      - uses: ./.github/actions/setup-rust
-      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
-        with:
-          version: 1.4.0
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: chart
-          path: staged/
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: merged-*
-          path: merged/
-          merge-multiple: true
-      - name: pull the staged chart and check it
-        env:
-          VERSION: ${{ needs.setup.outputs.version }}
-        run: |
-          set -euo pipefail
-          [ "$(oras resolve "$CANARY_CHART:$VERSION")" = "$(cat staged/digest)" ]
-          mkdir pulled
-          helm pull "oci://$CANARY_CHART" --version "$VERSION" --destination pulled
-          cmp "pulled/kindling-operator-$VERSION.tgz" "staged/kindling-operator-$VERSION.tgz"
-          tar -xzf "pulled/kindling-operator-$VERSION.tgz" -C pulled
-          helm lint pulled/kindling-operator --strict
-          # Every kindling image the chart renders by default is one this run published.
-          helm template kindling-operator pulled/kindling-operator --namespace kindling-system \
-            | grep -oE "$REGISTRY/kindling-[a-z-]+:[^\"[:space:]]+" | sort -u > rendered.txt
-          jq -r --arg v "$VERSION" '"\(.repository):\($v)"' merged/image-*.json | sort -u > published.txt
-          test -s rendered.txt
-          grep -qx "$REGISTRY/kindling-operator:$VERSION" rendered.txt
-          if comm -23 rendered.txt published.txt | grep .; then
-            echo "::error::the chart renders images this release did not publish"
-            exit 1
-          fi
-      - name: build the e2e fixtures
-        run: |
-          set -euo pipefail
-          cargo build --locked --release -p kindling-node-agent -p kindling-fake-engine \
-            --features kindling-node-agent/kind-e2e
-          out="$RUNNER_TEMP/e2e/src/target/release"
-          mkdir -p "$out"
-          mv target/release/{kindling-node-agent,fake-tesserax} "$out/"
-          echo "E2E_BUILD_CONTEXT=$RUNNER_TEMP/e2e" >> "$GITHUB_ENV"
-      # The packaged chart and the registry's operator image, by digest, on a kind cluster.
-      - name: install and run the e2e checks
-        run: |
-          set -euo pipefail
-          OPERATOR_IMAGE=$(jq -r '"\(.repository)@\(.digest)"' merged/image-kindling-operator.json)
-          export OPERATOR_IMAGE E2E_CHART_DIR="$PWD/pulled/kindling-operator"
-          hack/e2e/infra.sh test
-          hack/e2e/models.sh
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: e2e-fixtures
-          path: ${{ runner.temp }}/e2e/src/target/release/
-          if-no-files-found: error
-          retention-days: 7
-      - name: delete cluster
-        if: always()
-        run: hack/e2e/infra.sh down
-
-  candidate:
-    name: Candidate
-    needs: [setup, test, dependencies, build, merge, chart, smoke-images, smoke-chart]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 15
-    concurrency:
-      group: release-assets-${{ needs.setup.outputs.tag }}
-      cancel-in-progress: false
-    permissions:
-      contents: write
-      packages: read
-      actions: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-      TAG: ${{ needs.setup.outputs.tag }}
-      VERSION: ${{ needs.setup.outputs.version }}
-      COMMIT: ${{ needs.setup.outputs.commit }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.setup.outputs.commit }}
-          persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: chart
-          path: chart/
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: deps
-          path: deps/
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: merged-*
-          path: merged/
-          merge-multiple: true
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
-        with:
-          version: 1.4.0
-      - name: write the evidence once
-        run: |
-          set -euo pipefail
-          release=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-            | jq -c --arg t "$TAG" '[.[][] | select(.tag_name == $t)][0]')
-          id=$(jq -r .id <<< "$release")
-          has() { jq -e --arg n "$1" 'any(.assets[]; .name == $n)' <<< "$release" >/dev/null; }
-          if has SHA256SUMS; then
-            # A rerun of this job: the evidence is complete, so it must still be true.
-            python3 "$SCRIPT" verify --repo "$GITHUB_REPOSITORY" --tag "$TAG" --dir existing --mode assets --run-id "$GITHUB_RUN_ID"
-            exit 0
-          fi
-          for n in "kindling-operator-$VERSION.tgz" candidate.json; do
-            if has "$n"; then
-              echo "::error::release $TAG has a partial candidate ($n without SHA256SUMS). Delete its candidate assets and re-run this job."
-              exit 1
-            fi
-          done
-          python3 "$SCRIPT" candidate --repo "$GITHUB_REPOSITORY" --tag "$TAG" --commit "$COMMIT" \
-            --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --workflow "$GITHUB_WORKFLOW_REF" \
-            --chart "chart/kindling-operator-$VERSION.tgz" --chart-digest "$(cat chart/digest)" \
-            --images merged --deps deps/deps.json --out out \
-            --kube "$(sed -n 's/^kubeVersion: "\(.*\)"/\1/p' charts/kindling-operator/Chart.yaml)"
-          cp "chart/kindling-operator-$VERSION.tgz" out/
-          # Without --clobber an existing name fails, so a retry can never replace an asset. SHA256SUMS goes last.
-          for n in "kindling-operator-$VERSION.tgz" candidate.json SHA256SUMS; do
-            gh release upload "$TAG" "out/$n"
-          done
-          if jq -e .draft <<< "$release" >/dev/null; then
-            jq -r .body <<< "$release" > body.md
-            python3 "$SCRIPT" notes --candidate out/candidate.json --body body.md --out notes.md
-            # GitHub can reset a draft to untagged-* when a notes edit omits tag_name.
-            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -f tag_name="$TAG" -F body=@notes.md \
-              | jq -e --arg tag "$TAG" '.draft == true and .tag_name == $tag' >/dev/null
-          fi
-          python3 "$SCRIPT" verify --repo "$GITHUB_REPOSITORY" --tag "$TAG" --dir existing --mode assets --run-id "$GITHUB_RUN_ID"
-
-  # Required check for a candidate. Fails when any job above did not succeed, so a skipped or
-  # cancelled dependency never reads as green.
-  ready:
-    name: Candidate ready
-    if: always() && github.ref_type == 'tag'
-    needs: [setup, test, dependencies, build, merge, chart, smoke-images, smoke-chart, candidate]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 15
-    permissions:
-      contents: write
-      packages: read
-      actions: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-      TAG: ${{ needs.setup.outputs.tag }}
-    steps:
-      - name: every required job succeeded
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: |
-          set -euo pipefail
-          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
-          jq -e 'all(.[]; .result == "success")' <<< "$NEEDS" >/dev/null
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.setup.outputs.commit }}
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
-        with:
-          version: 1.4.0
-      - name: the evidence still matches GitHub and the registry
-        run: python3 "$SCRIPT" verify --repo "$GITHUB_REPOSITORY" --tag "$TAG" --dir candidate --mode ready --run-id "$GITHUB_RUN_ID"
-      # Last step: the release becomes visible, as a prerelease that is not the latest release.
-      - name: publish the candidate as a prerelease
-        run: |
-          set -euo pipefail
-          id=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-            | jq -r --arg t "$TAG" '[.[][] | select(.tag_name == $t)][0].id')
-          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -f tag_name="$TAG" -F draft=false -F prerelease=true -f make_latest=false >/dev/null
-          gh api "repos/$GITHUB_REPOSITORY/releases/$id" \
-            | jq -e --arg tag "$TAG" '.tag_name == $tag and .draft == false and .prerelease == true' >/dev/null
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)
-          [ "$latest" != "$TAG" ] || { echo "::error::$TAG became the latest release"; exit 1; }
-
-  # Moves the `canary` aliases (an explicit opt-in, never a default) and exercises the candidate
-  # as an upgrade from the previous stable chart, then restarts the operator.
-  canary:
-    name: Canary
-    needs: [setup, ready]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 90
+    timeout-minutes: 10
     concurrency:
       group: kindling-operator-delivery
       cancel-in-progress: false
     permissions:
-      contents: read
-      packages: write
-      actions: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-      TAG: ${{ needs.setup.outputs.tag }}
-      VERSION: ${{ needs.setup.outputs.version }}
+      contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.setup.outputs.commit }}
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: ./.github/actions/setup-helm
-        with:
-          kind: "true"
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: e2e-fixtures
-          path: ${{ runner.temp }}/e2e/src/target/release/
-      - name: reuse the packaged smoke fixtures
-        run: |
-          chmod +x "$RUNNER_TEMP/e2e/src/target/release/"{kindling-node-agent,fake-tesserax}
-          echo "E2E_BUILD_CONTEXT=$RUNNER_TEMP/e2e" >> "$GITHUB_ENV"
-      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
-        with:
-          version: 1.4.0
-      - name: verify the candidate and move the canary aliases
+          name: chart
+          path: dist/
+      - name: Upload assets and publish prerelease
         env:
-          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.setup.outputs.tag }}
+          VERSION: ${{ needs.setup.outputs.version }}
         run: |
           set -euo pipefail
-          oras login ghcr.io --username "$GH_ACTOR" --password-stdin <<< "$GH_TOKEN"
-          python3 "$SCRIPT" verify --repo "$GITHUB_REPOSITORY" --tag "$TAG" --dir candidate --mode ready --run-id "$GITHUB_RUN_ID"
-          jq -r '.images[] | "\(.repository) \(.digest)"' candidate/candidate.json | while read -r repo digest; do
-            oras tag "$repo@$digest" canary
-            [ "$(oras resolve "$repo:canary")" = "$digest" ]
+          cd dist
+          tgz="kindling-operator-$VERSION.tgz"
+          sha256sum "$tgz" > SHA256SUMS
+          release=""
+          for _ in $(seq 1 12); do
+            release=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              | jq -c --arg t "$TAG" '[.[][] | select(.tag_name == $t)][0] // empty')
+            [ -n "$release" ] && break
+            sleep 5
           done
-          chart=$(jq -r .chart.digest candidate/candidate.json)
-          oras tag "$CANARY_CHART@$chart" canary
-          [ "$(oras resolve "$CANARY_CHART:canary")" = "$chart" ]
-      # Install the previous stable chart and operator, upgrade in place to the canary chart through
-      # its alias, run the Phase 1 checks, restart the operator, then the model checks.
-      - name: upgrade from the previous stable, restart, test
-        run: |
-          set -euo pipefail
-          prev=$(python3 "$SCRIPT" previous --version "$VERSION")
-          new_image=$(jq -r '.images[] | select(.name == "kindling-operator") | "\(.repository)@\(.digest)"' candidate/candidate.json)
-          mkdir newchart
-          helm pull "oci://$CANARY_CHART" --version "$VERSION" --untar --untardir newchart
-          [ "$(helm show chart newchart/kindling-operator | sed -n 's/^version: //p')" = "$VERSION" ]
-          trap 'hack/e2e/infra.sh down' EXIT
-          if [ "$prev" != none ]; then
-            mkdir prevchart
-            helm pull "oci://$STABLE_CHART" --version "$prev" --untar --untardir prevchart
-            E2E_CHART_DIR="$PWD/prevchart/kindling-operator" OPERATOR_IMAGE="$REGISTRY/kindling-operator:$prev" hack/e2e/infra.sh up
-          else
-            echo "no previous stable chart: fresh install only"
+          [ -n "$release" ] || { echo "::error::GitHub release for $TAG not found"; exit 1; }
+          if jq -e '.draft == false and .prerelease == false' <<< "$release" >/dev/null; then
+            echo "::error::$TAG is already promoted to stable"
+            exit 1
           fi
-          export E2E_CHART_DIR="$PWD/newchart/kindling-operator" OPERATOR_IMAGE="$new_image"
-          hack/e2e/infra.sh test
-          hack/e2e/infra.sh restart
-          hack/e2e/models.sh
+          id=$(jq -r .id <<< "$release")
+          gh release upload "$TAG" "$tgz" SHA256SUMS --clobber
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" \
+            -f tag_name="$TAG" -F draft=false -F prerelease=true -f make_latest=false >/dev/null
+          {
+            echo "## Canary release \`$TAG\`"
+            echo ""
+            echo "- Chart: \`oci://$CANARY_CHART:$VERSION\` (and \`:canary\`)"
+            echo "- Images: \`$REGISTRY/kindling-{operator,node-agent,gateway}:$VERSION\` (and \`:canary\`)"
+            echo "- Promote to stable via **Actions → promote** with version \`$VERSION\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -11,7 +11,6 @@ def scope(paths):
             "README.md", "CHANGELOG.md",
             ".github/workflows/release.yml", ".github/workflows/promote.yml",
             ".github/workflows/artifacthub.yml", ".github/workflows/pr-title.yml",
-            ".github/scripts/release_evidence.py", ".github/scripts/test_release_evidence.py",
         }:
             continue
         # crdgen --check is part of the Rust job.

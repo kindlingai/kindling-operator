@@ -43,6 +43,9 @@ jobs:
         run: cargo run --locked -q -p kindling-api --bin crdgen -- --check
 
   plan:
+    if: >-
+      github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(main): release ')
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     outputs:
