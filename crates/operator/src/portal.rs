@@ -691,6 +691,11 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
 }
 
 fn nodes_report(spec: &Value, nodes: &[Value], now: DateTime<Utc>) -> Vec<Value> {
+    // Placement runs the cluster image, not the probe binary bundled in the node agent.
+    let engine = spec["engine"]["image"]
+        .as_str()
+        .and_then(crate::model_pod::engine_version)
+        .map(|v| v.to_string());
     nodes
         .iter()
         .filter(|n| n["status"]["inventory"].is_object())
@@ -714,7 +719,7 @@ fn nodes_report(spec: &Value, nodes: &[Value], now: DateTime<Utc>) -> Vec<Value>
                 "class": n["status"]["nodeClass"],
                 "ready": ready(n),
                 "schedulable": n["spec"]["schedulable"] != false,
-                "tesserax_version": text(inv, "tesseraxVersion"),
+                "tesserax_version": engine.as_deref().unwrap_or_else(|| text(inv, "tesseraxVersion")),
                 "machine": {
                     "hostname": host,
                     "os": text(inv, "os"),
@@ -1624,6 +1629,15 @@ mod tests {
                 "net": {"interfaces": [{"name": "e0", "addrs": ["10.0.0.1"], "defaultRoute": true,
                     "rdma": ["mlx5_0"]}], "memlockUnlimited": true},
                 "encoder": {"state": "encoding", "activeSecondsTotal": 7}}})
+    }
+
+    #[test]
+    fn nodes_report_the_model_engine_even_when_the_agent_has_a_different_version() {
+        let spec = json!({"engine": {"image": "ghcr.io/kindlingai/tessera:0.8.0"}});
+        let report = nodes_report(&spec, &[node()], Utc::now());
+        assert_eq!(report[0]["tesserax_version"], "0.8.0");
+        let report = nodes_report(&Value::Null, &[node()], Utc::now());
+        assert_eq!(report[0]["tesserax_version"], "0.9.0");
     }
 
     #[test]

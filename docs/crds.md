@@ -36,13 +36,14 @@ The operator reconciles only the object named `default`; any other gets conditio
 | `mentat.secretRef` | none | Mesh key `{name, key}`; a 64-hex key is generated into Secret `kindling-mentat` when absent. |
 | `mentat.announcePort` | `6382` | `0` disables UDP announce. |
 | `engine.image` | `ghcr.io/kindlingai/tessera:0.7.7` | Default engine of every `KindlingModel`. |
+| `engine.channel` | none | `stable` or `canary`. Opt in to engine versions that the portal signs; absent keeps `engine.image` pinned. See [engine channels](install.md#engine-channels). |
 | `nodeAgent.image` | `ghcr.io/kindlingai/kindling-node-agent:<operator version>` | |
 | `gateway.image`, `.replicas`, `.serviceType` | chart version, `2`, `ClusterIP` | Portal mode only; the gateway ships from 0.2.0 ([releases.md](releases.md)). |
 | `encoder.repository` | `ghcr.io/kindlingai/exlr8enc` | Donate and contribution workloads (portal mode). |
 | `imagePullSecrets` | `[]` | `[{name}]`. |
 | `failoverAfterSeconds` | `120` | How long a Node may be not Ready before its replicas are re-placed. |
 
-Status: `mode` (`Portal` or `Offline`), `portal` (`clusterId`, `generation`, `appliedGeneration`, `lastSyncTime`, `lastAttemptTime`, `consecutiveFailures`, `error`), `discoveredNodes` (hardware and enrollment decisions), `donationDefault` (`Portal` or `Legacy`, recorded once), `nodes.joined`, `nodes.ready`, conditions `Ready`, `PortalLinked`, `MeshReady`, `ModelStoreReady`. `kubectl get kindlingcluster` prints mode, joined and ready.
+Status: `mode` (`Portal` or `Offline`), `portal` (`clusterId`, `generation`, `appliedGeneration`, `lastSyncTime`, `lastAttemptTime`, `consecutiveFailures`, `error`), `discoveredNodes` (hardware and enrollment decisions), `donationDefault` (`Portal` or `Legacy`, recorded once), `engineChannel` and `engineVersion` (the channel and the last good engine version resolved for it, both absent while `engine.channel` is unset), `nodes.joined`, `nodes.ready`, conditions `Ready`, `PortalLinked`, `MeshReady`, `ModelStoreReady`. `kubectl get kindlingcluster` prints mode, joined and ready.
 
 ## Persistent model data
 

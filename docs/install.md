@@ -110,6 +110,30 @@ Changing `modelStore.image`, `mentat.image` or node class fields rolls the match
 
 Changes to model pod settings such as the engine image or pull secrets replace one replica at a time across the cluster. A single-replica service is unavailable while it reloads. If an update stalls, check `status.replicas[].updating` on the KindlingModels and fix or roll back the affected settings before the next service rolls.
 
+## Engine channels
+
+By default the engine is the pinned `cluster.engine.image`, and a new Tessera release needs a chart or values change. Set `cluster.engine.channel` to `stable` or `canary` (lower case) to let the operator follow the portal instead:
+
+```yaml
+cluster:
+  portal: {tokenSecretRef: {name: kindling-portal, key: token}}
+  engine:
+    channel: stable
+```
+
+The operator checks two settings before it follows a channel. If either check fails, it keeps the configured image and reports the reason in the `EngineChannelReady` condition.
+
+- `cluster.portal` is set (offline mode has no portal).
+- `engine.image` is the default `ghcr.io/kindlingai/tessera:<version>` image without a digest. A digest or another repository stays pinned.
+
+A model with its own `image` stays pinned.
+
+The operator checks the signed tesserax channel at startup and every 5 minutes. If it cannot verify the canary channel, it checks stable. It uses the version tag in `cluster.engine.image` as a floor. It records the selected channel and version in `status.engineChannel` and `status.engineVersion` before it rolls model pods. The version never moves backwards within a channel, even across restarts and portal outages.
+
+The operator reports the selected engine version to the portal. It replaces one model replica at a time. A single-replica service is unavailable while its replica reloads.
+
+To go back to a fixed version, remove `engine.channel` and set `engine.image` to the version you want. The models roll to that image the same way. Changing the channel moves to the version the new channel resolves, which can be older than the one running now.
+
 ## Uninstall
 
 ```sh

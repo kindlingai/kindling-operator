@@ -339,6 +339,19 @@ pub struct EngineSpec {
     /// Allow portal workloads to reserve capacity without imposing a runtime limit.
     #[serde(default, rename = "allowReservationOnly")]
     pub allow_reservation_only: bool,
+    /// Opt in to portal-signed engine versions. Absent keeps `image` pinned. Needs
+    /// `portal.url`, the default Kindling engine repository without a digest, and a model
+    /// without its own `image`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<EngineChannel>,
+}
+
+/// Release track of the default engine.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineChannel {
+    Stable,
+    Canary,
 }
 
 impl Default for EngineSpec {
@@ -405,6 +418,12 @@ pub struct ClusterStatus {
     /// Recorded once, before the operator first acts on the cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub donation_default: Option<DonationDefault>,
+    /// The `engine.channel` that `engineVersion` was resolved for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_channel: Option<String>,
+    /// Last good engine version resolved from the channel. Kept across operator restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_version: Option<String>,
     /// `Ready`, `PortalLinked`, `MeshReady`, `ModelStoreReady`, `Ignored`, ...
     #[serde(default)]
     pub conditions: Vec<Condition>,

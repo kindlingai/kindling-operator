@@ -112,6 +112,9 @@ cluster:
     # secretRef: {name: mentatd, key: MENTAT_SECRET}
   engine:
     image: ghcr.io/kindlingai/tessera:0.7.7
+    # stable | canary. Absent keeps image pinned. Needs cluster.portal and the default image
+    # above without a digest. See docs/crds.md.
+    # channel: stable
     # Admin gates for portal workloads that ask for execution.compact_memory or
     # execution.memory_policy: reservation. Portal requests are ignored while false.
     allowPortalCompaction: false

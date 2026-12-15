@@ -2,6 +2,7 @@ mod catalog;
 mod discovery;
 mod downloads;
 mod encoder;
+mod engine;
 mod gateway;
 mod handoff;
 mod infra;
@@ -93,6 +94,7 @@ async fn reconcile(
     ctx: &Context,
     reports: &mut nodes::Reports,
     portal: &mut portal::Portal,
+    updates: &mut engine::Updates,
 ) -> Result<()> {
     let mut clusters = ctx.list("KindlingCluster").await?;
     for obj in clusters.iter().filter(|o| name(o) != "default") {
@@ -152,6 +154,7 @@ async fn reconcile(
             return Err(error);
         }
     };
+    let engine_condition = updates.resolve(ctx, cluster, &mut spec).await?;
     let mut nodes = nodes::join(ctx, &spec, &kube_nodes).await?;
     infra::prefer_seed(&mut spec, &nodes);
     cluster["spec"] = spec;
@@ -237,6 +240,7 @@ async fn reconcile(
                 condition(status,"Ready",ok,if ok{"Available"}else{"Progressing"}),
                 condition(status,"MeshReady",mesh,"PeerDiscovery"),
                 condition(status,"ModelStoreReady",store,"LoaderStatus"),
+                engine_condition,
                 portal.condition(status)
             ]
         }),
@@ -299,9 +303,10 @@ async fn main() -> Result<()> {
     }
     let mut reports = nodes::Reports::default();
     let mut portal = portal::Portal::default();
+    let mut updates = engine::Updates::default();
     info!(namespace = ctx.ns, "starting reconciliation");
     loop {
-        if let Err(e) = reconcile(&ctx, &mut reports, &mut portal).await {
+        if let Err(e) = reconcile(&ctx, &mut reports, &mut portal, &mut updates).await {
             warn!("reconcile: {e:#}");
         }
         tokio::select! {_=rx.recv()=>tokio::time::sleep(Duration::from_secs(1)).await,_=tokio::time::sleep(Duration::from_secs(5))=>()}
