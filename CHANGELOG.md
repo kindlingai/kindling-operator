@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.25](https://github.com/kindlingai/kindling-operator/compare/v0.3.24...v0.3.25) (2026-12-15)
+
+
+### Features
+
+* **operator:** forward specific removal block reasons from model-loader ([#69](https://github.com/kindlingai/kindling-operator/issues/69)) ([a667094](https://github.com/kindlingai/kindling-operator/commit/a66709410a7ccdc9ec7c82d32d619e3e58dfd488))
+
 ## [0.3.24](https://github.com/kindlingai/kindling-operator/compare/v0.3.23...v0.3.24) (2026-12-15)
 
 
