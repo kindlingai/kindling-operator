@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.22](https://github.com/kindlingai/kindling-operator/compare/v0.3.21...v0.3.22) (2026-12-15)
+
+
+### Bug Fixes
+
+* **chart:** omit default cluster.channel from values.yaml for CRD upgrades ([#62](https://github.com/kindlingai/kindling-operator/issues/62)) ([9747d0b](https://github.com/kindlingai/kindling-operator/commit/9747d0b46b13560fa5b926503ea5f816509991e6))
+
 ## [0.3.21](https://github.com/kindlingai/kindling-operator/compare/v0.3.20...v0.3.21) (2026-12-15)
 
 
