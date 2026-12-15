@@ -109,7 +109,7 @@
               "additionalProperties": false,
               "properties": {
                 "enabled": {"type": "boolean"},
-                "workloads": {"type": "array", "uniqueItems": true, "items": {"enum": ["llm", "embed", "image", "transcribe", "diarize", "speech", "detect", "live"]}},
+                "workloads": {"type": "array", "uniqueItems": true, "items": {"enum": ["llm", "embed", "image", "transcribe", "diarize", "speech", "detect", "live", "decide"]}},
                 "storageClassName": {"type": ["string", "null"]},
                 "size": {"type": "string", "minLength": 1},
                 "accessModes": {"enum": [["ReadWriteMany"], ["ReadWriteOnce"]]},

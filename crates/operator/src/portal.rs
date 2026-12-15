@@ -11,7 +11,7 @@
 //! this cluster owns it; a hand-written model with the same name is left alone and reported; and
 //! nothing is deleted while the desired state is unknown (outage on a fresh start).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -100,6 +100,10 @@ pub struct Portal {
     verified: Option<Instant>,
     /// Problems applying desired state, shown in the status next to the sync error.
     notes: Vec<String>,
+    /// Per-deployment errors when rendering or applying a Portal `KindlingModel`, keyed by
+    /// `deployment_id`. Stored instead of aborting the reconcile pass so one bad deployment never
+    /// blocks placement or status updates for the rest of the cluster.
+    apply_errors: HashMap<String, String>,
     /// Which repo each loader model name came from (`kindling-download-index`); `None` until read.
     index: Option<downloads::Index>,
 }
@@ -432,7 +436,7 @@ impl Portal {
                 "allow_reservation_only": cluster["spec"]["engine"]["allowReservationOnly"] == true,
             },
             "nodes": nodes_report(&cluster["spec"], nodes, Utc::now()),
-            "replicas": replicas_report(cluster, models, &self.desired),
+            "replicas": replicas_report(cluster, models, &self.desired, &self.apply_errors),
             "buckets": serde_json::to_value(buckets.as_deref().unwrap_or_default())?,
         });
         match crate::storage::retained(ctx, cluster, &self.desired["retained_data"]).await {
@@ -538,17 +542,31 @@ impl Portal {
     /// Makes the cluster match the desired state. Never deletes while the state is unknown.
     async fn apply(&mut self, ctx: &Context, cluster: &Value, models: &[Value]) -> Result<bool> {
         self.notes.clear();
+        self.apply_errors.clear();
         if self.desired.is_null() {
             return Ok(false);
         }
         let mut first = self.ensure_secrets(ctx, cluster).await.err();
         let plan = plan(cluster, models, &self.desired);
-        let changed = !plan.apply.is_empty() || !plan.delete.is_empty();
+        let mut changed = !plan.delete.is_empty();
         self.notes = plan.notes;
+        self.apply_errors = plan.errors;
         for obj in plan.apply {
-            if let Err(e) = ctx.apply(cluster, obj.clone()).await {
-                self.notes.push(format!("{}: {e:#}", name(&obj)));
-                first.get_or_insert(e);
+            match ctx.apply(cluster, obj.clone()).await {
+                Ok(()) => changed = true,
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    warn!(
+                        model = name(&obj),
+                        error = %msg,
+                        "portal KindlingModel apply failed; continuing with remaining models"
+                    );
+                    self.notes.push(format!("{}: {msg}", name(&obj)));
+                    if let Some(id) = label(&obj, LABEL_DEPLOYMENT_ID) {
+                        self.apply_errors
+                            .insert(id.to_owned(), truncate_detail(&msg));
+                    }
+                }
             }
         }
         for stale in plan.delete {
@@ -809,14 +827,32 @@ fn desired_ids(desired: &Value) -> HashSet<&str> {
         .collect()
 }
 
+fn truncate_detail(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= 260 {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(257).collect();
+        out.push_str("...");
+        out
+    }
+}
+
 /// Rank states of the portal-managed replicas, as the portal sync expects them.
-fn replicas_report(cluster: &Value, models: &[Value], desired: &Value) -> Vec<Value> {
+fn replicas_report(
+    cluster: &Value,
+    models: &[Value],
+    desired: &Value,
+    apply_errors: &HashMap<String, String>,
+) -> Vec<Value> {
     let ids = desired_ids(desired);
+    let mut reported_ids: HashSet<String> = HashSet::new();
     let mut out = vec![];
     for m in models.iter().filter(|m| mine(m, cluster)) {
         let Some(id) = label(m, LABEL_DEPLOYMENT_ID).filter(|id| ids.contains(id)) else {
             continue;
         };
+        reported_ids.insert(id.to_owned());
         let status = &m["status"];
         let seq = m["spec"]["startSeq"].as_u64().unwrap_or(1);
         // Rejections precede placement. Never send the condition message or a previous
@@ -863,7 +899,7 @@ fn replicas_report(cluster: &Value, models: &[Value], desired: &Value) -> Vec<Va
                                     | "catalog_missing"
                             )
                         });
-                    Some(json!({
+                    let mut entry = json!({
                         "reason": reason,
                         "rank": k["rank"].as_u64().unwrap_or_default(),
                         "node": k["node"],
@@ -874,16 +910,55 @@ fn replicas_report(cluster: &Value, models: &[Value], desired: &Value) -> Vec<Va
                             "total": progress["total"].as_u64().unwrap_or_default()})),
                         "resident_bytes": k["residentBytes"].as_u64().unwrap_or_default(),
                         "load_seconds": k["loadSeconds"].as_f64(),
-                    }))
+                    });
+                    if let Some(step) = k["step"].as_str().filter(|s| !s.is_empty()) {
+                        entry["step"] = json!(truncate_detail(step));
+                    }
+                    if let Some(detail) = k["detail"].as_str().filter(|s| !s.is_empty()) {
+                        entry["detail"] = json!(truncate_detail(detail));
+                    }
+                    Some(entry)
                 })
                 .collect();
-            out.push(json!({
+            let mut rep = json!({
                 "deployment_id": id,
                 "replica": r["index"].as_u64().unwrap_or_default(),
                 "start_seq": r["startSeq"].as_u64().unwrap_or(seq),
                 "state": state,
                 "reason": r["reason"],
                 "ranks": ranks,
+            });
+            if state != "running"
+                && let Some(detail) = r["message"].as_str().filter(|s| !s.is_empty())
+            {
+                rep["detail"] = json!(truncate_detail(detail));
+            }
+            out.push(rep);
+        }
+    }
+    // Report deployments whose KindlingModel failed to render or apply so Portal shows the real
+    // error instead of leaving them stuck in "Waiting for placement".
+    for d in array(&desired["deployments"]) {
+        let Some(id) = d["deployment_id"].as_str().filter(|i| !i.is_empty()) else {
+            continue;
+        };
+        if reported_ids.contains(id) {
+            continue;
+        }
+        let Some(err) = apply_errors.get(id) else {
+            continue;
+        };
+        let seq = d["start_seq"].as_u64().unwrap_or(1);
+        let replicas = d["replicas"].as_u64().unwrap_or(1);
+        for i in 0..replicas {
+            out.push(json!({
+                "deployment_id": id,
+                "replica": i,
+                "start_seq": seq,
+                "state": "failed",
+                "reason": "apply_failed",
+                "detail": err,
+                "ranks": [],
             }));
         }
     }
@@ -1181,6 +1256,7 @@ struct Plan {
     apply: Vec<Value>,
     delete: Vec<String>,
     notes: Vec<String>,
+    errors: HashMap<String, String>,
 }
 
 /// What to change so the portal's models match `desired`. Empty while `desired` is unknown.
@@ -1192,28 +1268,44 @@ fn plan(cluster: &Value, models: &[Value], desired: &Value) -> Plan {
     let mut keep = HashSet::new();
     for d in array(&desired["deployments"]) {
         let id = text(d, "name");
+        let dep_id = d["deployment_id"].as_str().filter(|i| !i.is_empty());
         if !valid_name(id) {
-            plan.notes
-                .push(format!("deployment name `{id}` is not a valid model name"));
+            let msg = format!("deployment name `{id}` is not a valid model name");
+            if let Some(did) = dep_id {
+                plan.errors.insert(did.to_owned(), msg.clone());
+            }
+            plan.notes.push(msg);
             continue;
         }
         // A malformed entry still reserves its name: its model must not be deleted for it.
         if !keep.insert(id.to_owned()) {
-            plan.notes
-                .push(format!("deployment name `{id}` is listed twice"));
+            let msg = format!("deployment name `{id}` is listed twice");
+            if let Some(did) = dep_id {
+                plan.errors.insert(did.to_owned(), msg.clone());
+            }
+            plan.notes.push(msg);
             continue;
         }
         let want = match render(d) {
             Ok(w) => w,
             Err(e) => {
+                if let Some(did) = dep_id {
+                    plan.errors.insert(did.to_owned(), truncate_detail(&e));
+                }
                 plan.notes.push(format!("{id}: {e}"));
                 continue;
             }
         };
         match models.iter().find(|m| name(m) == id) {
-            Some(m) if !mine(m, cluster) => plan.notes.push(format!(
-                "{id}: a KindlingModel with this name already exists and is not managed by the portal"
-            )),
+            Some(m) if !mine(m, cluster) => {
+                let msg = format!(
+                    "{id}: a KindlingModel with this name already exists and is not managed by the portal"
+                );
+                if let Some(did) = dep_id {
+                    plan.errors.insert(did.to_owned(), truncate_detail(&msg));
+                }
+                plan.notes.push(msg);
+            }
             Some(m) if !differs(m, &want) => {}
             _ => plan.apply.push(want),
         }
@@ -1738,7 +1830,7 @@ mod tests {
             "replicas":[{"index":0,"state":"pending","reason":"waiting_for_catalog",
                 "catalogWait":[{"node":"a","reason":"catalog_missing","repo":"private repo"}],
                 "ranks":[{"rank":0,"node":"a","instanceId":"abc"}]}]});
-        let report = replicas_report(&c, std::slice::from_ref(&m), &desired);
+        let report = replicas_report(&c, std::slice::from_ref(&m), &desired, &HashMap::new());
         assert_eq!(report.len(), 2);
         assert_eq!(
             report[1],
@@ -1746,7 +1838,7 @@ mod tests {
             "state":"failed","reason":"storage_unavailable","ranks":[]})
         );
         m["metadata"]["generation"] = json!(3);
-        let report = replicas_report(&c, &[m], &desired);
+        let report = replicas_report(&c, &[m], &desired, &HashMap::new());
         assert_eq!(report[0]["ranks"][0]["reason"], "catalog_missing");
         assert!(!json!(report).to_string().contains("private"));
     }
@@ -1762,7 +1854,7 @@ mod tests {
         let removed = portal_model("d2", "gone", "c1");
         let handwritten =
             json!({"metadata": {"name": "mine"}, "status": {"replicas": [{"index": 0}]}});
-        let report = replicas_report(&c, &[live, removed, handwritten], &desired);
+        let report = replicas_report(&c, &[live, removed, handwritten], &desired, &HashMap::new());
         assert_eq!(report.len(), 1);
         let r = &report[0];
         assert_eq!(
@@ -2008,5 +2100,57 @@ mod tests {
         assert!(key().await.unwrap_err().to_string().contains("429"));
         assert!(key().await.unwrap_err().to_string().contains("502"));
         assert!(key().await.is_err());
+    }
+
+    #[test]
+    fn apply_errors_and_rank_details_flow_to_portal_report() {
+        let c = cluster();
+        let desired = json!({
+            "deployments": [deployment("d1", "qwen"), deployment("d2", "clef")]
+        });
+        let mut live = portal_model("d1", "qwen", "c1");
+        live["status"] = json!({
+            "replicas": [
+                {
+                    "index": 0,
+                    "startSeq": 2,
+                    "state": "loading",
+                    "ranks": [{
+                        "rank": 0,
+                        "node": "spark-1",
+                        "instanceId": "abc123456789",
+                        "state": "loading",
+                        "progress": {"done": 5, "total": 10},
+                        "step": "Loading weights",
+                        "detail": "Loading weights"
+                    }]
+                },
+                {
+                    "index": 1,
+                    "startSeq": 2,
+                    "state": "pending",
+                    "reason": "no_fit",
+                    "message": "spark-1: 32.5 GiB free (need 94.3 GiB)",
+                    "ranks": []
+                }
+            ]
+        });
+        let mut apply_errors = HashMap::new();
+        apply_errors.insert("d2".to_string(), "spec.workload invalid".to_string());
+        let report = replicas_report(&c, &[live], &desired, &apply_errors);
+        assert_eq!(report[0]["ranks"][0]["step"], "Loading weights");
+        assert_eq!(report[0]["ranks"][0]["detail"], "Loading weights");
+        assert_eq!(
+            report[1]["detail"],
+            "spark-1: 32.5 GiB free (need 94.3 GiB)"
+        );
+        let d2_reps: Vec<&Value> = report
+            .iter()
+            .filter(|r| r["deployment_id"] == "d2")
+            .collect();
+        assert_eq!(d2_reps.len(), 2);
+        assert_eq!(d2_reps[0]["state"], "failed");
+        assert_eq!(d2_reps[0]["reason"], "apply_failed");
+        assert_eq!(d2_reps[0]["detail"], "spec.workload invalid");
     }
 }

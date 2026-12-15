@@ -261,6 +261,7 @@ spec:
                 - speech
                 - detect
                 - live
+                - decide
                 type: string
             required:
             - recipe
@@ -356,6 +357,10 @@ spec:
                       default: []
                       items:
                         properties:
+                          detail:
+                            description: Human-readable container/init/loading status detail for operators and Portal UI.
+                            nullable: true
+                            type: string
                           instanceId:
                             description: 12 random chars from `[a-z0-9]`, kept until the replica is removed.
                             nullable: true
@@ -401,6 +406,10 @@ spec:
                             nullable: true
                             type: integer
                           state:
+                            nullable: true
+                            type: string
+                          step:
+                            description: Current loading step label reported by the engine (e.g. `loading weights`).
                             nullable: true
                             type: string
                         type: object
