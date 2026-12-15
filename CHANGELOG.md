@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.19](https://github.com/kindlingai/kindling-operator/compare/v0.3.18...v0.3.19) (2026-12-15)
+
+
+### Bug Fixes
+
+* **ci:** simplify operator canary release and promote workflows ([#56](https://github.com/kindlingai/kindling-operator/issues/56)) ([1c7e4ae](https://github.com/kindlingai/kindling-operator/commit/1c7e4ae849b925c7e709a3730d254566e3a6535b))
+
 ## [0.3.18](https://github.com/kindlingai/kindling-operator/compare/v0.3.17...v0.3.18) (2026-12-15)
 
 
