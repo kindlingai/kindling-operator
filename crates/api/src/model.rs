@@ -90,6 +90,8 @@ pub enum Workload {
     Detect,
     /// One single-rank process with the recipe's text model, a streaming ASR and optional speech.
     Live,
+    /// SystemOne structured decision model (`/v1/systemone`).
+    Decide,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -214,6 +216,12 @@ pub struct RankStatus {
     pub state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<Progress>,
+    /// Current loading step label reported by the engine (e.g. `loading weights`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    /// Human-readable container/init/loading status detail for operators and Portal UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

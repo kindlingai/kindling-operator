@@ -18,7 +18,10 @@ const MIN_TESSERAX: &str = "kindlingai.dev/min-tesserax";
 const REQUIRES_RDMA: &str = "kindlingai.dev/requires-rdma";
 const MODEL_LABEL: &str = "kindlingai.dev/model";
 const DEFAULT_FAILOVER_SECS: i64 = 120;
+/// Minimum age of a replica's placement before rebalancing may relocate it.
+const REBALANCE_COOLDOWN_SECS: i64 = 60;
 
+#[derive(Clone)]
 struct Node {
     name: String,
     class: String,
@@ -204,13 +207,17 @@ impl Req {
 
     /// Whether the node's hardware satisfies the portal's `match`, ignoring memory in use.
     fn hardware_ok(&self, n: &Node) -> bool {
+        self.hardware_mismatch(n).is_none()
+    }
+
+    fn hardware_mismatch(&self, n: &Node) -> Option<String> {
         let m = &self.matcher;
         let text = |k: &str| m[k].as_str().unwrap_or_default();
         if !text("backend").is_empty() && !text("backend").eq_ignore_ascii_case(&n.backend) {
-            return false;
+            return Some(format!("backend {} (need {})", n.backend, text("backend")));
         }
         if !n.device.contains(&text("device_match").to_lowercase()) {
-            return false;
+            return Some(format!("device mismatch (need {})", text("device_match")));
         }
         if !text("arch_match").is_empty() {
             let opts = glob::MatchOptions {
@@ -225,32 +232,38 @@ impl Req {
                 && glob::Pattern::new(canonical_cpu_arch(want))
                     .is_ok_and(|p| p.matches_with(canonical_cpu_arch(&n.host_arch), opts));
             if !matches_device && !matches_host {
-                return false;
+                return Some(format!("arch mismatch (need {want})"));
             }
         }
-        let Some(total) = n.total else { return false };
-        if m["min_memory_bytes"]
-            .as_u64()
-            .is_some_and(|min| total < min)
-            || m["max_memory_bytes"]
-                .as_u64()
-                .is_some_and(|max| total > max)
+        let Some(total) = n.total else {
+            return Some("memory unknown".into());
+        };
+        if let Some(min) = m["min_memory_bytes"].as_u64()
+            && total < min
         {
-            return false;
+            return Some(format!("{} total < {} min", fmt_gib(total), fmt_gib(min)));
+        }
+        if let Some(max) = m["max_memory_bytes"].as_u64()
+            && total > max
+        {
+            return Some(format!("{} total > {} max", fmt_gib(total), fmt_gib(max)));
         }
         // A positive minimum is not met by a node that reports no host memory.
-        if m["min_host_memory_bytes"]
-            .as_u64()
-            .is_some_and(|min| min > 0 && n.host.is_none_or(|host| host < min))
+        if let Some(min) = m["min_host_memory_bytes"].as_u64()
+            && min > 0
+            && n.host.is_none_or(|host| host < min)
         {
-            return false;
+            return Some(format!("host memory < {}", fmt_gib(min)));
         }
         if let (Some(min), Some(have)) = (&self.min_tesserax, &self.engine)
             && have < min
         {
-            return false;
+            return Some(format!("engine {have} < required {min}"));
         }
-        !self.rdma || n.rdma_net.is_some()
+        if self.rdma && n.rdma_net.is_none() {
+            return Some("no RDMA".into());
+        }
+        None
     }
 }
 
@@ -371,43 +384,74 @@ pub fn place(
                     && fits(req, &infos[i], t.index)
             })
             .collect();
-        match choose(req, &infos, eligible) {
+        match choose(req, &infos, eligible.clone()) {
             Some(chosen) => {
-                let mut ranks = vec![];
-                for (rank, &i) in chosen.iter().enumerate() {
-                    infos[i].alloc += req.budget;
-                    infos[i].fresh += req.budget;
-                    infos[i].pods.insert(req.pod_key(t.index, rank));
-                    hosts.insert((t.model, i));
-                    let mut r = json!({"rank": rank, "node": infos[i].name});
-                    if let Some(id) = t.prev_ids.get(rank).cloned().flatten() {
-                        r["instanceId"] = id.into();
-                    }
-                    ranks.push(r);
-                }
-                let o = object(entry);
-                for k in [
-                    "reason",
-                    "message",
-                    "endpoint",
-                    "peerPort",
-                    "retryAt",
-                    "healthySince",
-                ] {
-                    o.remove(k);
-                }
-                o.insert("attempts".into(), 0.into());
-                o.insert("state".into(), "pending".into());
-                o.insert("placedAt".into(), rfc3339(now).into());
-                o.insert("ranks".into(), Value::Array(ranks));
+                assign_replica(entry, req, &t, &chosen, &mut infos, &mut hosts, now);
             }
-            None => unplaced(entry),
+            None => {
+                if let Some(outcome) = try_rebalance(
+                    &t, req, &failed, &eligible, &reqs, models, &mut infos, &mut hosts, now,
+                ) {
+                    let entry = &mut models[t.model]["status"]["replicas"][t.pos];
+                    match outcome {
+                        RebalanceOutcome::Placed(chosen) => {
+                            assign_replica(entry, req, &t, &chosen, &mut infos, &mut hosts, now);
+                        }
+                        RebalanceOutcome::Waiting(msg) => {
+                            unplaced_with(entry, "rebalancing", Some(msg));
+                        }
+                    }
+                } else {
+                    let msg =
+                        explain_no_fit(req, t.model, t.index, &failed, &eligible, &infos, &hosts);
+                    let entry = &mut models[t.model]["status"]["replicas"][t.pos];
+                    unplaced_with(entry, "no_fit", Some(msg));
+                }
+            }
         }
     }
 
     for (n, info) in nodes.iter_mut().zip(&infos) {
         n["status"]["allocatedBytes"] = info.alloc.into();
     }
+}
+
+fn assign_replica(
+    entry: &mut Value,
+    req: &Req,
+    t: &Todo,
+    chosen: &[usize],
+    infos: &mut [Node],
+    hosts: &mut HashSet<(usize, usize)>,
+    now: i64,
+) {
+    let mut ranks = vec![];
+    for (rank, &i) in chosen.iter().enumerate() {
+        infos[i].alloc += req.budget;
+        infos[i].fresh += req.budget;
+        infos[i].pods.insert(req.pod_key(t.index, rank));
+        hosts.insert((t.model, i));
+        let mut r = json!({"rank": rank, "node": infos[i].name});
+        if let Some(id) = t.prev_ids.get(rank).cloned().flatten() {
+            r["instanceId"] = id.into();
+        }
+        ranks.push(r);
+    }
+    let o = object(entry);
+    for k in [
+        "reason",
+        "message",
+        "endpoint",
+        "peerPort",
+        "retryAt",
+        "healthySince",
+    ] {
+        o.remove(k);
+    }
+    o.insert("attempts".into(), 0.into());
+    o.insert("state".into(), "pending".into());
+    o.insert("placedAt".into(), rfc3339(now).into());
+    o.insert("ranks".into(), Value::Array(ranks));
 }
 
 /// Reconciles `status.replicas` of an Auto model with `spec.replicas`: creates missing entries,
@@ -468,13 +512,26 @@ fn sync_replicas(
 
 /// Marks a replica that has no node: `pending/no_fit`, except a replica that failed stays failed.
 fn unplaced(e: &mut Value) {
+    unplaced_with(e, "no_fit", None);
+}
+
+fn unplaced_with(e: &mut Value, reason: &str, message: Option<String>) {
     let o = object(e);
     if o.get("state").and_then(Value::as_str) != Some("failed") {
         o.insert("state".into(), "pending".into());
-        o.insert("reason".into(), "no_fit".into());
+        o.insert("reason".into(), reason.into());
+        match message {
+            Some(m) if !m.is_empty() => {
+                o.insert("message".into(), m.into());
+            }
+            _ => {
+                o.remove("message");
+            }
+        }
+    } else {
+        o.remove("message");
     }
     for k in [
-        "message",
         "endpoint",
         "peerPort",
         "retryAt",
@@ -578,6 +635,487 @@ fn choose(req: &Req, infos: &[Node], mut eligible: Vec<usize>) -> Option<Vec<usi
         )
     });
     Some(picked)
+}
+
+fn fmt_gib(bytes: u64) -> String {
+    let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if gib >= 10.0 {
+        format!("{gib:.1} GiB")
+    } else {
+        format!("{gib:.2} GiB")
+    }
+}
+
+fn parse_rfc3339(s: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(s).ok().map(|t| t.timestamp())
+}
+
+struct Victim {
+    model: usize,
+    pos: usize,
+    index: usize,
+    node: usize,
+    budget: u64,
+    failed: Vec<String>,
+}
+
+enum RebalanceOutcome {
+    Placed(Vec<usize>),
+    Waiting(String),
+}
+
+fn collect_victims(
+    target_model: usize,
+    target_budget: u64,
+    reqs: &HashMap<usize, Req>,
+    models: &[Value],
+    idx: &HashMap<String, usize>,
+    now: i64,
+) -> Vec<Victim> {
+    let mut victims = vec![];
+    for (&mi, vreq) in reqs {
+        // Strictly smaller single-rank Auto models only: guarantees rebalancing can never cycle.
+        if mi == target_model || vreq.ranks != 1 || vreq.budget >= target_budget {
+            continue;
+        }
+        for (pos, r) in array(&models[mi]["status"]["replicas"]).iter().enumerate() {
+            if r["state"].as_str() == Some("failed") {
+                continue;
+            }
+            if let Some(placed) = r["placedAt"].as_str().and_then(parse_rfc3339)
+                && now - placed < REBALANCE_COOLDOWN_SECS
+            {
+                continue;
+            }
+            let ranks = array(&r["ranks"]);
+            if ranks.len() != 1 {
+                continue;
+            }
+            let Some(node_name) = ranks[0]["node"].as_str() else {
+                continue;
+            };
+            let Some(&node_i) = idx.get(node_name) else {
+                continue;
+            };
+            let index = r["index"].as_u64().unwrap_or(pos as u64) as usize;
+            let failed = array(&r["failedNodes"])
+                .iter()
+                .filter_map(|n| n.as_str().map(String::from))
+                .collect();
+            victims.push(Victim {
+                model: mi,
+                pos,
+                index,
+                node: node_i,
+                budget: vreq.budget,
+                failed,
+            });
+        }
+    }
+    victims.sort_by(|a, b| {
+        a.budget
+            .cmp(&b.budget)
+            .then_with(|| reqs[&a.model].model.cmp(&reqs[&b.model].model))
+            .then(a.index.cmp(&b.index))
+    });
+    victims
+}
+
+fn fits_projected(req: &Req, n: &Node, replica: usize, freed_bytes: u64, freed_slots: i64) -> bool {
+    let (Some(total), Some(free)) = (n.total, n.free_now()) else {
+        return false;
+    };
+    let need = req.budget.saturating_add(n.headroom);
+    let alloc_after = n.alloc.saturating_sub(freed_bytes);
+    let free_after = free.saturating_add(freed_bytes).min(total);
+    if !n.usable
+        || !req.class_ok(&n.class)
+        || !req.hardware_ok(n)
+        || alloc_after.saturating_add(need) > total
+        || need > free_after
+    {
+        return false;
+    }
+    if n.resource.is_empty() {
+        return true;
+    }
+    let held = (0..req.ranks).any(|r| n.pods.contains(&req.pod_key(replica, r)));
+    let used = (n.base_used + n.pods.len() as i64 - freed_slots).max(0);
+    used + i64::from(!held) <= n.slots
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_rebalance(
+    t: &Todo,
+    req: &Req,
+    failed: &[String],
+    eligible: &[usize],
+    reqs: &HashMap<usize, Req>,
+    models: &mut [Value],
+    infos: &mut [Node],
+    hosts: &mut HashSet<(usize, usize)>,
+    now: i64,
+) -> Option<RebalanceOutcome> {
+    let idx: HashMap<String, usize> = infos
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.name.clone(), i))
+        .collect();
+    let victims = collect_victims(t.model, req.budget, reqs, models, &idx, now);
+    if victims.is_empty() {
+        return None;
+    }
+
+    // Group candidate nodes (already eligible OR physically capable of hosting `req`) by
+    // `(class, rdma_net)` for multi-rank models, or individually for single-rank models.
+    let mut candidates: Vec<usize> = (0..infos.len())
+        .filter(|&i| {
+            let n = &infos[i];
+            n.usable
+                && !failed.contains(&n.name)
+                && !hosts.contains(&(t.model, i))
+                && req.class_ok(&n.class)
+                && req.hardware_ok(n)
+                && n.total
+                    .is_some_and(|tot| req.budget.saturating_add(n.headroom) <= tot)
+                && n.free_now().is_some()
+        })
+        .collect();
+    if candidates.len() < req.ranks {
+        return None;
+    }
+
+    // For each candidate node, determine the minimal victim indices on that node needed for `req`
+    // to fit once those victims leave.
+    let eligible_set: HashSet<usize> = eligible.iter().copied().collect();
+    let mut needed_on: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &i in &candidates {
+        if eligible_set.contains(&i) {
+            needed_on.insert(i, vec![]);
+            continue;
+        }
+        let mut picked = vec![];
+        let mut freed_bytes = 0u64;
+        let mut freed_slots = 0i64;
+        for (vi, v) in victims.iter().enumerate() {
+            if v.node != i {
+                continue;
+            }
+            picked.push(vi);
+            freed_bytes = freed_bytes.saturating_add(v.budget);
+            freed_slots += 1;
+            if fits_projected(req, &infos[i], t.index, freed_bytes, freed_slots) {
+                needed_on.insert(i, picked);
+                break;
+            }
+        }
+    }
+    candidates.retain(|i| needed_on.contains_key(i));
+    if candidates.len() < req.ranks {
+        return None;
+    }
+
+    // Build candidate target sets: each single node for ranks==1, or the best `req.ranks` nodes
+    // (fewest moves first, then freest) within each `(class, rdma_net)` group for ranks>1.
+    let mut target_sets: Vec<(usize, Vec<usize>)> = vec![];
+    if req.ranks == 1 {
+        for i in candidates {
+            target_sets.push((needed_on[&i].len(), vec![i]));
+        }
+    } else {
+        let mut groups: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+        for i in candidates {
+            let net = infos[i]
+                .rdma_net
+                .as_deref()
+                .filter(|_| req.rdma)
+                .unwrap_or_default();
+            groups.entry((&infos[i].class, net)).or_default().push(i);
+        }
+        for mut group in groups.into_values() {
+            if group.len() < req.ranks {
+                continue;
+            }
+            group.sort_by(|&a, &b| {
+                needed_on[&a]
+                    .len()
+                    .cmp(&needed_on[&b].len())
+                    .then_with(|| infos[b].free_now().cmp(&infos[a].free_now()))
+                    .then_with(|| infos[a].name.cmp(&infos[b].name))
+            });
+            group.truncate(req.ranks);
+            let moves: usize = group.iter().map(|i| needed_on[i].len()).sum();
+            target_sets.push((moves, group));
+        }
+    }
+    target_sets.sort_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| {
+            let fa: u64 = a.1.iter().filter_map(|&i| infos[i].free_now()).sum();
+            let fb: u64 = b.1.iter().filter_map(|&i| infos[i].free_now()).sum();
+            fb.cmp(&fa)
+        })
+    });
+
+    struct RebalancePlan {
+        targets: Vec<usize>,
+        relocations: Vec<(usize, usize)>,
+    }
+
+    // Try each candidate target set and verify every evicted victim can be re-homed right now
+    // onto a node outside the target set.
+    let mut plan: Option<RebalancePlan> = None;
+    for (moves, targets) in target_sets {
+        if moves == 0 {
+            continue;
+        }
+        let target_set: HashSet<usize> = targets.iter().copied().collect();
+        let mut sim_infos = infos.to_vec();
+        let mut sim_hosts = hosts.clone();
+        let mut relocations: Vec<(usize, usize)> = vec![];
+        let mut ok = true;
+        for &src in &targets {
+            for &vi in &needed_on[&src] {
+                let v = &victims[vi];
+                let vreq = &reqs[&v.model];
+                let mut dests: Vec<usize> = (0..sim_infos.len())
+                    .filter(|&j| {
+                        !target_set.contains(&j)
+                            && j != src
+                            && !v.failed.contains(&sim_infos[j].name)
+                            && !sim_hosts.contains(&(v.model, j))
+                            && fits(vreq, &sim_infos[j], v.index)
+                    })
+                    .collect();
+                // Prefer smaller-total fitting nodes first (packs small models onto smaller GPUs),
+                // then most free memory.
+                dests.sort_by(|&a, &b| {
+                    sim_infos[a]
+                        .total
+                        .cmp(&sim_infos[b].total)
+                        .then_with(|| sim_infos[b].free_now().cmp(&sim_infos[a].free_now()))
+                        .then_with(|| sim_infos[a].name.cmp(&sim_infos[b].name))
+                });
+                let Some(&dest) = dests.first() else {
+                    ok = false;
+                    break;
+                };
+                sim_infos[src].alloc = sim_infos[src].alloc.saturating_sub(v.budget);
+                sim_infos[src].pods.remove(&vreq.pod_key(v.index, 0));
+                sim_hosts.remove(&(v.model, src));
+
+                sim_infos[dest].alloc += v.budget;
+                sim_infos[dest].fresh += v.budget;
+                sim_infos[dest].pods.insert(vreq.pod_key(v.index, 0));
+                sim_hosts.insert((v.model, dest));
+                relocations.push((vi, dest));
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok && !relocations.is_empty() {
+            plan = Some(RebalancePlan {
+                targets,
+                relocations,
+            });
+            break;
+        }
+    }
+
+    let RebalancePlan {
+        mut targets,
+        relocations,
+    } = plan?;
+    // Apply victim relocations to models, infos, and hosts.
+    let mut notes = vec![];
+    for (vi, dest) in relocations {
+        let v = &victims[vi];
+        let vreq = &reqs[&v.model];
+        let src = v.node;
+        let src_name = infos[src].name.clone();
+        let dest_name = infos[dest].name.clone();
+        let entry = &mut models[v.model]["status"]["replicas"][v.pos];
+        let prev_id = entry["ranks"][0]["instanceId"].as_str().map(String::from);
+        let mut r = json!({"rank": 0, "node": dest_name});
+        if let Some(id) = prev_id {
+            r["instanceId"] = id.into();
+        }
+        let o = object(entry);
+        for k in [
+            "reason",
+            "message",
+            "endpoint",
+            "peerPort",
+            "retryAt",
+            "healthySince",
+        ] {
+            o.remove(k);
+        }
+        o.insert("attempts".into(), 0.into());
+        o.insert("state".into(), "pending".into());
+        o.insert("placedAt".into(), rfc3339(now).into());
+        o.insert("ranks".into(), json!([r]));
+
+        infos[src].alloc = infos[src].alloc.saturating_sub(v.budget);
+        infos[src].pods.remove(&vreq.pod_key(v.index, 0));
+        hosts.remove(&(v.model, src));
+
+        infos[dest].alloc += v.budget;
+        infos[dest].fresh += v.budget;
+        infos[dest].pods.insert(vreq.pod_key(v.index, 0));
+        hosts.insert((v.model, dest));
+
+        notes.push(format!("{} ({src_name} -> {dest_name})", vreq.model));
+    }
+
+    // Order multi-rank targets consistently (head first by IP address, same as `choose`).
+    if targets.len() > 1 {
+        targets.sort_by_key(|&i| {
+            let a = &infos[i].address;
+            (
+                a.parse::<std::net::Ipv4Addr>()
+                    .map_or(u64::MAX, |ip| u64::from(u32::from(ip))),
+                a.clone(),
+            )
+        });
+    }
+
+    // If live free memory already suffices on every target node (e.g. blocked only by alloc/slot),
+    // place the replica now; otherwise wait for evicted pods to exit and release live VRAM.
+    if targets.iter().all(|&i| fits(req, &infos[i], t.index)) {
+        Some(RebalanceOutcome::Placed(targets))
+    } else {
+        let mut msg = format!("Rebalancing: moving {} to free space", notes.join(", "));
+        if msg.len() > 260 {
+            msg.truncate(257);
+            msg.push_str("...");
+        }
+        Some(RebalanceOutcome::Waiting(msg))
+    }
+}
+
+fn explain_no_fit(
+    req: &Req,
+    model_idx: usize,
+    replica: usize,
+    failed: &[String],
+    eligible: &[usize],
+    infos: &[Node],
+    hosts: &HashSet<(usize, usize)>,
+) -> String {
+    if infos.is_empty() {
+        return "No joined nodes in cluster".into();
+    }
+    if let Some(cls) = req.node_class.as_deref()
+        && !infos.iter().any(|n| n.class == cls)
+    {
+        return format!("No joined nodes in class `{cls}`");
+    }
+
+    let mut matched: Vec<(u64, String)> = vec![];
+    let mut hw_reasons: Vec<String> = vec![];
+    for (i, n) in infos.iter().enumerate() {
+        if !req.class_ok(&n.class) {
+            continue;
+        }
+        if let Some(hw) = req.hardware_mismatch(n) {
+            hw_reasons.push(format!("{}: {hw}", n.name));
+            continue;
+        }
+        if eligible.contains(&i) {
+            continue;
+        }
+        if !n.usable {
+            matched.push((0, format!("{}: not ready/reserved", n.name)));
+            continue;
+        }
+        if failed.contains(&n.name) {
+            matched.push((0, format!("{}: previous start failed", n.name)));
+            continue;
+        }
+        if hosts.contains(&(model_idx, i)) {
+            matched.push((0, format!("{}: already hosts a replica", n.name)));
+            continue;
+        }
+        let (Some(total), Some(free)) = (n.total, n.free_now()) else {
+            matched.push((0, format!("{}: waiting for memory report", n.name)));
+            continue;
+        };
+        let need = req.budget.saturating_add(n.headroom);
+        let unalloc = total.saturating_sub(n.alloc);
+        let avail = free.min(unalloc);
+        if avail < need {
+            matched.push((
+                avail,
+                format!(
+                    "{}: {} free (need {})",
+                    n.name,
+                    fmt_gib(avail),
+                    fmt_gib(need)
+                ),
+            ));
+            continue;
+        }
+        if !n.resource.is_empty() {
+            let held = (0..req.ranks).any(|r| n.pods.contains(&req.pod_key(replica, r)));
+            let used = n.base_used + n.pods.len() as i64;
+            if used + i64::from(!held) > n.slots {
+                matched.push((
+                    avail,
+                    format!("{}: GPU slots full ({used}/{})", n.name, n.slots),
+                ));
+                continue;
+            }
+        }
+        matched.push((avail, format!("{}: ineligible", n.name)));
+    }
+
+    let mut msg = if req.ranks > 1 && !eligible.is_empty() {
+        let ready_names: Vec<&str> = eligible.iter().map(|&i| infos[i].name.as_str()).collect();
+        let group_label = if req.rdma { "RDMA group" } else { "node class" };
+        matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let rest: Vec<&str> = matched.iter().take(2).map(|(_, s)| s.as_str()).collect();
+        if rest.is_empty() {
+            format!(
+                "Need {} nodes in one {group_label} (only {} fit: {})",
+                req.ranks,
+                ready_names.len(),
+                ready_names.join(", ")
+            )
+        } else {
+            format!(
+                "Need {} nodes in one {group_label} ({} fit; {})",
+                req.ranks,
+                ready_names.len(),
+                rest.join("; ")
+            )
+        }
+    } else if !matched.is_empty() {
+        matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let top: Vec<&str> = matched.iter().take(3).map(|(_, s)| s.as_str()).collect();
+        let more = matched.len().saturating_sub(top.len());
+        if more > 0 {
+            format!("{} (+{more} more)", top.join("; "))
+        } else {
+            top.join("; ")
+        }
+    } else if !hw_reasons.is_empty() {
+        let top: Vec<&str> = hw_reasons.iter().take(2).map(String::as_str).collect();
+        let more = hw_reasons.len().saturating_sub(top.len());
+        if more > 0 {
+            format!("No matching nodes: {} (+{more} more)", top.join("; "))
+        } else {
+            format!("No matching nodes: {}", top.join("; "))
+        }
+    } else {
+        "No eligible nodes fit this replica".into()
+    };
+
+    if msg.len() > 260 {
+        msg.truncate(257);
+        msg.push_str("...");
+    }
+    msg
 }
 
 fn object(v: &mut Value) -> &mut Map<String, Value> {
@@ -1278,6 +1816,139 @@ mod tests {
             node_of(&models[3], 0, 0),
             None,
             "GPU nodes must not fall back to host ISA arch"
+        );
+        assert!(
+            models[3]["status"]["replicas"][0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("arch mismatch"),
+            "expected hardware mismatch detail, got {:?}",
+            models[3]["status"]["replicas"][0]["message"]
+        );
+    }
+
+    #[test]
+    fn rebalance_moves_smaller_model_to_free_space_for_larger_model() {
+        let cluster = cluster();
+        // Two 100 GiB nodes (default headroom 10 GiB):
+        // - a has small (20 GiB) running with 75 GiB live free
+        // - b has small2 (30 GiB) running with 65 GiB live free
+        // Now big (80 GiB, needs 90 GiB) arrives: neither a nor b has 90 GiB free,
+        // but moving small (20 GiB) from a -> b (b has 65 >= 30) frees a for big!
+        let mut a = node("a", 100, "10.0.0.1");
+        a["status"]["live"]["deviceFreeBytes"] = json!(75 * GIB);
+        let mut b = node("b", 100, "10.0.0.2");
+        b["status"]["live"]["deviceFreeBytes"] = json!(65 * GIB);
+        let mut nodes = vec![a, b];
+
+        let mut small = model("small", 20, 1);
+        small["status"]["replicas"] = json!([{
+            "index": 0, "state": "running", "placedAt": rfc3339(NOW - 300),
+            "ranks": [{"rank": 0, "node": "a", "instanceId": "small0000001"}]
+        }]);
+        let mut small2 = model("small2", 30, 1);
+        small2["status"]["replicas"] = json!([{
+            "index": 0, "state": "running", "placedAt": rfc3339(NOW - 300),
+            "ranks": [{"rank": 0, "node": "b", "instanceId": "small0000002"}]
+        }]);
+        let big = model("big", 80, 1);
+        let mut models = vec![small, small2, big];
+
+        // Pass 1: small relocates a -> b (preserving instanceId), big waits in `rebalancing`
+        // until a's live VRAM actually frees up.
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("b"));
+        assert_eq!(
+            models[0]["status"]["replicas"][0]["ranks"][0]["instanceId"],
+            "small0000001"
+        );
+        assert_eq!(models[2]["status"]["replicas"][0]["state"], "pending");
+        assert_eq!(models[2]["status"]["replicas"][0]["reason"], "rebalancing");
+        assert!(
+            models[2]["status"]["replicas"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("small (a -> b)")
+        );
+
+        // Pass 2: small's old pod exits on a, freeing 95 GiB live VRAM -> big lands on a!
+        nodes[0]["status"]["live"]["deviceFreeBytes"] = json!(95 * GIB);
+        nodes[1]["status"]["live"]["deviceFreeBytes"] = json!(45 * GIB);
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW + 10);
+        assert_eq!(node_of(&models[2], 0, 0).as_deref(), Some("a"));
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn rebalance_respects_cooldown_and_never_cycles_same_size() {
+        let cluster = cluster();
+        let mut a = node("a", 100, "10.0.0.1");
+        a["status"]["live"]["deviceFreeBytes"] = json!(75 * GIB);
+        let mut b = node("b", 100, "10.0.0.2");
+        b["status"]["live"]["deviceFreeBytes"] = json!(65 * GIB);
+        let mut nodes = vec![a, b];
+
+        // Placed only 10s ago -> inside cooldown, must NOT move yet.
+        let mut fresh_small = model("small", 20, 1);
+        fresh_small["status"]["replicas"] = json!([{
+            "index": 0, "state": "running", "placedAt": rfc3339(NOW - 10),
+            "ranks": [{"rank": 0, "node": "a", "instanceId": "small0000001"}]
+        }]);
+        let big = model("big", 80, 1);
+        let mut models = vec![fresh_small, big];
+
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("a"));
+        assert_eq!(node_of(&models[1], 0, 0), None);
+        assert_eq!(models[1]["status"]["replicas"][0]["reason"], "no_fit");
+        assert!(
+            models[1]["status"]["replicas"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("free (need")
+        );
+    }
+
+    #[test]
+    fn node_class_reassignment_moves_to_new_class_and_explains_shortfall() {
+        let cluster = json!({"spec": {
+            "nodeClasses": [
+                {"name": "spark", "gpu": {"access": "Runtime"}},
+                {"name": "rtx2080", "gpu": {"access": "Runtime"}}
+            ]
+        }});
+        let mut spark = node("spark-0", 120, "10.0.0.1");
+        spark["status"]["nodeClass"] = json!("spark");
+        let mut rtx = node("rtx-0", 7, "10.0.0.2");
+        rtx["status"]["nodeClass"] = json!("rtx2080");
+        rtx["status"]["inventory"]["deviceMemoryBytes"] = json!(8 * GIB);
+        let mut nodes = vec![spark, rtx];
+
+        // Small model reassigned to rtx2080 moves off spark-0 onto rtx-0.
+        let mut yolo = model("yolo26", 1, 1);
+        yolo["spec"]["placement"]["nodeClass"] = json!("rtx2080");
+        yolo["status"]["replicas"] = json!([{
+            "index": 0, "state": "running", "placedAt": rfc3339(NOW - 300),
+            "ranks": [{"rank": 0, "node": "spark-0", "instanceId": "yolo00000001"}]
+        }]);
+        // Larger model reassigned to rtx2080 unplaces from spark-0 and explains memory shortfall.
+        let mut tts = model("qwen3-tts", 8, 1);
+        tts["spec"]["placement"]["nodeClass"] = json!("rtx2080");
+        tts["status"]["replicas"] = json!([{
+            "index": 0, "state": "running", "placedAt": rfc3339(NOW - 300),
+            "ranks": [{"rank": 0, "node": "spark-0", "instanceId": "qwen00000001"}]
+        }]);
+        let mut models = vec![yolo, tts];
+
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("rtx-0"));
+        assert_eq!(node_of(&models[1], 0, 0), None);
+        assert_eq!(models[1]["status"]["replicas"][0]["reason"], "no_fit");
+        assert!(
+            models[1]["status"]["replicas"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("rtx-0:")
         );
     }
 }

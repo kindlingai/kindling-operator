@@ -30,7 +30,7 @@ const CRASH_RESTARTS: i64 = 6;
 const CRASH_WINDOW_SECS: i64 = 600;
 /// Allow this long for a newly created rank to appear for the first time.
 const SETTLE_SECS: i64 = 15;
-const WORKLOADS: [&str; 8] = [
+const WORKLOADS: [&str; 9] = [
     "llm",
     "embed",
     "image",
@@ -39,6 +39,7 @@ const WORKLOADS: [&str; 8] = [
     "speech",
     "detect",
     "live",
+    "decide",
 ];
 /// First engine release with `--task live`.
 const LIVE_MIN_ENGINE: semver::Version = semver::Version::new(0, 8, 0);
@@ -373,7 +374,7 @@ struct Progress(u64, u64);
 
 enum Health {
     Ok,
-    Loading(Option<Progress>),
+    Loading(Option<Progress>, Option<String>),
     Down,
 }
 
@@ -417,17 +418,184 @@ fn crashed(p: &Value, now: i64) -> bool {
     restarts >= CRASH_RESTARTS && last.is_some_and(|t| now - t < CRASH_WINDOW_SECS)
 }
 
-fn parse_progress(body: &Value) -> Option<Progress> {
-    let steps: Vec<&Value> = array(&body["progress"])
+fn parse_progress(body: &Value) -> (Option<Progress>, Option<String>) {
+    let all = array(&body["progress"]);
+    let steps: Vec<&Value> = all
         .iter()
         .filter(|st| st["unit"] == "bytes" && st["parent"].is_null())
         .collect();
-    (!steps.is_empty()).then(|| {
+    let progress = (!steps.is_empty()).then(|| {
         Progress(
             steps.iter().filter_map(|st| st["done"].as_u64()).sum(),
             steps.iter().filter_map(|st| st["total"].as_u64()).sum(),
         )
-    })
+    });
+    // Prefer the active unfinished top-level step label/name; fall back to the last step or top-level status string.
+    fn step_label(st: &Value) -> Option<&str> {
+        st["label"]
+            .as_str()
+            .or_else(|| st["name"].as_str())
+            .or_else(|| st["step"].as_str())
+            .filter(|s| !s.is_empty())
+    }
+    let step = all
+        .iter()
+        .find(|st| {
+            st["parent"].is_null()
+                && step_label(st).is_some()
+                && st["total"]
+                    .as_u64()
+                    .is_none_or(|tot| tot == 0 || st["done"].as_u64().unwrap_or(0) < tot)
+        })
+        .and_then(step_label)
+        .or_else(|| all.iter().rev().find_map(step_label))
+        .or_else(|| {
+            body["phase"]
+                .as_str()
+                .or_else(|| body["stage"].as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .map(|s| truncate_text(s, 80));
+    (progress, step)
+}
+
+fn truncate_text(s: &str, max: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(max.saturating_sub(3)).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+/// Concise human-readable status of a non-running rank pod from its Kubernetes container/init statuses.
+fn pod_detail(p: &Value, state: &str, step: Option<&str>) -> Option<String> {
+    if state == "running" {
+        return None;
+    }
+    // 1. Init containers (wait-model, compact-memory, image pulls).
+    for ic in array(&p["status"]["initContainerStatuses"]) {
+        let cname = ic["name"].as_str().unwrap_or("init");
+        if let Some(w) = ic.pointer("/state/waiting").filter(|v| v.is_object()) {
+            let reason = w["reason"].as_str().unwrap_or("Waiting");
+            let detail = match reason {
+                "ImagePullBackOff" | "ErrImagePull" => {
+                    let msg = w["message"].as_str().unwrap_or_default();
+                    if msg.is_empty() {
+                        format!("Init {cname}: {reason}")
+                    } else {
+                        format!("Init {cname}: {reason}: {msg}")
+                    }
+                }
+                "PodInitializing" | "ContainerCreating" => {
+                    format!("Starting init container ({cname})")
+                }
+                _ => format!("Init {cname}: {reason}"),
+            };
+            return Some(truncate_text(&detail, 200));
+        }
+        if ic.pointer("/state/running").is_some_and(Value::is_object) {
+            let detail = match cname {
+                "wait-model" => "Waiting for model weights (model-loader)".to_string(),
+                "compact-memory" => "Compacting host memory".to_string(),
+                _ => format!("Running init container ({cname})"),
+            };
+            return Some(detail);
+        }
+        if let Some(t) = ic.pointer("/state/terminated").filter(|v| v.is_object())
+            && t["exitCode"].as_i64().unwrap_or(0) != 0
+        {
+            let code = t["exitCode"].as_i64().unwrap_or(1);
+            let reason = t["reason"].as_str().unwrap_or("Error");
+            return Some(format!("Init {cname} failed ({reason}, exit {code})"));
+        }
+    }
+
+    // 2. Main engine container.
+    if let Some(c) = p.pointer("/status/containerStatuses/0") {
+        let restarts = c["restartCount"].as_i64().unwrap_or(0);
+        if let Some(w) = c.pointer("/state/waiting").filter(|v| v.is_object()) {
+            let reason = w["reason"].as_str().unwrap_or("Waiting");
+            let detail = match reason {
+                "CrashLoopBackOff" => {
+                    let last_reason = c
+                        .pointer("/lastState/terminated/reason")
+                        .and_then(Value::as_str);
+                    let last_code = c
+                        .pointer("/lastState/terminated/exitCode")
+                        .and_then(Value::as_i64);
+                    match (last_reason, last_code) {
+                        (Some(r), Some(code)) if !r.is_empty() && r != "Error" => {
+                            format!(
+                                "CrashLoopBackOff (restart {restarts}/{CRASH_RESTARTS}: {r}, exit {code})"
+                            )
+                        }
+                        (_, Some(code)) => {
+                            format!(
+                                "CrashLoopBackOff (restart {restarts}/{CRASH_RESTARTS}: exit {code})"
+                            )
+                        }
+                        _ => format!("CrashLoopBackOff (restart {restarts}/{CRASH_RESTARTS})"),
+                    }
+                }
+                "ImagePullBackOff" | "ErrImagePull" => {
+                    let msg = w["message"].as_str().unwrap_or_default();
+                    if msg.is_empty() {
+                        format!("Image pull failed ({reason})")
+                    } else {
+                        format!("Image pull failed ({reason}): {msg}")
+                    }
+                }
+                "ContainerCreating" => "Pulling image / creating container".to_string(),
+                "PodInitializing" => "Initializing pod".to_string(),
+                _ => {
+                    let msg = w["message"].as_str().unwrap_or_default();
+                    if msg.is_empty() {
+                        reason.to_string()
+                    } else {
+                        format!("{reason}: {msg}")
+                    }
+                }
+            };
+            return Some(truncate_text(&detail, 200));
+        }
+        if c.pointer("/state/running").is_some_and(Value::is_object) {
+            if state == "loading" {
+                return step.map(|s| truncate_text(s, 120));
+            }
+            if state == "fetching" {
+                return Some(if restarts > 0 {
+                    format!("Starting engine (restart {restarts}, waiting for /health)")
+                } else {
+                    "Starting engine (waiting for /health)".to_string()
+                });
+            }
+        }
+        if let Some(t) = c.pointer("/state/terminated").filter(|v| v.is_object()) {
+            let code = t["exitCode"].as_i64().unwrap_or(0);
+            let reason = t["reason"].as_str().unwrap_or("Terminated");
+            return Some(format!("Container terminated ({reason}, exit {code})"));
+        }
+    }
+
+    // 3. Unscheduled / pending pod conditions.
+    if let Some(cond) = array(&p["status"]["conditions"])
+        .iter()
+        .find(|c| c["type"] == "PodScheduled" && c["status"] == "False")
+    {
+        let msg = cond["message"]
+            .as_str()
+            .or_else(|| cond["reason"].as_str())
+            .unwrap_or("Unschedulable");
+        return Some(truncate_text(&format!("Scheduling: {msg}"), 200));
+    }
+
+    if phase(p) == "Pending" {
+        return Some("Pod pending".to_string());
+    }
+    step.map(|s| truncate_text(s, 120))
 }
 
 /// Probes the head pods that need it: `/health` while starting, the model card once running.
@@ -494,13 +662,16 @@ async fn observe(ctx: &Context, model: &Value, pods: &[Value]) -> HashMap<String
                 } else {
                     let health = match get("/health").send().await {
                         Ok(r) if r.status() == 200 => Health::Ok,
-                        Ok(r) if r.status() == 503 => Health::Loading(
-                            r.json::<Value>()
+                        Ok(r) if r.status() == 503 => {
+                            let (pr, step) = r
+                                .json::<Value>()
                                 .await
                                 .ok()
                                 .as_ref()
-                                .and_then(parse_progress),
-                        ),
+                                .map(parse_progress)
+                                .unwrap_or((None, None));
+                            Health::Loading(pr, step)
+                        }
                         _ => Health::Down,
                     };
                     Obs { health, card: None }
@@ -544,6 +715,7 @@ struct Verdict {
     message: Option<String>,
     endpoint: Option<String>,
     progress: Option<Progress>,
+    step: Option<String>,
     /// Pins a loader has not listed yet (`Run::gaps`); becomes the replica's `catalogWait`.
     waiting: Vec<Value>,
 }
@@ -555,6 +727,7 @@ fn verdict(state: &'static str) -> Verdict {
         message: None,
         endpoint: None,
         progress: None,
+        step: None,
         waiting: vec![],
     }
 }
@@ -962,6 +1135,27 @@ fn replica(
             }
             _ => del(rv, &["progress"]),
         }
+        match (v.step.as_deref(), k, state) {
+            (Some(step), 0, "loading" | "fetching") => put(rv, "step", json!(step)),
+            _ => del(rv, &["step"]),
+        }
+        let rank_detail = if let Some(p) = pod {
+            pod_detail(p, state, if k == 0 { v.step.as_deref() } else { None })
+        } else if v.reason == Some(WAITING) {
+            v.waiting
+                .iter()
+                .find(|g| g["node"] == rv["node"])
+                .and_then(|g| g["message"].as_str())
+                .map(|m| truncate_text(m, 200))
+        } else if state != "running" {
+            v.message.as_deref().map(|m| truncate_text(m, 200))
+        } else {
+            None
+        };
+        match rank_detail {
+            Some(d) if !d.is_empty() => put(rv, "detail", json!(d)),
+            _ => del(rv, &["detail"]),
+        }
         if k == 0 {
             match (
                 v.state,
@@ -1025,8 +1219,9 @@ fn head_verdict(p: &Value, obs: &HashMap<String, Obs>) -> Verdict {
             endpoint,
             ..verdict("running")
         },
-        Some(Health::Loading(pr)) => Verdict {
+        Some(Health::Loading(pr, step)) => Verdict {
             progress: pr.as_ref().map(|Progress(a, b)| Progress(*a, *b)),
+            step: step.clone(),
             ..verdict("loading")
         },
         _ => verdict("fetching"),
@@ -2004,7 +2199,7 @@ mod tests {
         let obs = HashMap::from([(
             "demo-0-0".into(),
             Obs {
-                health: Health::Loading(Some(Progress(5, 10))),
+                health: Health::Loading(Some(Progress(5, 10)), Some("Loading weights".into())),
                 card: None,
             },
         )]);
@@ -2633,5 +2828,54 @@ mod tests {
             .expect("detect workload with weights.file must validate");
         assert_eq!(validated.repos, vec!["Ultralytics/YOLO26"]);
         assert_eq!(validated.served_model_name.as_deref(), Some("yolo26m"));
+    }
+
+    #[test]
+    fn decide_workload_validates_and_pod_detail_surfaces_container_phases() {
+        let recipe = "name = \"clef-2\"\n[weights]\nhf = \"kindlingai/clef-2@070ac3c51435984d992ba92eb3f234daf4e4500d\"\n[serve]\ntask = \"decide\"\n";
+        let m = json!({
+            "metadata": {"name": "clef-2"},
+            "spec": {
+                "recipe": {"toml": recipe},
+                "workload": "decide",
+                "placement": {"mode": "Manual", "nodes": [["a"]]}
+            }
+        });
+        validate(&m, &cluster(), &nodes(), &Value::Null).expect("decide workload must validate");
+
+        let wait_init = json!({
+            "status": {
+                "phase": "Pending",
+                "initContainerStatuses": [{"name": "wait-model", "state": {"running": {}}}]
+            }
+        });
+        assert_eq!(
+            pod_detail(&wait_init, "fetching", None).as_deref(),
+            Some("Waiting for model weights (model-loader)")
+        );
+
+        let crash = json!({
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{
+                    "restartCount": 2,
+                    "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                    "lastState": {"terminated": {"reason": "OOMKilled", "exitCode": 137}}
+                }]
+            }
+        });
+        assert_eq!(
+            pod_detail(&crash, "fetching", None).as_deref(),
+            Some("CrashLoopBackOff (restart 2/6: OOMKilled, exit 137)")
+        );
+
+        let health_body = json!({
+            "progress": [
+                {"name": "weights", "label": "Loading weights", "unit": "bytes", "done": 4, "total": 10, "parent": null}
+            ]
+        });
+        let (pr, step) = parse_progress(&health_body);
+        assert_eq!(pr.map(|Progress(a, b)| (a, b)), Some((4, 10)));
+        assert_eq!(step.as_deref(), Some("Loading weights"));
     }
 }
