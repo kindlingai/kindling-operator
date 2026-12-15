@@ -1,5 +1,7 @@
 """Run with: python3 -m unittest discover -s .github/scripts"""
 import copy
+import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -216,6 +218,7 @@ class Images(unittest.TestCase):
             return existing if not calls else created
 
         with tempfile.TemporaryDirectory() as d, mock.patch.object(re_, "image_facts", facts_), \
+                mock.patch("sys.stderr", new_callable=io.StringIO), \
                 mock.patch.object(re_, "run", lambda *a: calls.append(a)):
             args = ["image-tag", "--name", "n", "--repository", "r", "--version", "1.2.3", "--out", f"{d}/o.json",
                     "--expect", f"linux/amd64={B}", "--expect", f"linux/arm64={C}"]
@@ -248,6 +251,9 @@ class PlanCommand(unittest.TestCase):
         if facts_edit:
             facts_edit(f)
         with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, GITHUB_STEP_SUMMARY=f"{d}/summary.md"), \
+                mock.patch("sys.stdout", new_callable=io.StringIO), \
+                mock.patch("sys.stderr", new_callable=io.StringIO), \
                 mock.patch.object(re_, "fetch_candidate", lambda *a: (ev, {"id": 99, "assets": []}, "1" * 64)), \
                 mock.patch.object(re_, "gather_facts", lambda *a: f), \
                 mock.patch.object(re_, "lookup_dependency", self.dep(dep_prerelease)), \
@@ -256,6 +262,10 @@ class PlanCommand(unittest.TestCase):
                 mock.patch.object(re_, "run", lambda *a: b"abc1234 fix: thing\n"):
             code = re_.main(["plan", "--repo", "kindlingai/kindling-operator", "--version", "0.3.15",
                              "--expected-previous", "0.3.14", "--dir", d, "--root", "."])
+            if code == 0:
+                summary = Path(d, "summary.md").read_text()
+                self.assertEqual(summary.count("## Promote kindling-operator 0.3.14 -> 0.3.15"), 1)
+                self.assertIn("abc1234 fix: thing", summary)
             plan = Path(d, "plan.json")
             return code, plan.read_text() if plan.exists() else None
 
