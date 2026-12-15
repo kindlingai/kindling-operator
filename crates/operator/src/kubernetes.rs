@@ -113,6 +113,27 @@ impl Context {
             .map(serde_json::to_value)
             .transpose()?)
     }
+    /// Last non-empty log line from `container` in `pod` (bounded to 5 lines / 2 KiB / 2 s).
+    /// Best-effort: returns `None` on RBAC, missing container, or transient API errors.
+    pub async fn pod_log_tail(&self, pod: &str, container: &str) -> Option<String> {
+        let api: Api<k8s_openapi::api::core::v1::Pod> =
+            Api::namespaced(self.client.clone(), &self.ns);
+        let params = kube::api::LogParams {
+            container: Some(container.to_string()),
+            tail_lines: Some(5),
+            limit_bytes: Some(2048),
+            ..Default::default()
+        };
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(2), api.logs(pod, &params))
+            .await
+            .ok()?
+            .ok()?;
+        raw.lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(str::to_owned)
+    }
     pub async fn apply(&self, owner: &Value, mut obj: Value) -> Result<()> {
         let kind = obj["kind"].as_str().context("missing kind")?.to_owned();
         let api = self.api(&kind);

@@ -371,6 +371,8 @@ struct Obs {
     health: Health,
     /// `(load_seconds, bytes)` from `GET /v1/models`.
     card: Option<(Option<f64>, u64)>,
+    /// Last non-empty engine container log line when `/health` is not reachable yet.
+    tail: Option<String>,
 }
 
 fn phase(p: &Value) -> &str {
@@ -460,7 +462,7 @@ fn truncate_text(s: &str, max: usize) -> String {
 }
 
 /// Concise human-readable status of a non-running rank pod from its Kubernetes container/init statuses.
-fn pod_detail(p: &Value, state: &str, step: Option<&str>) -> Option<String> {
+fn pod_detail(p: &Value, state: &str, step: Option<&str>, tail: Option<&str>) -> Option<String> {
     if state == "running" {
         return None;
     }
@@ -555,6 +557,9 @@ fn pod_detail(p: &Value, state: &str, step: Option<&str>) -> Option<String> {
                 return step.map(|s| truncate_text(s, 120));
             }
             if state == "fetching" {
+                if let Some(line) = tail.filter(|l| !l.trim().is_empty()) {
+                    return Some(truncate_text(line, 180));
+                }
                 return Some(if restarts > 0 {
                     format!("Starting engine (restart {restarts}, waiting for /health)")
                 } else {
@@ -647,6 +652,7 @@ async fn observe(ctx: &Context, model: &Value, pods: &[Value]) -> HashMap<String
                     Obs {
                         health: Health::Ok,
                         card,
+                        tail: None,
                     }
                 } else {
                     let health = match get("/health").send().await {
@@ -663,7 +669,16 @@ async fn observe(ctx: &Context, model: &Value, pods: &[Value]) -> HashMap<String
                         }
                         _ => Health::Down,
                     };
-                    Obs { health, card: None }
+                    let tail = if matches!(health, Health::Down) {
+                        ctx.pod_log_tail(name(p), "tessera").await
+                    } else {
+                        None
+                    };
+                    Obs {
+                        health,
+                        card: None,
+                        tail,
+                    }
                 };
                 Some((name(p).to_string(), obs))
             }
@@ -1129,7 +1144,13 @@ fn replica(
             _ => del(rv, &["step"]),
         }
         let rank_detail = if let Some(p) = pod {
-            pod_detail(p, state, if k == 0 { v.step.as_deref() } else { None })
+            let tail = obs.get(name(p)).and_then(|o| o.tail.as_deref());
+            pod_detail(
+                p,
+                state,
+                if k == 0 { v.step.as_deref() } else { None },
+                tail,
+            )
         } else if v.reason == Some(WAITING) {
             v.waiting
                 .iter()
@@ -2190,6 +2211,7 @@ mod tests {
             Obs {
                 health: Health::Loading(Some(Progress(5, 10)), Some("Loading weights".into())),
                 card: None,
+                tail: None,
             },
         )]);
         let rep = &adv(&r, &[loading], &obs).replicas[0];
@@ -2853,7 +2875,7 @@ mod tests {
             }
         });
         assert_eq!(
-            pod_detail(&wait_init, "fetching", None).as_deref(),
+            pod_detail(&wait_init, "fetching", None, None).as_deref(),
             Some("Waiting for model weights (model-loader)")
         );
 
@@ -2868,8 +2890,25 @@ mod tests {
             }
         });
         assert_eq!(
-            pod_detail(&crash, "fetching", None).as_deref(),
+            pod_detail(&crash, "fetching", None, None).as_deref(),
             Some("CrashLoopBackOff (restart 2/6: OOMKilled, exit 137)")
+        );
+
+        let running_no_health = json!({
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{"restartCount": 0, "state": {"running": {}}}]
+            }
+        });
+        assert_eq!(
+            pod_detail(
+                &running_no_health,
+                "fetching",
+                None,
+                Some("model-loader kindlingai--clef-2-exlr8: the recipe's weights")
+            )
+            .as_deref(),
+            Some("model-loader kindlingai--clef-2-exlr8: the recipe's weights")
         );
 
         let health_body = json!({
