@@ -17,6 +17,8 @@ env:
 
 jobs:
   rust:
+    needs: plan
+    if: needs.plan.outputs.scope == 'full'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
     steps:
@@ -27,9 +29,6 @@ jobs:
 
       - name: no path dependencies outside the repository
         run: "! grep -nE 'path *= *\"\\.\\./' Cargo.toml crates/*/Cargo.toml"
-
-      - name: versions agree
-        run: .github/scripts/check-versions.sh
 
       - name: fmt
         run: cargo fmt --all --check
@@ -43,14 +42,28 @@ jobs:
       - name: CRDs match the committed chart templates
         run: cargo run --locked -q -p kindling-api --bin crdgen -- --check
 
-  # Release and promotion logic: workflow syntax, shell and the evidence script's unit tests.
-  workflows:
+  plan:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
+    outputs:
+      images: ${{ steps.plan.outputs.images }}
+      scope: ${{ steps.plan.outputs.scope }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
+      - id: plan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          images=$(.github/scripts/images.sh)
+          scope=$(python3 .github/scripts/ci_scope.py "$BASE")
+          echo "images=$images" >> "$GITHUB_OUTPUT"
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "CI scope: $scope"
+      - name: versions agree
+        run: .github/scripts/check-versions.sh
       - name: actionlint and shellcheck
         env:
           ACTIONLINT_VERSION: 1.7.12
@@ -69,6 +82,8 @@ jobs:
         run: python3 -m unittest discover -s .github/scripts
 
   chart:
+    needs: plan
+    if: needs.plan.outputs.scope != 'light'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
@@ -103,22 +118,12 @@ jobs:
           tar -xzf chart/kindling-operator-*.tgz
           ./ah lint --kind helm --path kindling-operator
 
-  plan:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 5
-    outputs:
-      images: ${{ steps.images.outputs.images }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - id: images
-        run: echo "images=$(.github/scripts/images.sh)" >> "$GITHUB_OUTPUT"
-
   image:
     name: image / ${{ matrix.image.name }} / ${{ matrix.arch }}
     needs: plan
-    runs-on: ${{ matrix.arch == 'arm64' && 'blacksmith-4vcpu-ubuntu-2404-arm' || 'blacksmith-4vcpu-ubuntu-2404' }}
+    # Branch protection requires each expanded name. A job-level skip loses the matrix.
+    if: github.event_name == 'pull_request' || needs.plan.outputs.scope == 'full'
+    runs-on: ${{ needs.plan.outputs.scope != 'full' && 'ubuntu-latest' || matrix.arch == 'arm64' && 'blacksmith-4vcpu-ubuntu-2404-arm' || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -126,11 +131,16 @@ jobs:
         image: ${{ fromJSON(needs.plan.outputs.images) }}
         arch: [amd64, arm64]
     steps:
+      - if: needs.plan.outputs.scope != 'full'
+        run: echo "No image inputs changed; skipping Docker."
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: &build-image needs.plan.outputs.scope == 'full'
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: *build-image
       - name: build ${{ matrix.image.name }} (${{ matrix.arch }}, not pushed)
+        if: *build-image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -145,6 +155,8 @@ jobs:
   # hack/e2e builds its own images (operator, fake engine, node agent on the fake engine) and
   # runs the Phase 1 and 2 checks on a throwaway kind cluster.
   e2e:
+    needs: plan
+    if: needs.plan.outputs.scope != 'light'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 60
     steps:

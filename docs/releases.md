@@ -72,4 +72,6 @@ Change a pin deliberately, one box at a time for mentat (see the rollout rule in
 
 ## Verification before a release
 
-CI also runs actionlint, shellcheck and the unit tests of `.github/scripts/release_evidence.py`. CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `crdgen --check` (generated CRDs equal the committed chart templates), `helm lint --strict`, `helm template`, an image build of every shipped image on both architectures, and the kind end-to-end scripts (`hack/e2e/infra.sh test`, `hack/e2e/models.sh`) against a three-worker cluster with the fake engine.
+Every PR and push to `main` checks version agreement, workflow and shell syntax, and release scripts. Documentation and release automation changes stop there. Chart and e2e changes also run Helm checks and the three-worker kind tests. Generated CRDs, Rust, image inputs and unrecognized changes run the full suite, including `cargo fmt`, Clippy, tests, `crdgen --check` and native builds of every image on both architectures.
+
+Tagged releases always run the full release checks. Canary reuses the test node agent and fake engine from the packaged chart smoke test. Both stages use the published operator image by digest.
