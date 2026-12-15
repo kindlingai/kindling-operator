@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.16](https://github.com/kindlingai/kindling-operator/compare/v0.3.15...v0.3.16) (2026-12-15)
+
+
+### Features
+
+* **operator:** follow signed stable and canary Tessera releases ([#49](https://github.com/kindlingai/kindling-operator/issues/49)) ([1630c99](https://github.com/kindlingai/kindling-operator/commit/1630c996bfd1a4e7a2b955151b8e70b106369def))
+
 ## [0.3.15](https://github.com/kindlingai/kindling-operator/compare/v0.3.14...v0.3.15) (2026-12-14)
 
 
