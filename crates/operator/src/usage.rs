@@ -261,8 +261,25 @@ impl Usage {
                     busy_ms: 0,
                     routes: vec![],
                     by_key: BTreeMap::new(),
+                    voice: None,
                 });
             out.busy_ms = out.busy_ms.saturating_add(b.busy_ms).min(MAX_BUSY_MS);
+            if let Some(v) = &b.voice {
+                let voice = out.voice.get_or_insert_default();
+                // The portal accepts only JSON-safe integer counts.
+                let add = |n: &mut u64, delta| *n = n.saturating_add(delta).min((1 << 53) - 1);
+                add(&mut voice.sessions, v.sessions);
+                add(&mut voice.asr_chunks, v.asr_chunks);
+                add(&mut voice.asr_misses, v.asr_misses);
+                add(&mut voice.barge_ins, v.barge_ins);
+                for (dst, src) in voice
+                    .voice_to_voice_hist
+                    .iter_mut()
+                    .zip(v.voice_to_voice_hist)
+                {
+                    add(dst, src);
+                }
+            }
             for (k, n) in &b.by_key {
                 let e = out.by_key.entry(k.clone()).or_default();
                 *e = e.saturating_add(*n);
@@ -289,6 +306,7 @@ impl Usage {
                 busy_ms: 0,
                 routes: vec![],
                 by_key: BTreeMap::new(),
+                voice: None,
             });
             b.prompt_tokens = *p;
             b.generation_tokens = *g;
@@ -344,6 +362,7 @@ mod tests {
             busy_ms: busy,
             routes: vec![route("/v1/chat/completions", ok, 2)],
             by_key: keys.iter().map(|(k, n)| (k.to_string(), *n)).collect(),
+            voice: None,
         }
     }
 
@@ -360,6 +379,23 @@ mod tests {
 
     fn collect(u: &mut Usage, ids: &[&str]) -> Vec<UsageBucket> {
         u.collect(&known(ids), NOW)
+    }
+
+    #[test]
+    fn merges_voice_counts_across_gateways_without_recounting_retries() {
+        let mut u = Usage::default();
+        let mut b = bucket("live", NOW, 0, 0, &[]);
+        let voice = b.voice.get_or_insert_default();
+        voice.sessions = 2;
+        voice.voice_to_voice_hist[1] = 1;
+        voice.asr_chunks = (1 << 53) - 1;
+        for boot in ["a", "a", "b"] {
+            u.ingest(snap(boot, vec![b.clone()]));
+        }
+        let merged = collect(&mut u, &["live"])[0].voice.unwrap();
+        assert_eq!(merged.sessions, 4);
+        assert_eq!(merged.voice_to_voice_hist[1], 2);
+        assert_eq!(merged.asr_chunks, (1 << 53) - 1);
     }
 
     #[test]
