@@ -421,10 +421,25 @@ fn hf_token_env(spec: &Value) -> Vec<Value> {
     }
 }
 
+fn official_version_at_least(image: &str, prefix: &str, min: semver::Version) -> bool {
+    image
+        .strip_prefix(prefix)
+        .and_then(|tag| semver::Version::parse(tag).ok())
+        .is_some_and(|v| v.pre.is_empty() && v.build.is_empty() && v >= min)
+}
+
 fn loader_limits(spec: &Value, class: &Value) -> Vec<String> {
-    // An upgrade may see the previous release's image until the Helm hook updates the CR.
+    // Pass `--min-free=15%` for the bundled loader and any newer official release from channel updates.
     let reserve = class["minFree"].as_str().or_else(|| {
-        (spec["modelStore"]["image"] == kindling_api::DEFAULT_LOADER_IMAGE).then_some("15%")
+        let img = spec["modelStore"]["image"]
+            .as_str()
+            .unwrap_or(kindling_api::DEFAULT_LOADER_IMAGE);
+        official_version_at_least(
+            img,
+            "ghcr.io/kindlingai/model-loader:",
+            semver::Version::new(0, 3, 2),
+        )
+        .then_some("15%")
     });
     let extra = crate::array(&spec["modelStore"]["extraArgs"]);
     [
@@ -653,7 +668,7 @@ fn service(ns: &str, name: &str, selector: Value, local: bool) -> Value {
     })
 }
 
-const MENTAT_IMAGE: &str = "ghcr.io/kindlingai/mentatd:0.29.0";
+const MENTAT_IMAGE: &str = kindling_api::DEFAULT_MENTAT_IMAGE;
 pub const MENTAT_IFACES_CONFIGMAP: &str = "kindling-mentat-interfaces";
 /// Pod template annotation, deliberately outside `TEMPLATE_HASH`: JSON `{node: hash}` of each
 /// node's non-empty announce tags. A pod is stale for its node when its own entry differs from the
@@ -671,11 +686,16 @@ fn class_ifaces(class: &Value) -> &str {
     str_at(class, "/mentatAnnounceIfaces").unwrap_or_default()
 }
 
-/// Per-node tags go through the ConfigMap only for the default image (known to have a shell) when
-/// some class sets them; custom images keep the tags as a direct per-class env var instead.
+/// Per-node tags go through the ConfigMap only for official bundled Mentat images (known to have
+/// a shell) when some class sets them; custom images keep the tags as a direct per-class env var.
 fn ifaces_by_node(spec: &Value) -> bool {
+    let img = str_at(spec, "/mentat/image").unwrap_or(MENTAT_IMAGE);
     mentat_enabled(spec)
-        && str_at(spec, "/mentat/image").unwrap_or(MENTAT_IMAGE) == MENTAT_IMAGE
+        && official_version_at_least(
+            img,
+            "ghcr.io/kindlingai/mentatd:",
+            semver::Version::new(0, 29, 0),
+        )
         && crate::array(&spec["nodeClasses"])
             .iter()
             .any(|c| !class_ifaces(c).is_empty())
@@ -1276,6 +1296,41 @@ mod tests {
         assert_eq!(
             ds["spec"]["template"]["spec"]["volumes"][0]["secret"],
             json!({"secretName": "kindling-mentat", "items": [{"key": "secret", "path": "secret"}]})
+        );
+    }
+
+    #[test]
+    fn auto_updated_official_images_keep_bundled_features() {
+        assert!(official_version_at_least(
+            "ghcr.io/kindlingai/model-loader:0.3.3",
+            "ghcr.io/kindlingai/model-loader:",
+            semver::Version::new(0, 3, 2),
+        ));
+        assert!(!official_version_at_least(
+            "ghcr.io/kindlingai/model-loader:0.3.1",
+            "ghcr.io/kindlingai/model-loader:",
+            semver::Version::new(0, 3, 2),
+        ));
+        assert!(!official_version_at_least(
+            "ghcr.io/kindlingai/model-loader:0.3.3@sha256:abc",
+            "ghcr.io/kindlingai/model-loader:",
+            semver::Version::new(0, 3, 2),
+        ));
+
+        let spec = json!({
+            "nodeClasses": [{"name": "gpu", "diskBudget": "70%", "mentatAnnounceIfaces": "en*=rdma"}],
+            "modelStore": {"image": "ghcr.io/kindlingai/model-loader:0.3.3"},
+            "mentat": {"image": "ghcr.io/kindlingai/mentatd:0.30.0"},
+        });
+        let nodes = [json!({"metadata": {"name": "n0"}, "status": {"nodeClass": "gpu"}})];
+        let objs = render(&spec, "ns", &[], &nodes, &Default::default());
+        assert!(args(daemon(&objs, LOADER_NAME, "gpu")).contains(&"--min-free=15%"));
+        let cm = find(&objs, "ConfigMap", MENTAT_IFACES_CONFIGMAP);
+        assert_eq!(cm["data"], json!({"n0": "en*=rdma"}));
+        let mesh = daemon(&objs, MENTAT_NAME, "gpu");
+        assert_eq!(
+            mesh["spec"]["template"]["spec"]["containers"][0]["command"][0],
+            "/bin/sh"
         );
     }
 }

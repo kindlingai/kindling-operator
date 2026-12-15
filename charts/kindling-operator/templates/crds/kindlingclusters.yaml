@@ -31,6 +31,17 @@ spec:
           spec:
             description: Cluster-wide configuration. The operator reconciles only the object named `default`.
             properties:
+              channel:
+                default: stable
+                description: |-
+                  Release channel for automatic component image updates (`stable`, `canary`, or `pinned`).
+                  Applies to Tessera, model-loader, and Mentat when `portal.url` is set and the component's
+                  image uses its official Kindling repository with a numeric release tag.
+                enum:
+                - stable
+                - canary
+                - pinned
+                type: string
               discovery:
                 default:
                   donationSelector: null
@@ -213,9 +224,9 @@ spec:
                     type: boolean
                   channel:
                     description: |-
-                      Opt in to portal-signed engine versions. Absent keeps `image` pinned. Needs
-                      `portal.url`, the default Kindling engine repository without a digest, and a model
-                      without its own `image`.
+                      Override `spec.channel` for the engine alone (`stable` or `canary`). Absent inherits
+                      `spec.channel`. Needs `portal.url`, the default Kindling engine repository without a
+                      digest, and a model without its own `image`.
                     enum:
                     - stable
                     - canary
@@ -1145,6 +1156,10 @@ spec:
           status:
             nullable: true
             properties:
+              channel:
+                description: The `spec.channel` that `loaderVersion` and `mentatVersion` were resolved for.
+                nullable: true
+                type: string
               conditions:
                 default: []
                 description: '`Ready`, `PortalLinked`, `MeshReady`, `ModelStoreReady`, `Ignored`, ...'
@@ -1185,11 +1200,19 @@ spec:
                 nullable: true
                 type: string
               engineChannel:
-                description: The `engine.channel` that `engineVersion` was resolved for.
+                description: The effective channel (`engine.channel` or `spec.channel`) that `engineVersion` was resolved for.
                 nullable: true
                 type: string
               engineVersion:
                 description: Last good engine version resolved from the channel. Kept across operator restarts.
+                nullable: true
+                type: string
+              loaderVersion:
+                description: Last good model-loader version resolved from the channel. Kept across operator restarts.
+                nullable: true
+                type: string
+              mentatVersion:
+                description: Last good mentat version resolved from the channel. Kept across operator restarts.
                 nullable: true
                 type: string
               mode:
