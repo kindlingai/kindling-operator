@@ -26,7 +26,7 @@ use hyper_util::rt::TokioIo;
 use k8s_openapi::api::core::v1::Secret;
 use kindling::{
     metrics::{MetricsStore, now_epoch_ms},
-    proxy::{IdleTracker, ProxyContext, RetryPolicy, run_proxy},
+    proxy::{DEFAULT_MAX_MULTIPART_BODY_BYTES, IdleTracker, ProxyContext, RetryPolicy, run_proxy},
 };
 use kindling_api::{KindlingModel, LABEL_OWNER, OWNER_PORTAL};
 use kube::{
@@ -171,6 +171,23 @@ async fn terminated() -> Result<()> {
     Ok(())
 }
 
+fn parse_max_multipart_bytes(raw: Option<&str>) -> usize {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_MAX_MULTIPART_BODY_BYTES;
+    };
+    match val.parse::<usize>() {
+        Ok(n) if n > 0 => n,
+        _ => {
+            warn!(
+                value = val,
+                default = DEFAULT_MAX_MULTIPART_BODY_BYTES,
+                "invalid MAX_MULTIPART_BODY_BYTES; using default"
+            );
+            DEFAULT_MAX_MULTIPART_BODY_BYTES
+        }
+    }
+}
+
 fn parse_u64_env(name: &str, raw: Option<&str>, default: u64) -> u64 {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return default;
@@ -255,6 +272,8 @@ async fn main() -> Result<()> {
         .init();
     let client = Client::try_default().await.context("kube client")?;
     let ns = std::env::var("NAMESPACE").unwrap_or_else(|_| client.default_namespace().to_owned());
+    let max_multipart_body_bytes =
+        parse_max_multipart_bytes(std::env::var("MAX_MULTIPART_BODY_BYTES").ok().as_deref());
     let retry_policy = retry_policy_from_env(|k| std::env::var(k).ok());
 
     let route = start(client, &ns);
@@ -273,9 +292,10 @@ async fn main() -> Result<()> {
 
     let (stop, shutdown) = watch::channel(false);
     let ctx = ProxyContext::with_route_table(route, None, metrics, Arc::clone(&idle))
+        .with_max_multipart_body_bytes(max_multipart_body_bytes)
         .with_retry_policy(retry_policy);
     let mut proxy = tokio::spawn(run_proxy(ctx, shutdown));
-    info!(namespace = %ns, ?retry_policy, "gateway started");
+    info!(namespace = %ns, max_multipart_body_bytes, ?retry_policy, "gateway started");
 
     tokio::select! {
         r = terminated() => r?,
@@ -387,6 +407,30 @@ mod tests {
         assert_eq!(
             retry_policy_from_env(|_| Some("bogus".into())),
             RetryPolicy::default()
+        );
+    }
+
+    #[test]
+    fn parses_max_multipart_body_bytes_env() {
+        assert_eq!(
+            parse_max_multipart_bytes(None),
+            DEFAULT_MAX_MULTIPART_BODY_BYTES
+        );
+        assert_eq!(
+            parse_max_multipart_bytes(Some("")),
+            DEFAULT_MAX_MULTIPART_BODY_BYTES
+        );
+        assert_eq!(
+            parse_max_multipart_bytes(Some("0")),
+            DEFAULT_MAX_MULTIPART_BODY_BYTES
+        );
+        assert_eq!(
+            parse_max_multipart_bytes(Some("not-a-number")),
+            DEFAULT_MAX_MULTIPART_BODY_BYTES
+        );
+        assert_eq!(
+            parse_max_multipart_bytes(Some("209715200")),
+            200 * 1024 * 1024
         );
     }
 }

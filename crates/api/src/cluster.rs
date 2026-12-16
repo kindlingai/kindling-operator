@@ -392,6 +392,9 @@ pub struct GatewaySpec {
     pub replicas: u32,
     #[serde(default = "d_service_type")]
     pub service_type: String,
+    /// Maximum multipart/form-data request body buffered for model-name routing, in bytes (default 100 MiB).
+    #[serde(default = "d_max_multipart_body_bytes")]
+    pub max_multipart_body_bytes: u64,
     /// Upstream retry, failover, and passive replica health policy.
     #[serde(default)]
     pub retries: GatewayRetrySpec,
@@ -565,6 +568,10 @@ fn d_gateway_replicas() -> u32 {
 }
 fn d_service_type() -> String {
     "ClusterIP".into()
+}
+pub const DEFAULT_MAX_MULTIPART_BODY_BYTES: u64 = 100 * 1024 * 1024;
+fn d_max_multipart_body_bytes() -> u64 {
+    DEFAULT_MAX_MULTIPART_BODY_BYTES
 }
 pub const DEFAULT_GATEWAY_MAX_RETRIES: u32 = 2;
 pub const DEFAULT_GATEWAY_UNHEALTHY_THRESHOLD: u32 = 3;

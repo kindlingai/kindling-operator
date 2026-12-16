@@ -127,6 +127,7 @@ cluster:
   #   image: ""                       # empty: ghcr.io/kindlingai/kindling-gateway:<chart appVersion>
   #   replicas: 2
   #   serviceType: ClusterIP          # ClusterIP | NodePort | LoadBalancer
+  #   maxMultipartBodyBytes: 104857600 # 100 MiB default; increase for long audio uploads
   #   retries:
   #     maxRetries: 2                 # failover attempts onto other replicas (0 disables retries)
   #     retry5xx: true                # also retry upstream 502/503/504 responses

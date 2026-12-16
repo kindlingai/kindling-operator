@@ -195,6 +195,7 @@
             "image": {"type": "string"},
             "replicas": {"type": "integer", "minimum": 0},
             "serviceType": {"enum": ["ClusterIP", "NodePort", "LoadBalancer"]},
+            "maxMultipartBodyBytes": {"type": "integer", "minimum": 1048576, "maximum": 1073741824},
             "retries": {
               "type": "object",
               "additionalProperties": false,
