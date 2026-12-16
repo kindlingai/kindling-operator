@@ -115,7 +115,7 @@ cluster:
     image: ghcr.io/kindlingai/mentatd:0.29.0
     # secretRef: {name: mentatd, key: MENTAT_SECRET}
   engine:
-    image: ghcr.io/kindlingai/tessera:0.7.7
+    image: ghcr.io/kindlingai/tessera:0.8.3
     # Optional engine-only channel override (stable | canary). Absent inherits cluster.channel.
     # channel: canary
     # Admin gates for portal workloads that ask for execution.compact_memory or

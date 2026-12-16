@@ -36,7 +36,7 @@ The operator reconciles only the object named `default`; any other gets conditio
 | `mentat.universe` | `default` | `MENTAT_UNIVERSE`. |
 | `mentat.secretRef` | none | Mesh key `{name, key}`; a 64-hex key is generated into Secret `kindling-mentat` when absent. |
 | `mentat.announcePort` | `6382` | `0` disables UDP announce. |
-| `engine.image` | `ghcr.io/kindlingai/tessera:0.7.7` | Default engine of every `KindlingModel`. |
+| `engine.image` | `ghcr.io/kindlingai/tessera:0.8.3` | Default engine of every `KindlingModel`. |
 | `engine.channel` | none | Optional `stable` or `canary` override for Tessera only. Absent inherits `channel`. |
 | `nodeAgent.image` | `ghcr.io/kindlingai/kindling-node-agent:<operator version>` | |
 | `gateway.image`, `.replicas`, `.serviceType` | chart version, `2`, `ClusterIP` | Portal mode only; the gateway ships from 0.2.0 ([releases.md](releases.md)). |
@@ -124,7 +124,7 @@ The operator accepts a `live` model only when:
 - `ranks` is `1`;
 - `realtime` is `true`;
 - `memoryBytes` is set to the budget of all models and their slots together, which the engine checks again at start;
-- the engine image carries a release tag of `0.8.0` or later. A digest-only image, a pre-release tag or the default engine image (older) is refused, so set `spec.image` or the cluster's `engine.image` deliberately;
+- the engine image carries a release tag of `0.8.0` or later (a digest-only image, a pre-release tag or an older release tag is refused);
 - without `profile`, every profile the recipe defines agrees on whether it has `tts`.
 
 The model loader caches the text, ASR, speech and VAD pins like any other recipe pins. The gateway advertises the model on `GET /v1/models` as `kindling_workload: live` with `realtime: true` and `conversation: true`, plus `speech: true` when the recipe has a speech model. `/v1/realtime?model=<name>&intent=conversation` and `GET /v1/audio/voices?model=<name>` select by those flags, so a transcription-only model never answers a conversation. Chat completions reach the text model. See the CLI guides [live.md](https://github.com/kindlingai/cli/blob/main/docs/live.md) and [realtime.md](https://github.com/kindlingai/cli/blob/main/docs/realtime.md) for the recipe, protocol and client details.

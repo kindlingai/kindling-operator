@@ -559,7 +559,7 @@ fn d_universe() -> String {
 fn d_announce_port() -> u16 {
     6382
 }
-pub const DEFAULT_ENGINE_IMAGE: &str = "ghcr.io/kindlingai/tessera:0.7.7";
+pub const DEFAULT_ENGINE_IMAGE: &str = "ghcr.io/kindlingai/tessera:0.8.3";
 fn d_engine_image() -> String {
     DEFAULT_ENGINE_IMAGE.into()
 }
