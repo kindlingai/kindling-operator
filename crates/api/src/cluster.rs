@@ -392,6 +392,35 @@ pub struct GatewaySpec {
     pub replicas: u32,
     #[serde(default = "d_service_type")]
     pub service_type: String,
+    /// Upstream retry, failover, and passive replica health policy.
+    #[serde(default)]
+    pub retries: GatewayRetrySpec,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayRetrySpec {
+    /// Maximum failover attempts onto other replicas after an initial failure (`0` disables retries).
+    #[serde(default = "d_gateway_max_retries")]
+    pub max_retries: u32,
+    /// Retry upstream `502`/`503`/`504` responses in addition to connection/transport errors.
+    #[serde(default = "d_true")]
+    pub retry_5xx: bool,
+    /// Consecutive retryable failures before placing a replica into cooldown (`0` disables cooldowns).
+    #[serde(default = "d_gateway_unhealthy_threshold")]
+    pub unhealthy_threshold: u32,
+    /// Seconds a cooled-down replica is skipped before becoming eligible again.
+    #[serde(default = "d_gateway_cooldown_seconds")]
+    pub cooldown_seconds: u64,
+    /// TCP connect timeout for upstream model pods in seconds (`0` disables timeout).
+    #[serde(default = "d_gateway_connect_timeout_seconds")]
+    pub connect_timeout_seconds: u64,
+}
+
+impl Default for GatewayRetrySpec {
+    fn default() -> Self {
+        serde_json::from_str("{}").expect("all fields default")
+    }
 }
 
 impl Default for GatewaySpec {
@@ -536,6 +565,22 @@ fn d_gateway_replicas() -> u32 {
 }
 fn d_service_type() -> String {
     "ClusterIP".into()
+}
+pub const DEFAULT_GATEWAY_MAX_RETRIES: u32 = 2;
+pub const DEFAULT_GATEWAY_UNHEALTHY_THRESHOLD: u32 = 3;
+pub const DEFAULT_GATEWAY_COOLDOWN_SECONDS: u64 = 30;
+pub const DEFAULT_GATEWAY_CONNECT_TIMEOUT_SECONDS: u64 = 5;
+fn d_gateway_max_retries() -> u32 {
+    DEFAULT_GATEWAY_MAX_RETRIES
+}
+fn d_gateway_unhealthy_threshold() -> u32 {
+    DEFAULT_GATEWAY_UNHEALTHY_THRESHOLD
+}
+fn d_gateway_cooldown_seconds() -> u64 {
+    DEFAULT_GATEWAY_COOLDOWN_SECONDS
+}
+fn d_gateway_connect_timeout_seconds() -> u64 {
+    DEFAULT_GATEWAY_CONNECT_TIMEOUT_SECONDS
 }
 fn d_encoder_repo() -> String {
     "ghcr.io/kindlingai/exlr8enc".into()
