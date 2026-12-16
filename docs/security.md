@@ -44,7 +44,7 @@ The chart ships NetworkPolicies (`networkPolicy.enabled`, default true; needs a 
 | `kindling-operator`, `kindling-node-agent` | nothing in |
 | `kindling-model-loader` | `7762` from every pod in the release namespace, plus `networkPolicy.modelLoader.extraFrom` (for example clients in other namespaces that wait for a model, or the namespace of an LLM router) |
 | `kindling-model` | `8080` from the gateway, the operator, encoders and `networkPolicy.model.extraFrom` |
-| `kindling-gateway` (0.2.0) | `8080` from `networkPolicy.gateway.clientsFrom` (empty: everyone); the usage port `9090` from the operator only |
+| `kindling-gateway` (0.2.0) | `8080` from `networkPolicy.gateway.clientsFrom` (empty: everyone) plus `gateway.ingress.ingressFrom` / `gateway.httpRoute.ingressFrom` when enabled; the usage port `9090` from the operator only |
 | `kindling-encoder` | `9090` from the operator only |
 
 `hostNetwork` pods are outside NetworkPolicy on most CNIs: the node agent, mentat (`6379`, `6380`, UDP `6382`), multi-box rank pods and loaders when `discovery: Mentat`. Restrict those ports on the nodes themselves (host firewall or cloud security group) to the cluster's node addresses.

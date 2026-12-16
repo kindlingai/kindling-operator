@@ -122,6 +122,11 @@ cluster:
     # execution.memory_policy: reservation. Portal requests are ignored while false.
     allowPortalCompaction: false
     allowReservationOnly: false
+  # Portal mode only. Renders Deployment and Service `kindling-gateway` (:8080).
+  # gateway:
+  #   image: ""                       # empty: ghcr.io/kindlingai/kindling-gateway:<chart appVersion>
+  #   replicas: 2
+  #   serviceType: ClusterIP          # ClusterIP | NodePort | LoadBalancer
   failoverAfterSeconds: 120
 
 # Ingress NetworkPolicies for the pods the operator renders (the pods stay open to egress).
@@ -167,6 +172,56 @@ monitoring:
     ingressFrom: []
     # - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
     #   podSelector: {matchLabels: {app.kubernetes.io/name: prometheus}}
+
+# Optional external exposure for the portal-mode `kindling-gateway` Service (:8080).
+# Requires `cluster.portal` when `cluster.create: true`. If `networkPolicy.enabled` and
+# `networkPolicy.gateway.clientsFrom` is non-empty, set `ingressFrom` on each enabled route
+# so the Ingress or Gateway controller pods are admitted to :8080.
+gateway:
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    labels: {}
+    # Peers allowed to reach kindling-gateway :8080 when networkPolicy.gateway.clientsFrom is set.
+    ingressFrom: []
+    # - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress-nginx}}
+    #   podSelector: {matchLabels: {app.kubernetes.io/name: ingress-nginx}}
+    hosts: []
+    # - host: api.example.com
+    #   paths:                        # defaults to [{path: /, pathType: Prefix}]
+    #     - path: /
+    #       pathType: Prefix
+    tls: []
+    # - secretName: kindling-gateway-tls
+    #   hosts: [api.example.com]
+  httpRoute:
+    enabled: false
+    annotations: {}
+    labels: {}
+    # Peers allowed to reach kindling-gateway :8080 when networkPolicy.gateway.clientsFrom is set.
+    ingressFrom: []
+    # - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: nginx-gateway}}
+    parentRefs: []
+    # - group: gateway.networking.k8s.io
+    #   kind: Gateway
+    #   name: public
+    #   namespace: nginx-gateway
+    #   sectionName: https
+    hostnames: []
+    # - api.example.com
+    # Defaults to a PathPrefix "/" rule targeting kindling-gateway:8080.
+    # Each custom rule also defaults backendRefs to kindling-gateway:8080 when omitted.
+    rules: []
+    # - matches:
+    #     - path: {type: PathPrefix, value: /}
+    #   filters: []
+    #   timeouts: {}
+
+# Additional Kubernetes manifests rendered with the release (for example controller-specific
+# Gateway API policies, ReferenceGrants, or ExternalSecrets). Entries may be YAML objects or
+# Go template strings evaluated with `tpl`.
+extraObjects: []
 
 # Optional GPU dependencies, all off. Existing installs of these keep working as they are.
 gpu-operator:

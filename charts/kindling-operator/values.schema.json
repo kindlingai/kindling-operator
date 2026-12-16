@@ -31,7 +31,7 @@
         "channel": {"enum": ["stable", "canary", "pinned"]},
         "portal": {
           "type": ["object", "null"],
-          "required": ["url", "tokenSecretRef"],
+          "required": ["tokenSecretRef"],
           "properties": {
             "url": {"type": "string", "pattern": "^https?://"},
             "tokenSecretRef": {"$ref": "#/definitions/secretRef"},
@@ -188,6 +188,15 @@
             "channel": {"enum": ["stable", "canary"]}
           }
         },
+        "gateway": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "image": {"type": "string"},
+            "replicas": {"type": "integer", "minimum": 0},
+            "serviceType": {"enum": ["ClusterIP", "NodePort", "LoadBalancer"]}
+          }
+        },
         "failoverAfterSeconds": {"type": "integer", "minimum": 0}
       }
     },
@@ -221,6 +230,88 @@
           }
         }
       }
+    },
+    "gateway": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ingress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "className": {"type": "string"},
+            "annotations": {"type": "object", "additionalProperties": {"type": "string"}},
+            "labels": {"type": "object", "additionalProperties": {"type": "string"}},
+            "ingressFrom": {"type": "array", "items": {"$ref": "#/definitions/peer"}},
+            "hosts": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "host": {"type": "string"},
+                  "paths": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["path"],
+                      "properties": {
+                        "path": {"type": "string", "minLength": 1},
+                        "pathType": {"enum": ["Exact", "Prefix", "ImplementationSpecific"]}
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "tls": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "secretName": {"type": "string", "minLength": 1},
+                  "hosts": {"type": "array", "items": {"type": "string", "minLength": 1}}
+                }
+              }
+            }
+          }
+        },
+        "httpRoute": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "annotations": {"type": "object", "additionalProperties": {"type": "string"}},
+            "labels": {"type": "object", "additionalProperties": {"type": "string"}},
+            "ingressFrom": {"type": "array", "items": {"$ref": "#/definitions/peer"}},
+            "parentRefs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                  "group": {"type": "string"},
+                  "kind": {"type": "string"},
+                  "name": {"type": "string", "minLength": 1},
+                  "namespace": {"type": "string", "minLength": 1},
+                  "sectionName": {"type": "string", "minLength": 1},
+                  "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+                }
+              }
+            },
+            "hostnames": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "rules": {"type": "array", "items": {"type": "object"}}
+          }
+        }
+      }
+    },
+    "extraObjects": {
+      "type": "array",
+      "items": {"type": ["object", "string"]}
     },
     "amdDevicePlugin": {"type": "object", "properties": {"enabled": {"type": "boolean"}, "image": {"type": "string", "minLength": 1}}},
     "sharedAmdGpu": {

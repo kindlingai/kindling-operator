@@ -106,6 +106,16 @@ spec:
     - {{- with .Values.networkPolicy.gateway.clientsFrom }}
       from:
         {{- toYaml . | nindent 8 }}
+        {{- if $.Values.gateway.ingress.enabled }}
+        {{- with $.Values.gateway.ingress.ingressFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- end }}
+        {{- if $.Values.gateway.httpRoute.enabled }}
+        {{- with $.Values.gateway.httpRoute.ingressFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- end }}
       {{- end }}
       ports:
         - {protocol: TCP, port: 8080}
