@@ -29,6 +29,10 @@ pub struct ClusterSpec {
     /// image uses its official Kindling repository with a numeric release tag.
     #[serde(default)]
     pub channel: ReleaseChannel,
+    /// Maintenance window schedule for update-driven restarts. Absent means always open
+    /// (unless configured in the portal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<MaintenanceSpec>,
     /// Inventory by default. Joining a GPU worker requires an inference selector or a manual class.
     #[serde(default)]
     pub discovery: HardwareDiscovery,
@@ -369,6 +373,84 @@ pub enum EngineChannel {
     Canary,
 }
 
+/// Cluster-wide maintenance window schedule for update-driven restarts.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MaintenanceSpec {
+    /// Recurring UTC windows during which update-driven restarts may start (at most 16).
+    /// Empty means always open.
+    #[serde(default)]
+    pub windows: Vec<MaintenanceWindow>,
+}
+
+/// One recurring maintenance window in UTC.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MaintenanceWindow {
+    /// UTC days of the week (`Mon`..`Sun`) when the window starts. Omitted or empty means every day.
+    #[serde(default)]
+    pub days: Vec<Weekday>,
+    /// Start time in 24-hour `HH:MM` UTC.
+    pub start: String,
+    /// Duration in minutes (`1` to `1440`).
+    pub duration_minutes: u32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash)]
+pub enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub enum MaintenanceState {
+    Open,
+    Closed,
+    Unrestricted,
+    Invalid,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+pub enum MaintenanceSource {
+    Cluster,
+    Portal,
+    None,
+}
+
+/// Channel versions offered and waiting for the next maintenance window.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
+pub struct MaintenancePending {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loader_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentat_version: Option<String>,
+}
+
+/// Effective maintenance window status.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
+pub struct MaintenanceStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<MaintenanceState>,
+    /// RFC 3339 timestamp of the next window start. Absent when unrestricted or invalid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<MaintenanceSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<MaintenancePending>,
+}
+
 impl Default for EngineSpec {
     fn default() -> Self {
         serde_json::from_str("{}").expect("all fields default")
@@ -480,6 +562,9 @@ pub struct ClusterStatus {
     /// Last good mentat version resolved from the channel. Kept across operator restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mentat_version: Option<String>,
+    /// Effective maintenance window state and pending channel updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<MaintenanceStatus>,
     /// `Ready`, `PortalLinked`, `MeshReady`, `ModelStoreReady`, `Ignored`, ...
     #[serde(default)]
     pub conditions: Vec<Condition>,

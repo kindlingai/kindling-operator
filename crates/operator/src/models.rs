@@ -850,6 +850,14 @@ impl Run<'_> {
         n(self.cluster, "/spec/failoverAfterSeconds").unwrap_or(120) as i64
     }
 
+    fn window_open(&self) -> bool {
+        crate::maintenance::is_open(&self.cluster["spec"])
+    }
+
+    fn maintenance_held_message(&self) -> String {
+        crate::maintenance::held_message(&self.cluster["spec"])
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn input<'a>(
         &'a self,
@@ -1281,8 +1289,9 @@ fn single(
     }
     // A spec update restarts a healthy replica only once its new weights are listed.
     let stale = ann(p, mp::ANN_HASH) != ann(&want, mp::ANN_HASH);
+    let window_allows = run.window_open() || r["updating"] == true;
     let outdated = ann(p, mp::ANN_START_SEQ) != Some(&start_seq.to_string())
-        || (stale && gaps.is_empty() && cordoned.is_none() && roll.allow());
+        || (stale && window_allows && gaps.is_empty() && cordoned.is_none() && roll.allow());
     if outdated || matches!(phase(p), "Failed" | "Succeeded") {
         out.delete
             .push((name(p).to_string(), !run.node_ok(&assigned[0])));
@@ -1305,6 +1314,8 @@ fn single(
         v = held(v, gaps);
     } else if let (true, Some(c)) = (stale, cordoned) {
         v.message = Some(format!("update held, node {c} is cordoned"));
+    } else if stale && !window_allows {
+        v.message = Some(run.maintenance_held_message());
     }
     v
 }
@@ -1426,7 +1437,10 @@ fn multi(
     // A spec update restarts a healthy replica only once every rank's loader lists its weights.
     let gaps = run.gaps(assigned);
     let cordoned = run.cordoned(assigned);
-    if seq_changed || (hash_changed && gaps.is_empty() && cordoned.is_none() && roll.allow()) {
+    let window_allows = run.window_open() || r["updating"] == true;
+    if seq_changed
+        || (hash_changed && window_allows && gaps.is_empty() && cordoned.is_none() && roll.allow())
+    {
         kill_all(out);
         return verdict("pending");
     }
@@ -1508,6 +1522,8 @@ fn multi(
         v = held(v, gaps);
     } else if let (true, Some(c)) = (hash_changed, cordoned) {
         v.message = Some(format!("update held, node {c} is cordoned"));
+    } else if hash_changed && !window_allows {
+        v.message = Some(run.maintenance_held_message());
     }
     v
 }
@@ -2971,5 +2987,95 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn maintenance_window_holds_stale_restarts_until_open_and_allows_updating_and_start_seq() {
+        let next_start = "2026-06-20T02:00:00Z";
+        let (mut closed, mut open, ns) = (cluster(), cluster(), nodes());
+        closed["spec"]["_maintenance"] = json!({"open": false, "nextStart": next_start});
+        open["spec"]["_maintenance"] = json!({"open": true, "nextStart": next_start});
+
+        // Single-box: stale hash is held outside the window with the expected message.
+        let m0 = model(json!({}));
+        let pod = live(
+            &run(&m0, &closed, &ns, NOW),
+            0,
+            0,
+            1,
+            0,
+            0,
+            "Running",
+            true,
+            700,
+        );
+        let m1 = model(json!({"extraArgs": ["--x"]}));
+        let out = adv(
+            &run(&m1, &closed, &ns, NOW),
+            std::slice::from_ref(&pod),
+            &HashMap::new(),
+        );
+        assert!(out.delete.is_empty() && out.create.is_empty());
+        assert_eq!(out.replicas[0]["state"], "running");
+        assert_eq!(
+            out.replicas[0]["message"],
+            format!("update held until the maintenance window opens ({next_start})")
+        );
+        assert!(out.replicas[0].get("updating").is_none());
+
+        // Inside the window, the stale replica rolls.
+        let out = adv(
+            &run(&m1, &open, &ns, NOW),
+            std::slice::from_ref(&pod),
+            &HashMap::new(),
+        );
+        assert_eq!(out.delete.len(), 1);
+        assert_eq!(out.replicas[0]["updating"], true);
+
+        // Once updating, closing the window still lets the replica finish its roll (create replacement).
+        let mut updating_m = m1.clone();
+        updating_m["status"]["replicas"] = Value::Array(out.replicas);
+        let out = adv(&run(&updating_m, &closed, &ns, NOW), &[], &HashMap::new());
+        assert_eq!(out.create.len(), 1);
+        assert_eq!(out.replicas[0]["updating"], true);
+        // Even if the old pod was not deleted yet when the window closed, an updating replica finishes.
+        let out = adv(
+            &run(&updating_m, &closed, &ns, NOW),
+            std::slice::from_ref(&pod),
+            &HashMap::new(),
+        );
+        assert_eq!(out.delete.len(), 1);
+
+        // A startSeq restart is never held outside the window.
+        let mut restarted = m1.clone();
+        restarted["spec"]["startSeq"] = json!(2);
+        let out = adv(&run(&restarted, &closed, &ns, NOW), &[pod], &HashMap::new());
+        assert_eq!(out.delete.len(), 1);
+
+        // Multi-box: stale hash is held outside the window, rolls inside, and startSeq is never held.
+        let mut mm0 = multi_model();
+        mm0["status"] = json!({"replicas": [{"index": 0, "startSeq": 1, "peerPort": 29500}]});
+        let r0 = run(&mm0, &closed, &ns, NOW);
+        let mpods = [
+            live(&r0, 0, 0, 2, 0, 29500, "Running", true, 700),
+            live(&r0, 0, 1, 2, 0, 29500, "Running", true, 700),
+        ];
+        let mut mm1 = mm0.clone();
+        mm1["spec"]["extraArgs"] = json!(["--x"]);
+        let out = adv(&run(&mm1, &closed, &ns, NOW), &mpods, &HashMap::new());
+        assert!(out.delete.is_empty());
+        assert_eq!(out.replicas[0]["state"], "running");
+        assert_eq!(
+            out.replicas[0]["message"],
+            format!("update held until the maintenance window opens ({next_start})")
+        );
+
+        let out = adv(&run(&mm1, &open, &ns, NOW), &mpods, &HashMap::new());
+        assert_eq!(out.delete.len(), 2);
+
+        let mut mm_seq = mm1.clone();
+        mm_seq["spec"]["startSeq"] = json!(2);
+        let out = adv(&run(&mm_seq, &closed, &ns, NOW), &mpods, &HashMap::new());
+        assert_eq!(out.delete.len(), 2);
     }
 }

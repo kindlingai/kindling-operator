@@ -148,6 +148,25 @@ The operator checks the signed channels at startup and every 5 minutes, using ea
 
 To freeze a cluster on specific versions, set `cluster.channel: pinned` (and remove any `cluster.engine.channel` override) with the image tags you want.
 
+### Maintenance windows
+
+To hold automatic channel updates, hash-driven model replica restarts, and mentat pod rolls until a scheduled time, configure `cluster.maintenance`:
+
+```yaml
+cluster:
+  maintenance:
+    windows:
+      - days: [Sat, Sun]
+        start: "02:00"
+        durationMinutes: 240
+```
+
+- All times and days are UTC; the portal shows and edits them in your local time. Each window opens on a matching UTC day at `start` (`HH:MM`, 24-hour UTC) and stays open for `durationMinutes` (1 to 1440), so a window may cross midnight. Omit `days` or leave it empty to match every day. At most 16 windows are allowed.
+- Leaving `maintenance` unset or `windows` empty means always open. An invalid schedule counts as closed and sets condition `MaintenanceWindow=False` with reason `Invalid`.
+- Outside the window, the operator keeps the recorded channel versions (listing offered newer versions under `status.maintenance.pending`), holds hash-driven restarts of running model replicas with a message showing the next opening time, and holds mentat pod deletes. A brand-new cluster with no recorded channel version adopts at once, and a replica that started rolling inside the window finishes after it closes.
+- Explicit user actions and recovery are never held: new deployments, scaling, `startSeq` restarts (including portal edits and Restart), failover, crash restarts, cordon and class moves, and rebalancing apply at once. Chart upgrades still roll the operator, gateway, node agents, and loaders through Kubernetes while model pods wait for the window.
+- When connected to the portal, a cluster-level `cluster.maintenance` takes precedence over the portal schedule and is shown read-only in the portal. Without `cluster.maintenance`, the operator applies the schedule from the portal.
+
 ## Uninstall
 
 ```sh

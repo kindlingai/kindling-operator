@@ -42,6 +42,13 @@ cluster:
   # Defaults to `stable` via the CRD/operator; keep commented in chart defaults so Argo CD
   # ServerSideDiff can upgrade the CRD and KindlingCluster together from older versions.
   # channel: stable                   # stable | canary | pinned (requires cluster.portal)
+  # Maintenance window for update-driven restarts of models and mentat. Absent or empty
+  # windows means always open. Keep commented in chart defaults so older CRDs keep upgrading.
+  # maintenance:
+  #   windows:
+  #     - days: [Sat, Sun]            # Mon..Sun (UTC day the window starts); omitted or empty means every day
+  #       start: "02:00"              # 24-hour HH:MM, UTC
+  #       durationMinutes: 240        # 1 to 1440
   # Absent `portal` = offline mode: infra, hand-written models and multi-box runs only.
   # portal:
   #   url: https://app.kindlingai.dev
