@@ -26,7 +26,7 @@ use hyper_util::rt::TokioIo;
 use k8s_openapi::api::core::v1::Secret;
 use kindling::{
     metrics::{MetricsStore, now_epoch_ms},
-    proxy::{IdleTracker, ProxyContext, run_proxy},
+    proxy::{IdleTracker, ProxyContext, RetryPolicy, run_proxy},
 };
 use kindling_api::{KindlingModel, LABEL_OWNER, OWNER_PORTAL};
 use kube::{
@@ -171,6 +171,83 @@ async fn terminated() -> Result<()> {
     Ok(())
 }
 
+fn parse_u64_env(name: &str, raw: Option<&str>, default: u64) -> u64 {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default;
+    };
+    match val.parse::<u64>() {
+        Ok(n) => n,
+        Err(_) => {
+            warn!(
+                env = name,
+                value = val,
+                default,
+                "invalid integer env; using default"
+            );
+            default
+        }
+    }
+}
+
+fn parse_bool_env(name: &str, raw: Option<&str>, default: bool) -> bool {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default;
+    };
+    match val.to_ascii_lowercase().as_str() {
+        "true" | "1" => true,
+        "false" | "0" => false,
+        _ => {
+            warn!(
+                env = name,
+                value = val,
+                default,
+                "invalid boolean env; using default"
+            );
+            default
+        }
+    }
+}
+
+fn retry_policy_from_env<F>(get: F) -> RetryPolicy
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let d = RetryPolicy::default();
+    let max_retries = parse_u64_env(
+        "GATEWAY_MAX_RETRIES",
+        get("GATEWAY_MAX_RETRIES").as_deref(),
+        d.max_retries as u64,
+    ) as usize;
+    let retry_5xx = parse_bool_env(
+        "GATEWAY_RETRY_5XX",
+        get("GATEWAY_RETRY_5XX").as_deref(),
+        d.retry_5xx,
+    );
+    let unhealthy_threshold = parse_u64_env(
+        "GATEWAY_UNHEALTHY_THRESHOLD",
+        get("GATEWAY_UNHEALTHY_THRESHOLD").as_deref(),
+        u64::from(d.unhealthy_threshold),
+    )
+    .min(u64::from(u32::MAX)) as u32;
+    let cooldown = Duration::from_secs(parse_u64_env(
+        "GATEWAY_COOLDOWN_SECONDS",
+        get("GATEWAY_COOLDOWN_SECONDS").as_deref(),
+        d.cooldown.as_secs(),
+    ));
+    let connect_timeout = Duration::from_secs(parse_u64_env(
+        "GATEWAY_CONNECT_TIMEOUT_SECONDS",
+        get("GATEWAY_CONNECT_TIMEOUT_SECONDS").as_deref(),
+        d.connect_timeout.as_secs(),
+    ));
+    RetryPolicy {
+        max_retries,
+        retry_5xx,
+        unhealthy_threshold,
+        cooldown,
+        connect_timeout,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -178,6 +255,7 @@ async fn main() -> Result<()> {
         .init();
     let client = Client::try_default().await.context("kube client")?;
     let ns = std::env::var("NAMESPACE").unwrap_or_else(|_| client.default_namespace().to_owned());
+    let retry_policy = retry_policy_from_env(|k| std::env::var(k).ok());
 
     let route = start(client, &ns);
     let metrics = MetricsStore::new();
@@ -194,9 +272,10 @@ async fn main() -> Result<()> {
     tokio::spawn(serve_admin(Arc::clone(&admin), listener));
 
     let (stop, shutdown) = watch::channel(false);
-    let ctx = ProxyContext::with_route_table(route, None, metrics, Arc::clone(&idle));
+    let ctx = ProxyContext::with_route_table(route, None, metrics, Arc::clone(&idle))
+        .with_retry_policy(retry_policy);
     let mut proxy = tokio::spawn(run_proxy(ctx, shutdown));
-    info!(namespace = %ns, "gateway started");
+    info!(namespace = %ns, ?retry_policy, "gateway started");
 
     tokio::select! {
         r = terminated() => r?,
@@ -280,6 +359,34 @@ mod tests {
         assert_eq!(
             a.respond(&Method::POST, "/readyz").await.0,
             StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn parses_retry_policy_env_with_defaults_and_overrides() {
+        assert_eq!(retry_policy_from_env(|_| None), RetryPolicy::default());
+        let custom = retry_policy_from_env(|k| match k {
+            "GATEWAY_MAX_RETRIES" => Some("0".into()),
+            "GATEWAY_RETRY_5XX" => Some("false".into()),
+            "GATEWAY_UNHEALTHY_THRESHOLD" => Some("5".into()),
+            "GATEWAY_COOLDOWN_SECONDS" => Some("45".into()),
+            "GATEWAY_CONNECT_TIMEOUT_SECONDS" => Some("10".into()),
+            _ => None,
+        });
+        assert_eq!(
+            custom,
+            RetryPolicy {
+                max_retries: 0,
+                retry_5xx: false,
+                unhealthy_threshold: 5,
+                cooldown: Duration::from_secs(45),
+                connect_timeout: Duration::from_secs(10),
+            }
+        );
+        // Invalid values fall back safely to defaults.
+        assert_eq!(
+            retry_policy_from_env(|_| Some("bogus".into())),
+            RetryPolicy::default()
         );
     }
 }

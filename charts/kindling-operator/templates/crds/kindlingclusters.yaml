@@ -246,6 +246,12 @@ spec:
                 default:
                   image: ''
                   replicas: 2
+                  retries:
+                    connectTimeoutSeconds: 5
+                    cooldownSeconds: 30
+                    maxRetries: 2
+                    retry5xx: true
+                    unhealthyThreshold: 3
                   serviceType: ClusterIP
                 description: Portal mode only.
                 properties:
@@ -258,6 +264,44 @@ spec:
                     format: uint32
                     minimum: 0.0
                     type: integer
+                  retries:
+                    default:
+                      connectTimeoutSeconds: 5
+                      cooldownSeconds: 30
+                      maxRetries: 2
+                      retry5xx: true
+                      unhealthyThreshold: 3
+                    description: Upstream retry, failover, and passive replica health policy.
+                    properties:
+                      connectTimeoutSeconds:
+                        default: 5
+                        description: TCP connect timeout for upstream model pods in seconds (`0` disables timeout).
+                        format: uint64
+                        minimum: 0.0
+                        type: integer
+                      cooldownSeconds:
+                        default: 30
+                        description: Seconds a cooled-down replica is skipped before becoming eligible again.
+                        format: uint64
+                        minimum: 0.0
+                        type: integer
+                      maxRetries:
+                        default: 2
+                        description: Maximum failover attempts onto other replicas after an initial failure (`0` disables retries).
+                        format: uint32
+                        minimum: 0.0
+                        type: integer
+                      retry5xx:
+                        default: true
+                        description: Retry upstream `502`/`503`/`504` responses in addition to connection/transport errors.
+                        type: boolean
+                      unhealthyThreshold:
+                        default: 3
+                        description: Consecutive retryable failures before placing a replica into cooldown (`0` disables cooldowns).
+                        format: uint32
+                        minimum: 0.0
+                        type: integer
+                    type: object
                   serviceType:
                     default: ClusterIP
                     type: string

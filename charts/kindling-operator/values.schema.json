@@ -194,7 +194,18 @@
           "properties": {
             "image": {"type": "string"},
             "replicas": {"type": "integer", "minimum": 0},
-            "serviceType": {"enum": ["ClusterIP", "NodePort", "LoadBalancer"]}
+            "serviceType": {"enum": ["ClusterIP", "NodePort", "LoadBalancer"]},
+            "retries": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "maxRetries": {"type": "integer", "minimum": 0, "maximum": 16},
+                "retry5xx": {"type": "boolean"},
+                "unhealthyThreshold": {"type": "integer", "minimum": 0, "maximum": 100},
+                "cooldownSeconds": {"type": "integer", "minimum": 0, "maximum": 3600},
+                "connectTimeoutSeconds": {"type": "integer", "minimum": 0, "maximum": 300}
+              }
+            }
           }
         },
         "failoverAfterSeconds": {"type": "integer", "minimum": 0}

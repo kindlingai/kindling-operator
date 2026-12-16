@@ -40,6 +40,7 @@ The operator reconciles only the object named `default`; any other gets conditio
 | `engine.channel` | none | Optional `stable` or `canary` override for Tessera only. Absent inherits `channel`. |
 | `nodeAgent.image` | `ghcr.io/kindlingai/kindling-node-agent:<operator version>` | |
 | `gateway.image`, `.replicas`, `.serviceType` | chart version, `2`, `ClusterIP` | Portal mode only; the gateway ships from 0.2.0 ([releases.md](releases.md)). |
+| `gateway.retries` | `maxRetries: 2`, `retry5xx: true`, `unhealthyThreshold: 3`, `cooldownSeconds: 30`, `connectTimeoutSeconds: 5` | Upstream failover across healthy replicas and passive replica health cooldowns. |
 | `encoder.repository` | `ghcr.io/kindlingai/exlr8enc` | Donate and contribution workloads (portal mode). |
 | `imagePullSecrets` | `[]` | `[{name}]`. |
 | `failoverAfterSeconds` | `120` | How long a Node may be not Ready before its replicas are re-placed. |

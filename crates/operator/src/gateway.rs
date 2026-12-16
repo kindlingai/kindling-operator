@@ -40,6 +40,26 @@ fn deployment(spec: &Value, ns: &str) -> Value {
         .pointer("/gateway/replicas")
         .and_then(Value::as_u64)
         .unwrap_or(2);
+    let max_retries = spec
+        .pointer("/gateway/retries/maxRetries")
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::from(kindling_api::DEFAULT_GATEWAY_MAX_RETRIES));
+    let retry_5xx = spec
+        .pointer("/gateway/retries/retry5xx")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let unhealthy_threshold = spec
+        .pointer("/gateway/retries/unhealthyThreshold")
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::from(kindling_api::DEFAULT_GATEWAY_UNHEALTHY_THRESHOLD));
+    let cooldown_seconds = spec
+        .pointer("/gateway/retries/cooldownSeconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(kindling_api::DEFAULT_GATEWAY_COOLDOWN_SECONDS);
+    let connect_timeout_seconds = spec
+        .pointer("/gateway/retries/connectTimeoutSeconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(kindling_api::DEFAULT_GATEWAY_CONNECT_TIMEOUT_SECONDS);
     let mut pod = json!({
         "serviceAccountName": NAME,
         // Drain: 5 s unready + up to 40 s for streams + 14 s for the final usage scrape.
@@ -57,7 +77,14 @@ fn deployment(spec: &Value, ns: &str) -> Value {
                 {"name": "http", "containerPort": PROXY_PORT},
                 {"name": "admin", "containerPort": ADMIN_PORT},
             ],
-            "env": [{"name": "NAMESPACE", "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}}}],
+            "env": [
+                {"name": "NAMESPACE", "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}}},
+                {"name": "GATEWAY_MAX_RETRIES", "value": max_retries.to_string()},
+                {"name": "GATEWAY_RETRY_5XX", "value": retry_5xx.to_string()},
+                {"name": "GATEWAY_UNHEALTHY_THRESHOLD", "value": unhealthy_threshold.to_string()},
+                {"name": "GATEWAY_COOLDOWN_SECONDS", "value": cooldown_seconds.to_string()},
+                {"name": "GATEWAY_CONNECT_TIMEOUT_SECONDS", "value": connect_timeout_seconds.to_string()},
+            ],
             "readinessProbe": {"httpGet": {"path": "/readyz", "port": "admin"},
                 "periodSeconds": 5, "failureThreshold": 2},
             "livenessProbe": {"httpGet": {"path": "/healthz", "port": "admin"},
@@ -228,5 +255,45 @@ mod tests {
                 .unwrap(),
             b"[]"
         );
+    }
+
+    #[test]
+    fn retry_policy_defaults_and_overrides_propagate_to_env() {
+        let env_map = |d: &Value| -> std::collections::HashMap<String, String> {
+            pod(d)["containers"][0]["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|e| {
+                    Some((
+                        e["name"].as_str()?.to_owned(),
+                        e["value"].as_str()?.to_owned(),
+                    ))
+                })
+                .collect()
+        };
+
+        let def = env_map(&deployment(&json!({}), "n"));
+        assert_eq!(def["GATEWAY_MAX_RETRIES"], "2");
+        assert_eq!(def["GATEWAY_RETRY_5XX"], "true");
+        assert_eq!(def["GATEWAY_UNHEALTHY_THRESHOLD"], "3");
+        assert_eq!(def["GATEWAY_COOLDOWN_SECONDS"], "30");
+        assert_eq!(def["GATEWAY_CONNECT_TIMEOUT_SECONDS"], "5");
+
+        let custom = env_map(&deployment(
+            &json!({"gateway": {"retries": {
+                "maxRetries": 4,
+                "retry5xx": false,
+                "unhealthyThreshold": 5,
+                "cooldownSeconds": 60,
+                "connectTimeoutSeconds": 10
+            }}}),
+            "n",
+        ));
+        assert_eq!(custom["GATEWAY_MAX_RETRIES"], "4");
+        assert_eq!(custom["GATEWAY_RETRY_5XX"], "false");
+        assert_eq!(custom["GATEWAY_UNHEALTHY_THRESHOLD"], "5");
+        assert_eq!(custom["GATEWAY_COOLDOWN_SECONDS"], "60");
+        assert_eq!(custom["GATEWAY_CONNECT_TIMEOUT_SECONDS"], "10");
     }
 }

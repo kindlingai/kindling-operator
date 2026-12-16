@@ -127,6 +127,12 @@ cluster:
   #   image: ""                       # empty: ghcr.io/kindlingai/kindling-gateway:<chart appVersion>
   #   replicas: 2
   #   serviceType: ClusterIP          # ClusterIP | NodePort | LoadBalancer
+  #   retries:
+  #     maxRetries: 2                 # failover attempts onto other replicas (0 disables retries)
+  #     retry5xx: true                # also retry upstream 502/503/504 responses
+  #     unhealthyThreshold: 3         # consecutive failures before replica cooldown (0 disables)
+  #     cooldownSeconds: 30           # seconds to skip a cooled-down replica
+  #     connectTimeoutSeconds: 5      # upstream TCP connect timeout in seconds (0 disables)
   failoverAfterSeconds: 120
 
 # Ingress NetworkPolicies for the pods the operator renders (the pods stay open to egress).
