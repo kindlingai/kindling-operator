@@ -7,6 +7,7 @@ mod gateway;
 mod handoff;
 mod infra;
 mod kubernetes;
+mod maintenance;
 mod model_pod;
 mod models;
 mod nodes;
@@ -84,7 +85,7 @@ async fn infrastructure(
             }
         }
     }
-    if !moving {
+    if !moving && maintenance::is_open(spec) {
         nodes::roll(ctx, &rendered, pods, nodes).await?;
     }
     Ok(())
@@ -154,19 +155,29 @@ async fn reconcile(
             return Err(error);
         }
     };
-    let engine_condition = updates.resolve(ctx, cluster, &mut spec).await?;
+    portal.preload(ctx, cluster, &spec).await?;
+    let now = chrono::Utc::now();
+    let mut window = maintenance::resolve(&spec, portal.desired(), now);
+    window.apply_to_spec(&mut spec);
+    let (engine_condition, pending) = updates.resolve(ctx, cluster, &mut spec).await?;
     let mut nodes = nodes::join(ctx, &spec, &kube_nodes).await?;
     infra::prefer_seed(&mut spec, &nodes);
     cluster["spec"] = spec;
-    let spec = &cluster["spec"];
-    reports.refresh(ctx, &mut nodes, &pods, spec).await;
+    reports
+        .refresh(ctx, &mut nodes, &pods, &cluster["spec"])
+        .await;
     let mut models = ctx.list("KindlingModel").await?;
     if portal
-        .reconcile(ctx, cluster, &mut nodes, &models, &pods, reports)
+        .reconcile(
+            ctx, cluster, &mut nodes, &models, &pods, reports, &window, &pending,
+        )
         .await?
     {
         models = ctx.list("KindlingModel").await?;
     }
+    window = maintenance::resolve(&cluster["spec"], portal.desired(), now);
+    window.apply_to_spec(&mut cluster["spec"]);
+    let spec = &cluster["spec"];
     models.retain(|m| m["metadata"]["deletionTimestamp"].is_null());
     let desired = portal.desired();
     for m in &mut models {
@@ -233,6 +244,7 @@ async fn reconcile(
         json!({
             "mode": mode,
             "portal": portal.status(),
+            "maintenance": window.status(&pending),
             "observedGeneration": cluster["metadata"]["generation"],
             "nodes": {"joined":nodes.len(), "ready":count},
             "discoveredNodes": discovered,
@@ -241,6 +253,7 @@ async fn reconcile(
                 condition(status,"MeshReady",mesh,"PeerDiscovery"),
                 condition(status,"ModelStoreReady",store,"LoaderStatus"),
                 engine_condition,
+                window.condition(status),
                 portal.condition(status)
             ]
         }),

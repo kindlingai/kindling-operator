@@ -23,6 +23,7 @@ use tracing::{info, warn};
 
 use crate::downloads;
 use crate::infra::MENTAT_SECRET;
+use crate::maintenance::{self, Effective, PendingVersions};
 use crate::nodes::Reports;
 use crate::usage::Usage;
 use crate::{Context, array, condition, name, owned, ready};
@@ -94,6 +95,8 @@ pub struct Portal {
     configured: bool,
     identity: Option<(String, String)>,
     loaded: bool,
+    /// First pass loaded persisted state from `STATE_SECRET`; apply it before the first sync.
+    reconcile_loaded: bool,
     /// Offline cleanup of everything the link created is done.
     swept: bool,
     kube_version: Option<String>,
@@ -189,27 +192,14 @@ impl Portal {
         mint_key(&ctx.http, &url, &token, node).await
     }
 
-    pub async fn reconcile(
-        &mut self,
-        ctx: &Context,
-        cluster: &Value,
-        nodes: &mut [Value],
-        models: &[Value],
-        pods: &[Value],
-        reports: &Reports,
-    ) -> Result<bool> {
-        if cluster["spec"]["portal"].is_null() {
-            for node in nodes {
-                if let Some(status) = node["status"].as_object_mut() {
-                    status.remove("machineId");
-                }
-            }
-            return self.unlink(ctx, cluster, models).await;
+    /// Loads persisted desired state early in the pass so the effective maintenance window is
+    /// known before `Updates::resolve` runs.
+    pub async fn preload(&mut self, ctx: &Context, cluster: &Value, spec: &Value) -> Result<()> {
+        if spec["portal"].is_null() {
+            return Ok(());
         }
-        let identity = (
-            text(&cluster["metadata"], "uid").to_owned(),
-            portal_url(cluster),
-        );
+        let url = portal_url_spec(spec);
+        let identity = (text(&cluster["metadata"], "uid").to_owned(), url.clone());
         if self.identity.as_ref() != Some(&identity) {
             *self = Self {
                 identity: Some(identity),
@@ -219,13 +209,39 @@ impl Portal {
         self.configured = true;
         self.swept = false;
         if !self.loaded {
-            self.load(ctx, cluster).await?;
+            self.load(ctx, cluster, &url).await?;
             self.loaded = true;
-            if !self.desired.is_null() {
-                return self.apply(ctx, cluster, models).await;
-            }
+            self.reconcile_loaded = !self.desired.is_null();
         }
-        self.sync(ctx, cluster, nodes, models, pods, reports).await;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reconcile(
+        &mut self,
+        ctx: &Context,
+        cluster: &Value,
+        nodes: &mut [Value],
+        models: &[Value],
+        pods: &[Value],
+        reports: &Reports,
+        maint: &Effective,
+        pending: &PendingVersions,
+    ) -> Result<bool> {
+        if cluster["spec"]["portal"].is_null() {
+            for node in nodes {
+                if let Some(status) = node["status"].as_object_mut() {
+                    status.remove("machineId");
+                }
+            }
+            return self.unlink(ctx, cluster, models).await;
+        }
+        self.preload(ctx, cluster, &cluster["spec"]).await?;
+        if std::mem::take(&mut self.reconcile_loaded) {
+            return self.apply(ctx, cluster, models).await;
+        }
+        self.sync(ctx, cluster, nodes, models, pods, reports, maint, pending)
+            .await;
         self.apply(ctx, cluster, models).await
     }
 
@@ -269,15 +285,14 @@ impl Portal {
         Ok(changed)
     }
 
-    async fn load(&mut self, ctx: &Context, cluster: &Value) -> Result<()> {
+    async fn load(&mut self, ctx: &Context, cluster: &Value, url: &str) -> Result<()> {
         let Some(secret) = ctx.get("Secret", STATE_SECRET).await? else {
             return Ok(());
         };
         if !owned(&secret, cluster) {
             return Ok(());
         }
-        let url = portal_url(cluster);
-        match parse_state(&secret, &url) {
+        match parse_state(&secret, url) {
             Some((generation, cluster_id, desired)) => {
                 info!(generation, "loaded desired state from {STATE_SECRET}");
                 self.generation = Some(generation);
@@ -290,6 +305,7 @@ impl Portal {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn sync(
         &mut self,
         ctx: &Context,
@@ -298,6 +314,8 @@ impl Portal {
         models: &[Value],
         pods: &[Value],
         reports: &Reports,
+        maint: &Effective,
+        pending: &PendingVersions,
     ) {
         if self.next.is_some_and(|t| Instant::now() < t) {
             return;
@@ -305,7 +323,7 @@ impl Portal {
         let now = Utc::now();
         self.last_attempt = Some(now);
         let link = match self
-            .exchange(ctx, cluster, nodes, models, pods, reports)
+            .exchange(ctx, cluster, nodes, models, pods, reports, maint, pending)
             .await
         {
             Ok(link) => link,
@@ -397,6 +415,7 @@ impl Portal {
         Ok(inventory)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn exchange(
         &mut self,
         ctx: &Context,
@@ -405,6 +424,8 @@ impl Portal {
         models: &[Value],
         pods: &[Value],
         reports: &Reports,
+        maint: &Effective,
+        pending: &PendingVersions,
     ) -> Result<Link> {
         let (url, token) = endpoint(ctx, cluster).await?;
         let buckets = match self.usage.prepare(ctx, models, pods).await {
@@ -424,21 +445,20 @@ impl Portal {
                 }
             },
         };
-        let mut body = json!({
-            "operator_version": env!("CARGO_PKG_VERSION"),
-            "kube_version": kube_version,
-            "applied_generation": self.applied,
-            "hf_token_set": hf_token_set(ctx, cluster).await,
-            "cache_control": true,
-            "live_workload": true,
-            "execution_control": {
-                "allow_portal_compaction": cluster["spec"]["engine"]["allowPortalCompaction"] == true,
-                "allow_reservation_only": cluster["spec"]["engine"]["allowReservationOnly"] == true,
-            },
-            "nodes": nodes_report(&cluster["spec"], nodes, Utc::now()),
-            "replicas": replicas_report(cluster, models, &self.desired, &self.apply_errors),
-            "buckets": serde_json::to_value(buckets.as_deref().unwrap_or_default())?,
-        });
+        let mut body = sync_body(
+            cluster,
+            nodes,
+            models,
+            &self.desired,
+            &self.apply_errors,
+            &kube_version,
+            self.applied,
+            hf_token_set(ctx, cluster).await,
+            serde_json::to_value(buckets.as_deref().unwrap_or_default())?,
+            maint,
+            pending,
+            Utc::now(),
+        );
         match crate::storage::retained(ctx, cluster, &self.desired["retained_data"]).await {
             Ok(r) => body["retained_data"] = r,
             Err(e) => warn!("retained data: {e:#}"),
@@ -654,12 +674,16 @@ fn rfc3339(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-fn portal_url(cluster: &Value) -> String {
-    cluster["spec"]["portal"]["url"]
+fn portal_url_spec(spec: &Value) -> String {
+    spec["portal"]["url"]
         .as_str()
         .unwrap_or("https://app.kindlingai.dev")
         .trim_end_matches('/')
         .to_owned()
+}
+
+fn portal_url(cluster: &Value) -> String {
+    portal_url_spec(&cluster["spec"])
 }
 
 async fn endpoint(ctx: &Context, cluster: &Value) -> Result<(String, String)> {
@@ -703,6 +727,41 @@ fn parse_state(secret: &Value, url: &str) -> Option<(u64, Option<String>, Value)
 }
 
 // ---- sync request ----------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn sync_body(
+    cluster: &Value,
+    nodes: &[Value],
+    models: &[Value],
+    desired: &Value,
+    apply_errors: &HashMap<String, String>,
+    kube_version: &str,
+    applied: u64,
+    hf_token: bool,
+    buckets: Value,
+    maint: &Effective,
+    pending: &PendingVersions,
+    now: DateTime<Utc>,
+) -> Value {
+    json!({
+        "operator_version": env!("CARGO_PKG_VERSION"),
+        "kube_version": kube_version,
+        "applied_generation": applied,
+        "hf_token_set": hf_token,
+        "cache_control": true,
+        "live_workload": true,
+        "execution_control": {
+            "allow_portal_compaction": cluster["spec"]["engine"]["allowPortalCompaction"] == true,
+            "allow_reservation_only": cluster["spec"]["engine"]["allowReservationOnly"] == true,
+        },
+        "rollout_control": {
+            "maintenance": maint.portal_report(pending),
+        },
+        "nodes": nodes_report(&cluster["spec"], nodes, now),
+        "replicas": replicas_report(cluster, models, desired, apply_errors),
+        "buckets": buckets,
+    })
+}
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
@@ -1264,6 +1323,9 @@ fn plan(cluster: &Value, models: &[Value], desired: &Value) -> Plan {
     let mut plan = Plan::default();
     if desired.is_null() {
         return plan;
+    }
+    if let Some(err) = maintenance::portal_error(desired) {
+        plan.notes.push(err);
     }
     let mut keep = HashSet::new();
     for d in array(&desired["deployments"]) {
@@ -2152,5 +2214,117 @@ mod tests {
         assert_eq!(d2_reps[0]["state"], "failed");
         assert_eq!(d2_reps[0]["reason"], "apply_failed");
         assert_eq!(d2_reps[0]["detail"], "spec.workload invalid");
+    }
+
+    #[test]
+    fn maintenance_from_portal_precedence_validation_and_sync_report() {
+        let now = DateTime::parse_from_rfc3339("2026-06-15T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut c = cluster();
+        c["spec"]["portal"] = json!({"url": "https://app.kindlingai.dev"});
+        let desired = json!({
+            "deployments": [],
+            "rollout": {
+                "maintenance": {
+                    "time_zone": "UTC",
+                    "windows": [{"days": ["sat"], "start": "02:00", "duration_minutes": 240}]
+                }
+            }
+        });
+
+        // Without spec.maintenance, desired.rollout.maintenance is used and reported in sync.
+        let eff = maintenance::resolve(&c["spec"], &desired, now);
+        assert_eq!(eff.source, kindling_api::MaintenanceSource::Portal);
+        assert_eq!(eff.state, kindling_api::MaintenanceState::Closed);
+        let pending = PendingVersions {
+            engine: Some("0.8.4".into()),
+            ..Default::default()
+        };
+        let body = sync_body(
+            &c,
+            &[],
+            &[],
+            &desired,
+            &HashMap::new(),
+            "v1.34.1",
+            1,
+            false,
+            json!([]),
+            &eff,
+            &pending,
+            now,
+        );
+        let rc = &body["rollout_control"];
+        assert!(rc.get("ha").is_none());
+        assert_eq!(rc["maintenance"]["source"], "portal");
+        assert_eq!(rc["maintenance"]["state"], "closed");
+        assert_eq!(rc["maintenance"]["time_zone"], "UTC");
+        assert_eq!(
+            rc["maintenance"]["windows"],
+            json!([{"days": ["sat"], "start": "02:00", "duration_minutes": 240}])
+        );
+        assert_eq!(
+            rc["maintenance"]["pending"],
+            json!({"engine": "0.8.4", "model_loader": null, "mentat": null})
+        );
+        assert!(rc["maintenance"]["next_start"].is_i64());
+
+        // When spec.maintenance is set, it wins over desired.rollout.maintenance.
+        let mut with_spec = c.clone();
+        with_spec["spec"]["maintenance"] = json!({
+            "timeZone": "UTC",
+            "windows": [{"start": "11:00", "durationMinutes": 120}]
+        });
+        let eff = maintenance::resolve(&with_spec["spec"], &desired, now);
+        assert_eq!(eff.source, kindling_api::MaintenanceSource::Cluster);
+        assert_eq!(eff.state, kindling_api::MaintenanceState::Open);
+        let body = sync_body(
+            &with_spec,
+            &[],
+            &[],
+            &desired,
+            &HashMap::new(),
+            "v1.34.1",
+            1,
+            false,
+            json!([]),
+            &eff,
+            &PendingVersions::default(),
+            now,
+        );
+        assert_eq!(body["rollout_control"]["maintenance"]["source"], "cluster");
+        assert_eq!(body["rollout_control"]["maintenance"]["state"], "open");
+
+        // An invalid portal schedule is reported in status.portal.error without being applied.
+        let bad_desired = json!({
+            "deployments": [],
+            "rollout": {
+                "maintenance": {
+                    "time_zone": "Not/A_Zone",
+                    "windows": [{"days": ["sat"], "start": "02:00", "duration_minutes": 60}]
+                }
+            }
+        });
+        let p = plan(&c, &[], &bad_desired);
+        assert_eq!(p.notes.len(), 1);
+        assert!(p.notes[0].contains("rollout.maintenance"));
+        let mut portal = Portal {
+            configured: true,
+            notes: p.notes,
+            ..Default::default()
+        };
+        assert!(
+            portal.status()["error"]
+                .as_str()
+                .unwrap()
+                .contains("rollout.maintenance")
+        );
+        let eff = maintenance::resolve(&c["spec"], &bad_desired, now);
+        assert!(!eff.is_open());
+        assert_eq!(eff.state, kindling_api::MaintenanceState::Invalid);
+        assert!(eff.schedule.is_none());
+        portal.notes.clear();
+        assert!(portal.status().get("error").is_none());
     }
 }

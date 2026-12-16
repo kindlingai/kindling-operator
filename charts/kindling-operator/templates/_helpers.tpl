@@ -26,6 +26,9 @@ imagePullSecrets:
 {{/* The KindlingCluster spec: every value under `cluster` except `create`. */}}
 {{- define "kindling.clusterSpec" -}}
 {{- $spec := omit .Values.cluster "create" -}}
+{{- if and (hasKey $spec "maintenance") (kindIs "invalid" $spec.maintenance) -}}
+{{- $spec = omit $spec "maintenance" -}}
+{{- end -}}
 {{- with $spec.modelStore.seed }}
 {{- if .nfs }}
 {{- $store := deepCopy $spec.modelStore }}

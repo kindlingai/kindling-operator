@@ -67,7 +67,8 @@ or, when `applied_generation != generation`:
 
 `ranks` is the model's node count; `keys` are the account's live API keys as `{id, sha256}` (never plaintext); `mentat_secret` derives from the cluster, so every operator of that cluster agrees on it. `donate` and `contributions` belong to the encoder stage and are `null` and empty until then.
 
-`execution_control` in the request advertises execution settings and reports the cluster policy as `allow_portal_compaction` and `allow_reservation_only` booleans. A deployment may specify `execution` with `guided`, `default_thinking_budget`, `memory_policy` (`enforced` or `reservation`), `compact_memory`, `node_class`, `mentat_shape` (`mesh` or `ring`) and `realtime` (`transcribe` and `live` workloads). The operator checks policy and workload before starting the model; a `live` deployment also needs `ranks` 1, `realtime`, a memory budget and an engine of 0.8.0 or later. No field accepts arbitrary command arguments.
+- `execution_control` in the request advertises execution settings and reports the cluster policy as `allow_portal_compaction` and `allow_reservation_only` booleans. A deployment may specify `execution` with `guided`, `default_thinking_budget`, `memory_policy` (`enforced` or `reservation`), `compact_memory`, `node_class`, `mentat_shape` (`mesh` or `ring`) and `realtime` (`transcribe` and `live` workloads). The operator checks policy and workload before starting the model; a `live` deployment also needs `ranks` 1, `realtime`, a memory budget and an engine of 0.8.0 or later. No field accepts arbitrary command arguments.
+- `rollout_control` in the request advertises rollout controls supported by the operator. `rollout_control.maintenance` reports the effective maintenance window as `source` (`cluster`, `portal`, or `none`), `state` (`open`, `closed`, `unrestricted`, or `invalid`), `next_start` (Unix seconds or `null`), `time_zone` (IANA name or `null`), `windows` (`[{days, start, duration_minutes}]` with lowercase weekday names `mon`..`sun`), and `pending` (`{engine, model_loader, mentat}`). In `desired`, `rollout.maintenance` supplies the portal-managed schedule (`time_zone`, `windows`) when `KindlingCluster.spec.maintenance` is unset. The operator validates `desired.rollout.maintenance` with the same rules as the CRD field, treats an invalid schedule as closed without applying it, and reports the error in `status.portal.error`. On a pass where the portal desired state has not been loaded yet, the operator treats the window as closed so restarts cannot leak updates.
 
 `replicas` counts independent copies. Each copy needs `ranks` nodes. A ring needs two to four ranks per copy. A stopped deployment stays in the portal but not in `desired.deployments`.
 
@@ -86,6 +87,7 @@ The operator writes `{generation, desired}` to Secret `kindling-portal-state` fi
 | `downloads[]` | a `KindlingWeights` per pin, see Downloads. Absent leaves the portal's pins as they are; `[]` means none |
 | `keys` | Secret `kindling-gateway-keys` (JSON array of `{id, sha256}`), read by the gateways |
 | `mentat_secret` | Secret `kindling-mentat`, unless `cluster.mentat.secretRef` is set |
+| `rollout.maintenance` | Effective maintenance window schedule when `KindlingCluster.spec.maintenance` is unset; invalid values are held closed and reported in `status.portal.error` |
 
 Hand-written `KindlingModel`s are never touched, and are reported only with `reportManualModels`. Nodes appear in the portal as machines keyed by (cluster, node); a node missing from a sync is revoked there.
 

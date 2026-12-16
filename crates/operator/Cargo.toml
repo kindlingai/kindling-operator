@@ -15,6 +15,7 @@ serde_json.workspace = true
 reqwest.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 rand.workspace = true

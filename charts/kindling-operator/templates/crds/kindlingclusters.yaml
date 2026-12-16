@@ -325,6 +325,52 @@ spec:
                   - name
                   type: object
                 type: array
+              maintenance:
+                description: |-
+                  Maintenance window schedule for update-driven restarts. Absent means always open
+                  (unless configured in the portal).
+                nullable: true
+                properties:
+                  timeZone:
+                    default: UTC
+                    description: IANA time zone name (default `UTC`).
+                    type: string
+                  windows:
+                    default: []
+                    description: |-
+                      Recurring windows during which update-driven restarts may start (at most 16).
+                      Empty means always open.
+                    items:
+                      description: One recurring maintenance window.
+                      properties:
+                        days:
+                          default: []
+                          description: Days of the week (`Mon`..`Sun`). Omitted or empty means every day.
+                          items:
+                            enum:
+                            - Mon
+                            - Tue
+                            - Wed
+                            - Thu
+                            - Fri
+                            - Sat
+                            - Sun
+                            type: string
+                          type: array
+                        durationMinutes:
+                          description: Duration in minutes (`1` to `1440`).
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                        start:
+                          description: Start time in 24-hour `HH:MM` in `timeZone`.
+                          type: string
+                      required:
+                      - durationMinutes
+                      - start
+                      type: object
+                    type: array
+                type: object
               mentat:
                 default:
                   announcePort: 6382
@@ -1258,6 +1304,48 @@ spec:
                 description: Last good model-loader version resolved from the channel. Kept across operator restarts.
                 nullable: true
                 type: string
+              maintenance:
+                description: Effective maintenance window state and pending channel updates.
+                nullable: true
+                properties:
+                  nextStart:
+                    description: RFC 3339 timestamp of the next window start. Absent when unrestricted or invalid.
+                    nullable: true
+                    type: string
+                  pending:
+                    description: Channel versions offered and waiting for the next maintenance window.
+                    nullable: true
+                    properties:
+                      engineVersion:
+                        nullable: true
+                        type: string
+                      loaderVersion:
+                        nullable: true
+                        type: string
+                      mentatVersion:
+                        nullable: true
+                        type: string
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                  source:
+                    enum:
+                    - Cluster
+                    - Portal
+                    - None
+                    - null
+                    nullable: true
+                    type: string
+                  state:
+                    enum:
+                    - Open
+                    - Closed
+                    - Unrestricted
+                    - Invalid
+                    - null
+                    nullable: true
+                    type: string
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
               mentatVersion:
                 description: Last good mentat version resolved from the channel. Kept across operator restarts.
                 nullable: true

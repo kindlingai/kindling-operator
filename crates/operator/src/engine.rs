@@ -1,5 +1,6 @@
 //! Resolve signed component channels (`stable` / `canary`) into concrete image tags for
 //! Tessera, model-loader, and Mentat before reconciling workloads.
+use crate::maintenance::{self, PendingVersions};
 use crate::{Context, condition, name};
 use anyhow::{Result, ensure};
 use kindling::components::{
@@ -60,6 +61,36 @@ fn selected(
     version
 }
 
+fn choose(
+    base: Version,
+    channel: &str,
+    status_channel: &Value,
+    status_version: &Value,
+    offered: Option<&Version>,
+    window_open: bool,
+) -> (Version, Option<Version>, bool) {
+    let want = selected(
+        base.clone(),
+        channel,
+        status_channel,
+        status_version,
+        offered,
+    );
+    if window_open {
+        return (want, None, false);
+    }
+    // A cluster with no recorded version adopts at once; otherwise keep what is recorded.
+    let Some(previous) = status_version.as_str().and_then(release) else {
+        return (want, None, false);
+    };
+    let kept = base.max(previous);
+    if offered.is_some() && want != kept {
+        (kept, Some(want), true)
+    } else {
+        (kept, None, false)
+    }
+}
+
 fn cluster_channel(spec: &Value) -> &str {
     spec["channel"].as_str().unwrap_or("stable")
 }
@@ -115,6 +146,7 @@ struct ResolvedPatch {
     engine_version: Value,
     loader_version: Value,
     mentat_version: Value,
+    pending: PendingVersions,
     any_active: bool,
     any_unavailable: bool,
 }
@@ -158,6 +190,7 @@ impl Updates {
             return out;
         };
 
+        let window_open = maintenance::is_open(spec);
         let engine_ch = effective_engine_channel(spec).map(str::to_owned);
         let shared_ch = effective_cluster_channel(spec).map(str::to_owned);
         let mentat_enabled = spec["mentat"]["enabled"].as_bool().unwrap_or(true);
@@ -167,20 +200,30 @@ impl Updates {
             base_version(spec["engine"]["image"].as_str(), ENGINE_IMAGE_PREFIX),
         ) {
             out.any_active = true;
-            let version = selected(
+            let (version, pending, held) = choose(
                 base,
                 ch,
                 &status["engineChannel"],
                 &status["engineVersion"],
                 self.engine.as_ref(),
+                window_open,
             );
-            if self.engine.is_some() {
+            if let Some(p) = pending {
+                out.pending.engine = Some(p.to_string());
+            }
+            if self.engine.is_some() && !held {
                 out.engine_channel = json!(ch);
                 out.engine_version = json!(version.to_string());
             } else {
-                out.any_unavailable = true;
+                if self.engine.is_none() {
+                    out.any_unavailable = true;
+                }
                 out.engine_channel = status["engineChannel"].clone();
-                out.engine_version = status["engineVersion"].clone();
+                out.engine_version = if held {
+                    json!(version.to_string())
+                } else {
+                    status["engineVersion"].clone()
+                };
             }
             spec["engine"]["image"] = json!(format!("{ENGINE_IMAGE_PREFIX}{version}"));
         }
@@ -193,20 +236,30 @@ impl Updates {
             base_version(spec["modelStore"]["image"].as_str(), LOADER_IMAGE_PREFIX),
         ) {
             out.any_active = true;
-            let version = selected(
+            let (version, pending, held) = choose(
                 base,
                 ch,
                 &status["channel"],
                 &status["loaderVersion"],
                 self.loader.as_ref(),
+                window_open,
             );
-            if self.loader.is_some() {
+            if let Some(p) = pending {
+                out.pending.loader = Some(p.to_string());
+            }
+            if self.loader.is_some() && !held {
                 shared_resolved = true;
                 out.loader_version = json!(version.to_string());
             } else {
-                out.any_unavailable = true;
+                if self.loader.is_none() {
+                    out.any_unavailable = true;
+                }
                 shared_kept = true;
-                out.loader_version = status["loaderVersion"].clone();
+                out.loader_version = if held {
+                    json!(version.to_string())
+                } else {
+                    status["loaderVersion"].clone()
+                };
             }
             spec["modelStore"]["image"] = json!(format!("{LOADER_IMAGE_PREFIX}{version}"));
         }
@@ -218,20 +271,30 @@ impl Updates {
             )
         {
             out.any_active = true;
-            let version = selected(
+            let (version, pending, held) = choose(
                 base,
                 ch,
                 &status["channel"],
                 &status["mentatVersion"],
                 self.mentat.as_ref(),
+                window_open,
             );
-            if self.mentat.is_some() {
+            if let Some(p) = pending {
+                out.pending.mentat = Some(p.to_string());
+            }
+            if self.mentat.is_some() && !held {
                 shared_resolved = true;
                 out.mentat_version = json!(version.to_string());
             } else {
-                out.any_unavailable = true;
+                if self.mentat.is_none() {
+                    out.any_unavailable = true;
+                }
                 shared_kept = true;
-                out.mentat_version = status["mentatVersion"].clone();
+                out.mentat_version = if held {
+                    json!(version.to_string())
+                } else {
+                    status["mentatVersion"].clone()
+                };
             }
             spec["mentat"]["image"] = json!(format!("{MENTAT_IMAGE_PREFIX}{version}"));
         }
@@ -252,7 +315,7 @@ impl Updates {
         ctx: &Context,
         cluster: &Value,
         spec: &mut Value,
-    ) -> Result<Value> {
+    ) -> Result<(Value, PendingVersions)> {
         let status = &cluster["status"];
         let portal_url = spec["portal"]["url"].as_str().map(str::to_owned);
         if let Some(url) = portal_url.as_deref() {
@@ -327,7 +390,10 @@ impl Updates {
             (true, "Resolved")
         };
 
-        Ok(condition(status, "ChannelsReady", ok, reason))
+        Ok((
+            condition(status, "ChannelsReady", ok, reason),
+            resolved.pending,
+        ))
     }
 }
 
@@ -496,5 +562,79 @@ mod tests {
         assert_eq!(pick("canary", &state, None), canary);
         assert_eq!(pick("stable", &state, None), canary);
         assert_eq!(pick("stable", &state, Some(&stable)), stable);
+    }
+
+    #[test]
+    fn maintenance_window_holds_newer_versions_and_adopts_initial_at_once() {
+        let updates = Updates {
+            engine: Some(Version::new(0, 8, 4)),
+            loader: Some(Version::new(0, 3, 4)),
+            mentat: Some(Version::new(0, 30, 0)),
+            ..Default::default()
+        };
+        let base_spec = |open: bool| {
+            json!({
+                "portal": {"url": "https://app.kindlingai.dev"},
+                "engine": {"image": "ghcr.io/kindlingai/tessera:0.7.7"},
+                "modelStore": {"image": "ghcr.io/kindlingai/model-loader:0.3.2"},
+                "mentat": {"enabled": true, "image": "ghcr.io/kindlingai/mentatd:0.29.0"},
+                "_maintenance": {"open": open, "nextStart": "2026-06-20T02:00:00Z"},
+            })
+        };
+        let recorded = json!({
+            "channel": "stable",
+            "engineChannel": "stable",
+            "engineVersion": "0.8.0",
+            "loaderVersion": "0.3.3",
+            "mentatVersion": "0.29.1",
+        });
+
+        // Outside the window: keep recorded versions and report offered versions as pending.
+        let mut closed = base_spec(false);
+        let patch = updates.apply_all(&recorded, &mut closed);
+        assert!(!patch.any_unavailable);
+        assert_eq!(
+            closed["engine"]["image"],
+            "ghcr.io/kindlingai/tessera:0.8.0"
+        );
+        assert_eq!(
+            closed["modelStore"]["image"],
+            "ghcr.io/kindlingai/model-loader:0.3.3"
+        );
+        assert_eq!(
+            closed["mentat"]["image"],
+            "ghcr.io/kindlingai/mentatd:0.29.1"
+        );
+        assert_eq!(patch.engine_version, "0.8.0");
+        assert_eq!(patch.loader_version, "0.3.3");
+        assert_eq!(patch.mentat_version, "0.29.1");
+        assert_eq!(patch.pending.engine.as_deref(), Some("0.8.4"));
+        assert_eq!(patch.pending.loader.as_deref(), Some("0.3.4"));
+        assert_eq!(patch.pending.mentat.as_deref(), Some("0.30.0"));
+
+        // Inside the window: adopt offered versions and clear pending.
+        let mut open = base_spec(true);
+        let patch = updates.apply_all(&recorded, &mut open);
+        assert_eq!(open["engine"]["image"], "ghcr.io/kindlingai/tessera:0.8.4");
+        assert_eq!(
+            open["modelStore"]["image"],
+            "ghcr.io/kindlingai/model-loader:0.3.4"
+        );
+        assert_eq!(open["mentat"]["image"], "ghcr.io/kindlingai/mentatd:0.30.0");
+        assert!(patch.pending.is_empty());
+
+        // Cluster with no recorded version adopts at once even outside the window.
+        let mut fresh = base_spec(false);
+        let patch = updates.apply_all(&Value::Null, &mut fresh);
+        assert_eq!(fresh["engine"]["image"], "ghcr.io/kindlingai/tessera:0.8.4");
+        assert_eq!(
+            fresh["modelStore"]["image"],
+            "ghcr.io/kindlingai/model-loader:0.3.4"
+        );
+        assert_eq!(
+            fresh["mentat"]["image"],
+            "ghcr.io/kindlingai/mentatd:0.30.0"
+        );
+        assert!(patch.pending.is_empty());
     }
 }

@@ -19,6 +19,7 @@ The operator reconciles only the object named `default`; any other gets conditio
 |---|---|---|
 | `portal.url` | `https://app.kindlingai.dev` | Absent `portal` = offline mode. |
 | `channel` | `stable` | `stable`, `canary`, or `pinned`. Automatically updates Tessera, `model-loader`, and `mentat` from signed Portal channels when `portal` is set. See [release channels](install.md#release-channels). |
+| `maintenance` | none (always open) | Cluster-wide maintenance window schedule: `timeZone` (IANA name, default `UTC`) and `windows[]` (up to 16 entries with optional `days` in `Mon`..`Sun`, 24-hour `start` `HH:MM`, and `durationMinutes` 1 to 1440). Outside the window, channel adoptions, hash-driven model replica restarts, and mentat pod rolls are held. Takes precedence over portal maintenance settings. |
 | `portal.tokenSecretRef` | | `{name, key}` of the cluster token Secret. Required with `portal`. |
 | `portal.reportManualModels` | `false` | Also report hand-written `KindlingModel`s to the portal, read-only: name, workload, replicas, memory budget and each rank's node, state and resident bytes. No recipes, arguments, environment, secrets or logs. |
 | `discovery` | Inventory only | `enabled`, `inferenceSelector`, `donationSelector` (see [donation](node-classes.md#donation)), `excludeSelector`, `storeHostPath` and `profiles`. See [hardware discovery](node-classes.md#hardware-discovery). |
@@ -46,7 +47,7 @@ The operator reconciles only the object named `default`; any other gets conditio
 | `imagePullSecrets` | `[]` | `[{name}]`. |
 | `failoverAfterSeconds` | `120` | How long a Node may be not Ready before its replicas are re-placed. |
 
-Status: `mode` (`Portal` or `Offline`), `portal` (`clusterId`, `generation`, `appliedGeneration`, `lastSyncTime`, `lastAttemptTime`, `consecutiveFailures`, `error`), `discoveredNodes` (hardware and enrollment decisions), `donationDefault` (`Portal` or `Legacy`, recorded once), `channel`, `engineChannel`, `engineVersion`, `loaderVersion`, and `mentatVersion` (last resolved component versions kept across restarts and outages), `nodes.joined`, `nodes.ready`, conditions `Ready`, `PortalLinked`, `MeshReady`, `ModelStoreReady`, `ChannelsReady`. `kubectl get kindlingcluster` prints mode, joined and ready.
+Status: `mode` (`Portal` or `Offline`), `portal` (`clusterId`, `generation`, `appliedGeneration`, `lastSyncTime`, `lastAttemptTime`, `consecutiveFailures`, `error`), `discoveredNodes` (hardware and enrollment decisions), `donationDefault` (`Portal` or `Legacy`, recorded once), `channel`, `engineChannel`, `engineVersion`, `loaderVersion`, and `mentatVersion` (last resolved component versions kept across restarts and outages), `maintenance` (`state` in `Open`, `Closed`, `Unrestricted`, `Invalid`; `nextStart` as RFC 3339; `source` in `Cluster`, `Portal`, `None`; `pending` with `engineVersion`, `loaderVersion`, `mentatVersion`), `nodes.joined`, `nodes.ready`, conditions `Ready`, `PortalLinked`, `MeshReady`, `ModelStoreReady`, `ChannelsReady`, `MaintenanceWindow`. `kubectl get kindlingcluster` prints mode, joined and ready.
 
 ## Persistent model data
 

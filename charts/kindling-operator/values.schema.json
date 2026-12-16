@@ -29,6 +29,30 @@
       "properties": {
         "create": {"type": "boolean"},
         "channel": {"enum": ["stable", "canary", "pinned"]},
+        "maintenance": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "timeZone": {"type": "string", "minLength": 1},
+            "windows": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["start", "durationMinutes"],
+                "properties": {
+                  "days": {
+                    "type": "array",
+                    "items": {"enum": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]}
+                  },
+                  "start": {"type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"},
+                  "durationMinutes": {"type": "integer", "minimum": 1, "maximum": 1440}
+                }
+              }
+            }
+          }
+        },
         "portal": {
           "type": ["object", "null"],
           "required": ["tokenSecretRef"],
