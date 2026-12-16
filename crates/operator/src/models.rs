@@ -1571,6 +1571,17 @@ fn advance_next(
         fail_successor(r, out, format!("node {next_node_name} is cordoned"));
         return None;
     }
+    let next_cls = class(&run.cluster["spec"], next_node)["name"]
+        .as_str()
+        .unwrap_or_default();
+    if s(run.model, "/spec/placement/nodeClass").is_some_and(|want| want != next_cls) {
+        fail_successor(
+            r,
+            out,
+            format!("node {next_node_name} is not of the required class"),
+        );
+        return None;
+    }
     let node_lost = dead
         && (parse_ts(&r["next"]["ranks"][0], "/nodeNotReadySince")
             .is_some_and(|t| run.now - t >= run.failover())
@@ -2160,6 +2171,7 @@ fn name_conflicts(models: &mut [Value], served: &[Option<String>]) -> BTreeSet<u
                 r["next"]["state"] = json!("pending");
                 r["next"]["message"] =
                     json!(format!("another model serves this name on node {node}"));
+                del(&mut r["next"], &["catalogWait"]);
             }
         }
     }
@@ -4965,5 +4977,69 @@ mod tests {
         // Two models serving one name on one node still reject the later one.
         models[1]["status"]["replicas"][0]["ranks"][0]["node"] = json!("b");
         assert_eq!(name_conflicts(&mut models, &served), BTreeSet::from([1]));
+    }
+
+    #[test]
+    fn ha_successor_on_a_node_that_left_the_required_class_is_failed_off_it() {
+        let mut c = cluster();
+        c["spec"]["nodeClasses"] = json!([
+            {"name": "c", "gpu": {"access": "Runtime"}},
+            {"name": "d", "gpu": {"access": "Runtime"}}
+        ]);
+        let mut ns = vec![
+            auto_knode("a", "10.0.0.1", 80),
+            auto_knode("b", "10.0.0.2", 80),
+        ];
+        let mut m = ha_auto_model(json!({"placement": {"mode": "Auto", "nodeClass": "c"}}));
+        m["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+            "ranks": [{"rank": 0, "node": "a", "pod": "demo-0-0", "instanceId": "id0"}],
+            "next": {"reason": "update", "startSeq": 1, "state": "fetching",
+                     "ranks": [{"rank": 0, "node": "b", "pod": "demo-0-0-b"}]}
+        }]});
+        let old_pod = live_named(
+            &run(&m, &c, &ns, NOW),
+            "a",
+            0,
+            None,
+            "10.1.1.1",
+            "Running",
+            true,
+        );
+        m["spec"]["extraArgs"] = json!(["--x"]);
+        let succ = live_named(
+            &run(&m, &c, &ns, NOW),
+            "b",
+            0,
+            Some("demo-0-0-b"),
+            "10.1.1.2",
+            "Running",
+            false,
+        );
+
+        // b leaves class c while the successor loads. A second pass covers a re-rendered pod.
+        ns[1]["status"]["nodeClass"] = json!("d");
+        let out = adv(
+            &run(&m, &c, &ns, NOW),
+            &[old_pod.clone(), succ],
+            &HashMap::new(),
+        );
+        assert_eq!(out.delete, [("demo-0-0-b".to_string(), false)]);
+        m["status"]["replicas"] = Value::Array(out.replicas);
+        let out = adv(
+            &run(&m, &c, &ns, NOW),
+            std::slice::from_ref(&old_pod),
+            &HashMap::new(),
+        );
+        assert!(out.delete.is_empty() && out.create.is_empty());
+        let r = &out.replicas[0];
+        assert_eq!(
+            (&r["state"], &r["endpoint"]),
+            (&json!("running"), &json!("10.1.1.1:8080"))
+        );
+        assert_eq!(
+            (&r["next"]["ranks"], &r["failedNodes"]),
+            (&json!([]), &json!(["b"]))
+        );
     }
 }
