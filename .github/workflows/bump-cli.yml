@@ -1,0 +1,118 @@
+# Checks nightly for a newer stable kindling CLI release and opens or updates
+# a pull request pinning Cargo.toml and Cargo.lock to its release tag.
+name: bump-cli
+
+on:
+  schedule:
+    - cron: '23 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bump-cli
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      BRANCH: chore/bump-kindling-cli
+      HAS_APP: ${{ secrets.RELEASE_PLEASE_APP_ID != '' && secrets.RELEASE_PLEASE_APP_PRIVATE_KEY != '' }}
+    steps:
+      - id: app-token
+        if: env.HAS_APP == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+      - id: check
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/kindlingai/cli/releases/latest --jq .tag_name)
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::unexpected cli release tag: $tag"
+            exit 1
+          fi
+          sha=$(gh api "repos/kindlingai/cli/commits/refs/tags/$tag" --jq .sha)
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::unexpected commit sha for $tag: $sha"
+            exit 1
+          fi
+          cur=$(sed -n 's|.*kindlingai/cli", tag = "\([^"]*\)".*|\1|p' Cargo.toml | head -n 1)
+          if [ -z "$cur" ]; then
+            echo "::error::could not find kindlingai/cli tag pin in Cargo.toml"
+            exit 1
+          fi
+          is_newer=$(python3 - "$cur" "$tag" <<'PY'
+          import re, sys
+
+          def parse(v):
+              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", v)
+              return tuple(int(x) for x in m.groups()) if m else None
+
+          cur_v, new_v = parse(sys.argv[1]), parse(sys.argv[2])
+          print("true" if (cur_v is None or new_v > cur_v) else "false")
+          PY
+          )
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=${GITHUB_REPOSITORY_OWNER}:${BRANCH}" --jq '.[0].number // empty')
+          needed=true
+          if [ "$is_newer" != "true" ]; then
+            echo "main already pins kindling $cur (latest stable is $tag)"
+            needed=false
+          elif [ -n "$pr" ]; then
+            git fetch -q origin "$BRANCH:refs/remotes/origin/$BRANCH"
+            pr_tag=$(git show "origin/$BRANCH:Cargo.toml" | sed -n 's|.*kindlingai/cli", tag = "\([^"]*\)".*|\1|p' | head -n 1)
+            if [ "$pr_tag" = "$tag" ] && git merge-base --is-ancestor HEAD "origin/$BRANCH"; then
+              echo "PR #$pr already pins kindling $tag ($sha) on current main"
+              needed=false
+            fi
+          fi
+          printf 'needed=%s\ntag=%s\nsha=%s\ncur=%s\npr=%s\n' \
+            "$needed" "$tag" "$sha" "$cur" "$pr" >> "$GITHUB_OUTPUT"
+      - if: steps.check.outputs.needed == 'true'
+        uses: ./.github/actions/setup-rust
+      - if: steps.check.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.check.outputs.tag }}
+          SHA: ${{ steps.check.outputs.sha }}
+          CUR: ${{ steps.check.outputs.cur }}
+          PR: ${{ steps.check.outputs.pr }}
+        run: |
+          set -euo pipefail
+          git fetch -q origin "$BRANCH:refs/remotes/origin/$BRANCH" 2>/dev/null || true
+          git checkout -B "$BRANCH"
+          sed -i "s|kindlingai/cli\", tag = \"[^\"]*\"|kindlingai/cli\", tag = \"$TAG\"|g" Cargo.toml
+          cargo update -p kindling
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          title="chore(deps): bump kindling to $TAG"
+          body=$(printf "Updates the %s git tag dependency from %s to %s (%s).\n\nRelease: https://github.com/kindlingai/cli/releases/tag/%s\n" \
+            "\`kindlingai/cli\`" "\`$CUR\`" "\`$TAG\`" "\`$SHA\`" "$TAG")
+          git commit -m "$title" -m "$body"
+          if git show-ref --verify --quiet "refs/remotes/origin/$BRANCH"; then
+            git push --force-with-lease origin "$BRANCH"
+          else
+            git push -u origin "$BRANCH"
+          fi
+          if [ -n "$PR" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" -X PATCH \
+              -f title="$title" -f body="$body" --jq .html_url
+          else
+            gh api "repos/$GITHUB_REPOSITORY/pulls" -X POST \
+              -f title="$title" -f head="$BRANCH" -f base=main -f body="$body" --jq .html_url
+          fi

@@ -1464,8 +1464,8 @@ dependencies = [
 
 [[package]]
 name = "kindling"
-version = "0.4.9"
-source = "git+https://github.com/kindlingai/cli?tag=v0.4.9#b3b67602d2fe0dd2e2d632f7904e30b91c47f754"
+version = "0.7.1"
+source = "git+https://github.com/kindlingai/cli?tag=v0.7.1#0917fe799e48d51b2be6d4ebd84779c2b4ea53b0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1481,6 +1481,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "junction",
+ "libc",
  "ml-dsa",
  "multer",
  "nix",

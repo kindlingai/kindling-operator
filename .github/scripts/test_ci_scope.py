@@ -6,7 +6,7 @@ from ci_scope import scope
 class ScopeTests(unittest.TestCase):
     def test_release_fix_needs_no_build(self):
         self.assertEqual(scope([".github/workflows/release.yml", ".github/workflows/promote.yml",
-                                "docs/releases.md"]), "light")
+                                ".github/workflows/bump-cli.yml", "docs/releases.md"]), "light")
 
     def test_chart_still_runs_with_docs(self):
         self.assertEqual(scope(["charts/kindling-operator/values.yaml", "README.md"]), "chart")
