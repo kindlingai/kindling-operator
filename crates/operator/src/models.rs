@@ -1535,6 +1535,14 @@ fn with_message(mut c: Value, msg: &str) -> Value {
     c
 }
 
+/// Sticky sessions are managed automatically by the operator when a prompt-cache-sensitive
+/// workload (`llm` or `live`) is scaled horizontally (`spec.replicas > 1`).
+pub(crate) fn sticky_sessions_enabled(model: &Value) -> bool {
+    let want = spec_u32(model, "replicas", 1);
+    let workload = s(model, "/spec/workload").unwrap_or("llm");
+    want > 1 && matches!(workload, "llm" | "live")
+}
+
 /// Status of a model that is not reconciled.
 fn rejected(model: &Value, (reason, msg): &Reject, generation: Option<i64>) -> Value {
     let status = &model["status"];
@@ -1555,6 +1563,9 @@ fn rejected(model: &Value, (reason, msg): &Reject, generation: Option<i64>) -> V
     let mut st = status.clone();
     put(&mut st, "conditions", Value::Array(conds));
     put(&mut st, "readyReplicas", json!(0));
+    if let Some(obj) = st.as_object_mut() {
+        obj.remove("stickySessions");
+    }
     if let Some(g) = generation {
         put(&mut st, "observedGeneration", json!(g));
     }
@@ -1610,6 +1621,11 @@ fn finished(model: &Value, replicas: Vec<Value>, ranks: u32, generation: Option<
     put(&mut st, "replicas", Value::Array(replicas));
     put(&mut st, "readyReplicas", json!(running));
     put(&mut st, "conditions", Value::Array(conds));
+    if sticky_sessions_enabled(model) {
+        put(&mut st, "stickySessions", json!(true));
+    } else if let Some(obj) = st.as_object_mut() {
+        obj.remove("stickySessions");
+    }
     if let Some(g) = generation {
         put(&mut st, "observedGeneration", json!(g));
     }
@@ -2919,5 +2935,41 @@ mod tests {
         let (pr, step) = parse_progress(&health_body);
         assert_eq!(pr.map(|Progress(a, b)| (a, b)), Some((4, 10)));
         assert_eq!(step.as_deref(), Some("Loading weights"));
+    }
+
+    #[test]
+    fn operator_manages_sticky_sessions_for_horizontally_scaled_cache_sensitive_models() {
+        let m_single = json!({"spec": {"workload": "llm", "replicas": 1}, "status": {}});
+        assert!(!sticky_sessions_enabled(&m_single));
+        let st_single = finished(&m_single, vec![], 1, Some(1));
+        assert!(st_single.get("stickySessions").is_none());
+
+        let m_scaled = json!({"spec": {"workload": "llm", "replicas": 2}, "status": {}});
+        assert!(sticky_sessions_enabled(&m_scaled));
+        let st_scaled = finished(&m_scaled, vec![], 1, Some(2));
+        assert_eq!(st_scaled["stickySessions"], json!(true));
+
+        // Scaling back down to 1 clears stickySessions from status.
+        let m_down = json!({"spec": {"workload": "llm", "replicas": 1}, "status": st_scaled});
+        let st_down = finished(&m_down, vec![], 1, Some(3));
+        assert!(st_down.get("stickySessions").is_none());
+
+        // Live models also serve multi-turn LLM chat and get sticky sessions when scaled.
+        let m_live = json!({"spec": {"workload": "live", "replicas": 2}, "status": {}});
+        assert!(sticky_sessions_enabled(&m_live));
+
+        // Non-LLM workloads (embed, speech, detect, transcribe) stay unpinned even with replicas > 1.
+        for workload in ["embed", "speech", "detect", "transcribe", "image"] {
+            let m = json!({"spec": {"workload": workload, "replicas": 3}, "status": {}});
+            assert!(
+                !sticky_sessions_enabled(&m),
+                "{workload} should not be sticky"
+            );
+            assert!(
+                finished(&m, vec![], 1, Some(1))
+                    .get("stickySessions")
+                    .is_none()
+            );
+        }
     }
 }

@@ -43,6 +43,7 @@ struct Replica {
     instance_id: String,
     state: String,
     endpoint: Option<String>,
+    sticky: bool,
 }
 
 #[derive(Default)]
@@ -113,6 +114,7 @@ impl KubeRouteTable {
                 _ => (served_name(&m), realtime_card(&m)),
             };
             let workload = m.spec.workload.as_str().to_owned();
+            let sticky = status.sticky_sessions;
             for r in &status.replicas {
                 let Some(instance_id) = r
                     .ranks
@@ -129,6 +131,7 @@ impl KubeRouteTable {
                     instance_id,
                     state: r.state.clone().unwrap_or_default(),
                     endpoint: r.endpoint.clone(),
+                    sticky,
                 });
             }
             names.insert(uid, (generation, model, card));
@@ -164,6 +167,7 @@ impl KubeRouteTable {
                 bearer: bearer.clone(),
                 model_card: r.card,
                 meter: true,
+                sticky: r.sticky,
             });
         }
         out
@@ -894,5 +898,94 @@ mod tests {
         }
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         backend.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_sticks_multi_turn_llm_sessions_when_operator_enables_sticky_sessions() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::{Method, Request, StatusCode};
+        use kindling::{
+            metrics::MetricsStore,
+            proxy::{IdleTracker, ProxyContext, handle_request},
+        };
+
+        let (addr0, hits0, pod0) = mock_pod("replica-0").await;
+        let (addr1, hits1, pod1) = mock_pod("replica-1").await;
+
+        let m = model(
+            "qwen4",
+            json!({
+                "spec": {"workload": "llm", "replicas": 2, "servedModelName": "qwen4"},
+                "status": {
+                    "stickySessions": true,
+                    "replicas": [
+                        {"index": 0, "state": "running", "endpoint": addr0.to_string(),
+                         "ranks": [{"rank": 0, "instanceId": "qwen4-rep-0"}]},
+                        {"index": 1, "state": "running", "endpoint": addr1.to_string(),
+                         "ranks": [{"rank": 0, "instanceId": "qwen4-rep-1"}]}
+                    ]
+                }
+            }),
+        );
+        let t = Arc::new(table(vec![m]));
+        let eps = t.endpoints().await;
+        assert_eq!(eps.len(), 2);
+        assert!(eps.iter().all(|u| u.sticky));
+
+        t.settings.send_modify(|s| s.bind = "127.0.0.1".into());
+        let ctx = ProxyContext::with_route_table(
+            Arc::clone(&t) as Arc<dyn RouteTable>,
+            None,
+            MetricsStore::new(),
+            IdleTracker::new(),
+        );
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+
+        let send = |body: Value| {
+            let ctx = ctx.clone();
+            async move {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(
+                        Full::new(Bytes::from(body.to_string()))
+                            .map_err(|e| match e {})
+                            .boxed(),
+                    )
+                    .unwrap();
+                let resp = handle_request(ctx, peer, req).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let raw = resp.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<Value>(&raw).unwrap()["model"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+
+        // Multi-turn follow-up stays pinned to the exact same replica across 10 turns.
+        let mut msgs = vec![
+            json!({"role": "system", "content": "You are a helpful coding assistant."}),
+            json!({"role": "user", "content": "Help me debug prompt caching."}),
+        ];
+        let first_pod = send(json!({"model": "qwen4", "messages": msgs})).await;
+        for turn in 0..9 {
+            msgs.push(json!({"role": "assistant", "content": format!("reply {turn}")}));
+            msgs.push(json!({"role": "user", "content": format!("follow-up {turn}")}));
+            let next_pod = send(json!({"model": "qwen4", "messages": msgs})).await;
+            assert_eq!(next_pod, first_pod);
+        }
+
+        let (c0, c1) = (hits0.load(Ordering::SeqCst), hits1.load(Ordering::SeqCst));
+        assert_eq!(c0 + c1, 10);
+        assert!(
+            c0 == 10 || c1 == 10,
+            "expected all 10 turns on one pod, got ({c0}, {c1})"
+        );
+
+        pod0.abort();
+        pod1.abort();
     }
 }
