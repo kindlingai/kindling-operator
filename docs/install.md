@@ -155,14 +155,13 @@ To hold automatic channel updates, hash-driven model replica restarts, and menta
 ```yaml
 cluster:
   maintenance:
-    timeZone: America/Los_Angeles
     windows:
       - days: [Sat, Sun]
         start: "02:00"
         durationMinutes: 240
 ```
 
-- `timeZone` is an IANA time zone name (default `UTC`). Each window opens at `start` (`HH:MM`, 24-hour local time) and stays open for `durationMinutes` (1 to 1440) of elapsed time, so a window may cross midnight. On a daylight-saving spring-forward day, a nonexistent start time moves to the next valid instant. Omit `days` or leave it empty to match every day. At most 16 windows are allowed.
+- All times and days are UTC; the portal shows and edits them in your local time. Each window opens on a matching UTC day at `start` (`HH:MM`, 24-hour UTC) and stays open for `durationMinutes` (1 to 1440), so a window may cross midnight. Omit `days` or leave it empty to match every day. At most 16 windows are allowed.
 - Leaving `maintenance` unset or `windows` empty means always open. An invalid schedule counts as closed and sets condition `MaintenanceWindow=False` with reason `Invalid`.
 - Outside the window, the operator keeps the recorded channel versions (listing offered newer versions under `status.maintenance.pending`), holds hash-driven restarts of running model replicas with a message showing the next opening time, and holds mentat pod deletes. A brand-new cluster with no recorded channel version adopts at once, and a replica that started rolling inside the window finishes after it closes.
 - Explicit user actions and recovery are never held: new deployments, scaling, `startSeq` restarts (including portal edits and Restart), failover, crash restarts, cordon and class moves, and rebalancing apply at once. Chart upgrades still roll the operator, gateway, node agents, and loaders through Kubernetes while model pods wait for the window.

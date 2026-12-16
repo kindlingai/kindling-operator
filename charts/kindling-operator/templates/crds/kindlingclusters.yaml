@@ -331,21 +331,17 @@ spec:
                   (unless configured in the portal).
                 nullable: true
                 properties:
-                  timeZone:
-                    default: UTC
-                    description: IANA time zone name (default `UTC`).
-                    type: string
                   windows:
                     default: []
                     description: |-
-                      Recurring windows during which update-driven restarts may start (at most 16).
+                      Recurring UTC windows during which update-driven restarts may start (at most 16).
                       Empty means always open.
                     items:
-                      description: One recurring maintenance window.
+                      description: One recurring maintenance window in UTC.
                       properties:
                         days:
                           default: []
-                          description: Days of the week (`Mon`..`Sun`). Omitted or empty means every day.
+                          description: UTC days of the week (`Mon`..`Sun`) when the window starts. Omitted or empty means every day.
                           items:
                             enum:
                             - Mon
@@ -363,7 +359,7 @@ spec:
                           minimum: 0.0
                           type: integer
                         start:
-                          description: Start time in 24-hour `HH:MM` in `timeZone`.
+                          description: Start time in 24-hour `HH:MM` UTC.
                           type: string
                       required:
                       - durationMinutes

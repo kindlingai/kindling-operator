@@ -374,32 +374,23 @@ pub enum EngineChannel {
 }
 
 /// Cluster-wide maintenance window schedule for update-driven restarts.
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MaintenanceSpec {
-    /// IANA time zone name (default `UTC`).
-    #[serde(default = "d_utc")]
-    pub time_zone: String,
-    /// Recurring windows during which update-driven restarts may start (at most 16).
+    /// Recurring UTC windows during which update-driven restarts may start (at most 16).
     /// Empty means always open.
     #[serde(default)]
     pub windows: Vec<MaintenanceWindow>,
 }
 
-impl Default for MaintenanceSpec {
-    fn default() -> Self {
-        serde_json::from_str("{}").expect("all fields default")
-    }
-}
-
-/// One recurring maintenance window.
+/// One recurring maintenance window in UTC.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MaintenanceWindow {
-    /// Days of the week (`Mon`..`Sun`). Omitted or empty means every day.
+    /// UTC days of the week (`Mon`..`Sun`) when the window starts. Omitted or empty means every day.
     #[serde(default)]
     pub days: Vec<Weekday>,
-    /// Start time in 24-hour `HH:MM` in `timeZone`.
+    /// Start time in 24-hour `HH:MM` UTC.
     pub start: String,
     /// Duration in minutes (`1` to `1440`).
     pub duration_minutes: u32,
@@ -619,9 +610,6 @@ pub struct NodeCounts {
 
 fn d_true() -> bool {
     true
-}
-fn d_utc() -> String {
-    "UTC".into()
 }
 fn d_failover() -> u32 {
     120

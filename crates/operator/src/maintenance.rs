@@ -5,11 +5,7 @@
 //! before the desired state has been loaded treats the window as closed so an operator
 //! restart cannot leak an update.
 
-use chrono::{
-    DateTime, Datelike, Duration, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Timelike, Utc,
-    Weekday,
-};
-use chrono_tz::Tz;
+use chrono::{DateTime, Datelike, Duration, NaiveTime, SecondsFormat, Timelike, Utc, Weekday};
 use kindling_api::{MaintenancePending, MaintenanceSource, MaintenanceState, MaintenanceStatus};
 use serde_json::{Value, json};
 
@@ -56,7 +52,6 @@ impl Window {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Schedule {
-    tz: Tz,
     windows: Vec<Window>,
 }
 
@@ -69,19 +64,17 @@ impl Schedule {
         if self.windows.is_empty() {
             return true;
         }
-        let today = now.with_timezone(&self.tz).date_naive();
+        let today = now.date_naive();
         for w in &self.windows {
-            // Check adjacent local days to cover midnight crossings and DST shifts.
-            for delta in -2..=1 {
+            // Check yesterday and today (UTC) to cover windows crossing midnight (max 1440 min).
+            for delta in -1..=0 {
                 let Some(date) = today.checked_add_signed(Duration::days(delta)) else {
                     continue;
                 };
                 if !w.matches_day(date.weekday()) {
                     continue;
                 }
-                let Some(start) = local_start(self.tz, date, w.start) else {
-                    continue;
-                };
+                let start = date.and_time(w.start).and_utc();
                 let end = start + Duration::minutes(i64::from(w.duration_minutes));
                 if start <= now && now < end {
                     return true;
@@ -95,50 +88,25 @@ impl Schedule {
         if self.windows.is_empty() {
             return None;
         }
-        let today = now.with_timezone(&self.tz).date_naive();
+        let today = now.date_naive();
         let mut best: Option<DateTime<Utc>> = None;
         for w in &self.windows {
-            // 14 days guarantees at least one matching weekday even across a 24 h DST skip.
-            for delta in -1..=14 {
+            for delta in 0..8 {
                 let Some(date) = today.checked_add_signed(Duration::days(delta)) else {
                     continue;
                 };
                 if !w.matches_day(date.weekday()) {
                     continue;
                 }
-                let Some(start) = local_start(self.tz, date, w.start) else {
-                    continue;
-                };
+                let start = date.and_time(w.start).and_utc();
                 if start > now {
                     best = Some(best.map_or(start, |b| b.min(start)));
+                    break;
                 }
             }
         }
         best
     }
-}
-
-/// Maps `(date, time)` in `tz` to a UTC instant; a nonexistent spring-forward time moves to
-/// the next valid instant.
-fn local_start(tz: Tz, date: NaiveDate, time: NaiveTime) -> Option<DateTime<Utc>> {
-    let naive = date.and_time(time);
-    if let Some(dt) = tz.from_local_datetime(&naive).earliest() {
-        return Some(dt.with_timezone(&Utc));
-    }
-    let (mut lo, mut hi) = (0i64, 48 * 3600);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let cand = naive + Duration::seconds(mid);
-        if tz.from_local_datetime(&cand).earliest().is_some() {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    let cand = naive + Duration::seconds(lo);
-    tz.from_local_datetime(&cand)
-        .earliest()
-        .map(|dt| dt.with_timezone(&Utc))
 }
 
 fn parse_weekday(s: &str, portal: bool) -> Option<Weekday> {
@@ -197,25 +165,14 @@ fn parse_schedule(v: &Value, portal: bool) -> Result<Schedule, String> {
     let obj = v
         .as_object()
         .ok_or_else(|| "maintenance must be an object".to_string())?;
-    let (tz_key, dur_key) = if portal {
-        ("time_zone", "duration_minutes")
+    let dur_key = if portal {
+        "duration_minutes"
     } else {
-        ("timeZone", "durationMinutes")
+        "durationMinutes"
     };
-    if portal
-        && let Some(k) = obj
-            .keys()
-            .find(|k| !matches!(k.as_str(), "time_zone" | "windows"))
-    {
+    if portal && let Some(k) = obj.keys().find(|k| k.as_str() != "windows") {
         return Err(format!("maintenance has an unsupported key `{k}`"));
     }
-    let tz = match obj.get(tz_key) {
-        None => chrono_tz::UTC,
-        Some(Value::String(s)) => s
-            .parse::<Tz>()
-            .map_err(|_| format!("unknown time zone `{s}`"))?,
-        Some(_) => return Err(format!("{tz_key} must be a string")),
-    };
     let raw_windows = match obj.get("windows") {
         None => &[][..],
         Some(Value::Array(list)) => list.as_slice(),
@@ -275,7 +232,7 @@ fn parse_schedule(v: &Value, portal: bool) -> Result<Schedule, String> {
             duration_minutes,
         });
     }
-    Ok(Schedule { tz, windows })
+    Ok(Schedule { windows })
 }
 
 pub fn parse_crd(v: &Value) -> Result<Schedule, String> {
@@ -402,27 +359,24 @@ impl Effective {
             MaintenanceState::Unrestricted => "unrestricted",
             MaintenanceState::Invalid => "invalid",
         };
-        let (time_zone, windows) = match &self.schedule {
-            Some(s) => (
-                Some(s.tz.name()),
-                s.windows
-                    .iter()
-                    .map(|w| {
-                        json!({
-                            "days": w.days.iter().map(|d| weekday_lower(*d)).collect::<Vec<_>>(),
-                            "start": format!("{:02}:{:02}", w.start.hour(), w.start.minute()),
-                            "duration_minutes": w.duration_minutes,
-                        })
+        let windows = match &self.schedule {
+            Some(s) => s
+                .windows
+                .iter()
+                .map(|w| {
+                    json!({
+                        "days": w.days.iter().map(|d| weekday_lower(*d)).collect::<Vec<_>>(),
+                        "start": format!("{:02}:{:02}", w.start.hour(), w.start.minute()),
+                        "duration_minutes": w.duration_minutes,
                     })
-                    .collect::<Vec<_>>(),
-            ),
-            None => (None, vec![]),
+                })
+                .collect::<Vec<_>>(),
+            None => vec![],
         };
         json!({
             "source": source,
             "state": state,
             "next_start": self.next_start.map(|t| t.timestamp()),
-            "time_zone": time_zone,
             "windows": windows,
             "pending": {
                 "engine": pending.engine,
@@ -532,13 +486,12 @@ mod tests {
     use super::*;
 
     fn utc(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+        s.parse().unwrap()
     }
 
     #[test]
     fn inside_and_outside_window_and_next_start() {
         let sched = parse_crd(&json!({
-            "timeZone": "UTC",
             "windows": [{"start": "02:00", "durationMinutes": 120}]
         }))
         .unwrap();
@@ -564,10 +517,9 @@ mod tests {
     }
 
     #[test]
-    fn window_crossing_midnight_stays_open_into_next_day() {
+    fn window_crossing_midnight_and_full_day_duration() {
         // Saturday 23:00 UTC for 180 minutes -> closes Sunday 02:00 UTC.
         let sched = parse_crd(&json!({
-            "timeZone": "UTC",
             "windows": [{"days": ["Sat"], "start": "23:00", "durationMinutes": 180}]
         }))
         .unwrap();
@@ -576,17 +528,28 @@ mod tests {
         assert!(sched.open(utc("2026-06-13T23:00:00Z")));
         assert!(sched.open(utc("2026-06-14T01:59:59Z")));
         assert!(!sched.open(utc("2026-06-14T02:00:00Z")));
+        // Day filter applies to the UTC start day, not Sunday.
+        assert!(!sched.open(utc("2026-06-14T23:30:00Z")));
         // Next occurrence is the following Saturday.
         assert_eq!(
             sched.next_start(utc("2026-06-14T02:00:00Z")),
             Some(utc("2026-06-20T23:00:00Z"))
         );
+
+        // Maximum duration (1440 minutes) starting Saturday 12:00 UTC runs until Sunday 12:00 UTC.
+        let full_day = parse_crd(&json!({
+            "windows": [{"days": ["Sat"], "start": "12:00", "durationMinutes": 1440}]
+        }))
+        .unwrap();
+        assert!(!full_day.open(utc("2026-06-13T11:59:59Z")));
+        assert!(full_day.open(utc("2026-06-13T12:00:00Z")));
+        assert!(full_day.open(utc("2026-06-14T11:59:59Z")));
+        assert!(!full_day.open(utc("2026-06-14T12:00:00Z")));
     }
 
     #[test]
     fn day_filter_matches_only_listed_days() {
         let sched = parse_crd(&json!({
-            "timeZone": "UTC",
             "windows": [{"days": ["Sat", "Sun"], "start": "02:00", "durationMinutes": 240}]
         }))
         .unwrap();
@@ -608,59 +571,19 @@ mod tests {
     }
 
     #[test]
-    fn non_utc_timezone_evaluates_local_time() {
-        // America/Los_Angeles in summer (PDT = UTC-7): 02:00 PDT = 09:00 UTC.
-        let sched = parse_crd(&json!({
-            "timeZone": "America/Los_Angeles",
-            "windows": [{"days": ["Sat"], "start": "02:00", "durationMinutes": 60}]
-        }))
-        .unwrap();
-        assert!(!sched.open(utc("2026-06-13T08:59:59Z")));
-        assert!(sched.open(utc("2026-06-13T09:00:00Z")));
-        assert!(sched.open(utc("2026-06-13T09:59:59Z")));
-        assert!(!sched.open(utc("2026-06-13T10:00:00Z")));
-        assert_eq!(
-            sched.next_start(utc("2026-06-13T08:00:00Z")),
-            Some(utc("2026-06-13T09:00:00Z"))
-        );
-    }
-
-    #[test]
-    fn daylight_saving_spring_forward_gap_moves_to_next_valid_instant() {
-        // In America/Los_Angeles, 2026-03-08 jumps from 01:59:59 PST (-08:00) to 03:00:00 PDT (-07:00).
-        // 02:30 local does not exist, so it moves to 03:00 PDT = 10:00 UTC and lasts 60 elapsed minutes.
-        let sched = parse_crd(&json!({
-            "timeZone": "America/Los_Angeles",
-            "windows": [{"days": ["Sun"], "start": "02:30", "durationMinutes": 60}]
-        }))
-        .unwrap();
-        assert!(!sched.open(utc("2026-03-08T09:59:59Z")));
-        assert!(sched.open(utc("2026-03-08T10:00:00Z")));
-        assert!(sched.open(utc("2026-03-08T10:59:59Z")));
-        assert!(!sched.open(utc("2026-03-08T11:00:00Z")));
-        assert_eq!(
-            sched.next_start(utc("2026-03-08T09:00:00Z")),
-            Some(utc("2026-03-08T10:00:00Z"))
-        );
-    }
-
-    #[test]
     fn invalid_inputs_are_rejected_and_count_as_closed() {
         let bad_cases = [
-            json!({"timeZone": "Mars/Olympus", "windows": []}),
-            json!({"timeZone": "", "windows": []}),
-            json!({"timeZone": "UTC", "windows": [{"start": "24:00", "durationMinutes": 60}]}),
-            json!({"timeZone": "UTC", "windows": [{"start": "2:00", "durationMinutes": 60}]}),
-            json!({"timeZone": "UTC", "windows": [{"start": "02:60", "durationMinutes": 60}]}),
-            json!({"timeZone": "UTC", "windows": [{"start": "+2:00", "durationMinutes": 60}]}),
-            json!({"timeZone": "UTC", "windows": [{"start": "02:+5", "durationMinutes": 60}]}),
-            json!({"timeZone": "UTC", "windows": null}),
-            json!({"timeZone": null, "windows": []}),
-            json!({"timeZone": "UTC", "windows": [{"days": null, "start": "02:00", "durationMinutes": 60}]}),
-            json!({"timeZone": "UTC", "windows": [{"start": "02:00", "durationMinutes": 0}]}),
-            json!({"timeZone": "UTC", "windows": [{"start": "02:00", "durationMinutes": 1441}]}),
-            json!({"timeZone": "UTC", "windows": [{"days": ["Funday"], "start": "02:00", "durationMinutes": 60}]}),
-            json!({"timeZone": "UTC", "windows": (0..17).map(|_| json!({"start": "02:00", "durationMinutes": 10})).collect::<Vec<_>>()}),
+            json!({"windows": [{"start": "24:00", "durationMinutes": 60}]}),
+            json!({"windows": [{"start": "2:00", "durationMinutes": 60}]}),
+            json!({"windows": [{"start": "02:60", "durationMinutes": 60}]}),
+            json!({"windows": [{"start": "+2:00", "durationMinutes": 60}]}),
+            json!({"windows": [{"start": "02:+5", "durationMinutes": 60}]}),
+            json!({"windows": null}),
+            json!({"windows": [{"days": null, "start": "02:00", "durationMinutes": 60}]}),
+            json!({"windows": [{"start": "02:00", "durationMinutes": 0}]}),
+            json!({"windows": [{"start": "02:00", "durationMinutes": 1441}]}),
+            json!({"windows": [{"days": ["Funday"], "start": "02:00", "durationMinutes": 60}]}),
+            json!({"windows": (0..17).map(|_| json!({"start": "02:00", "durationMinutes": 10})).collect::<Vec<_>>()}),
         ];
         for bad in bad_cases {
             assert!(parse_crd(&bad).is_err(), "{bad}");
@@ -677,6 +600,7 @@ mod tests {
             assert_eq!(cond["status"], "False");
             assert_eq!(cond["reason"], "Invalid");
         }
+        assert!(parse_portal(&json!({"unknown": "UTC", "windows": []})).is_err());
     }
 
     #[test]
@@ -708,7 +632,6 @@ mod tests {
             "deployments": [],
             "rollout": {
                 "maintenance": {
-                    "time_zone": "UTC",
                     "windows": [{"days": ["sat"], "start": "02:00", "duration_minutes": 240}]
                 }
             }
@@ -721,7 +644,6 @@ mod tests {
         // Spec maintenance wins over portal desired.rollout.maintenance.
         let mut with_spec = portal_spec.clone();
         with_spec["maintenance"] = json!({
-            "timeZone": "UTC",
             "windows": [{"start": "11:00", "durationMinutes": 120}]
         });
         let eff = resolve(&with_spec, &portal_desired, now);
@@ -730,7 +652,7 @@ mod tests {
         assert_eq!(eff.state, MaintenanceState::Open);
 
         // Empty windows in spec -> unrestricted, owned by Cluster.
-        with_spec["maintenance"] = json!({"timeZone": "UTC", "windows": []});
+        with_spec["maintenance"] = json!({"windows": []});
         let eff = resolve(&with_spec, &portal_desired, now);
         assert!(eff.is_open());
         assert_eq!(eff.source, MaintenanceSource::Cluster);

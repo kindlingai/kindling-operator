@@ -2218,16 +2218,13 @@ mod tests {
 
     #[test]
     fn maintenance_from_portal_precedence_validation_and_sync_report() {
-        let now = DateTime::parse_from_rfc3339("2026-06-15T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now: DateTime<Utc> = "2026-06-15T12:00:00Z".parse().unwrap();
         let mut c = cluster();
         c["spec"]["portal"] = json!({"url": "https://app.kindlingai.dev"});
         let desired = json!({
             "deployments": [],
             "rollout": {
                 "maintenance": {
-                    "time_zone": "UTC",
                     "windows": [{"days": ["sat"], "start": "02:00", "duration_minutes": 240}]
                 }
             }
@@ -2259,7 +2256,6 @@ mod tests {
         assert!(rc.get("ha").is_none());
         assert_eq!(rc["maintenance"]["source"], "portal");
         assert_eq!(rc["maintenance"]["state"], "closed");
-        assert_eq!(rc["maintenance"]["time_zone"], "UTC");
         assert_eq!(
             rc["maintenance"]["windows"],
             json!([{"days": ["sat"], "start": "02:00", "duration_minutes": 240}])
@@ -2273,7 +2269,6 @@ mod tests {
         // When spec.maintenance is set, it wins over desired.rollout.maintenance.
         let mut with_spec = c.clone();
         with_spec["spec"]["maintenance"] = json!({
-            "timeZone": "UTC",
             "windows": [{"start": "11:00", "durationMinutes": 120}]
         });
         let eff = maintenance::resolve(&with_spec["spec"], &desired, now);
@@ -2301,8 +2296,7 @@ mod tests {
             "deployments": [],
             "rollout": {
                 "maintenance": {
-                    "time_zone": "Not/A_Zone",
-                    "windows": [{"days": ["sat"], "start": "02:00", "duration_minutes": 60}]
+                    "windows": [{"days": ["sat"], "start": "25:00", "duration_minutes": 60}]
                 }
             }
         });
