@@ -307,21 +307,32 @@ fn ha_storage_allows(config: &Value, model: &Value, existing_pvc: Option<&Value>
     modes.iter().any(|m| m == "ReadWriteMany")
 }
 
-/// Whether `model` mounts no model-data claim, or one with `ReadWriteMany` so two pods can
-/// coexist during an HA rollout.
-pub async fn ha_storage_ok(ctx: &Context, cluster: &Value, model: &Value) -> bool {
+async fn ha_storage_ok_with<F, Fut>(cluster: &Value, model: &Value, get_pvc: F) -> Result<bool>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>>>,
+{
     let config = &cluster["spec"]["storage"]["modelData"];
     let Ok(claim) = select(config, model) else {
-        return false;
+        return Ok(false);
     };
     let Some(claim) = claim else {
-        return true;
+        return Ok(true);
     };
-    let existing = match ctx.get(PVC, &claim.name).await {
-        Ok(pvc) => pvc,
-        Err(_) => return false,
-    };
-    ha_storage_allows(config, model, existing.as_ref())
+    let existing = get_pvc(claim.name).await?;
+    Ok(ha_storage_allows(config, model, existing.as_ref()))
+}
+
+/// Whether `model` mounts no model-data claim, or one with `ReadWriteMany` so two pods can
+/// coexist during an HA rollout. Propagates Kubernetes read errors so a transient API failure
+/// aborts the pass instead of silently disabling HA.
+pub async fn ha_storage_ok(ctx: &Context, cluster: &Value, model: &Value) -> Result<bool> {
+    ha_storage_ok_with(
+        cluster,
+        model,
+        |name| async move { ctx.get(PVC, &name).await },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -482,5 +493,43 @@ mod tests {
         assert!(!ha_storage_allows(&c, &m, Some(&rwo)));
         m["spec"]["replicas"] = json!(0);
         assert!(ha_storage_allows(&c, &m, None));
+    }
+
+    #[tokio::test]
+    async fn ha_storage_ok_propagates_pvc_read_errors() {
+        let cluster = json!({"spec": {"storage": {"modelData": config()}}});
+        let m = model();
+
+        // A transient Kubernetes GET error must propagate instead of silently disabling HA.
+        let err = ha_storage_ok_with(&cluster, &m, |_| async {
+            Err(anyhow::anyhow!("apiserver timeout"))
+        })
+        .await;
+        assert!(err.is_err());
+
+        // Confirmed ReadWriteOnce returns Ok(false); confirmed ReadWriteMany returns Ok(true).
+        let rwo = json!({"spec": {"accessModes": ["ReadWriteOnce"]}});
+        assert!(
+            !ha_storage_ok_with(&cluster, &m, |_| async { Ok(Some(rwo)) })
+                .await
+                .unwrap()
+        );
+        let rwx = json!({"spec": {"accessModes": ["ReadWriteMany"]}});
+        assert!(
+            ha_storage_ok_with(&cluster, &m, |_| async { Ok(Some(rwx)) })
+                .await
+                .unwrap()
+        );
+
+        // No model-data claim selected returns Ok(true) without calling get_pvc.
+        let mut llm = m;
+        llm["spec"]["workload"] = json!("llm");
+        assert!(
+            ha_storage_ok_with(&cluster, &llm, |_| async {
+                Err(anyhow::anyhow!("must not be called"))
+            })
+            .await
+            .unwrap()
+        );
     }
 }

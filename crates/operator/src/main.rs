@@ -213,7 +213,7 @@ async fn reconcile(
         let eligible = maintenance::effective_ha(cluster, m)
             && m["spec"]["placement"]["mode"] == "Auto"
             && m["spec"]["ranks"].as_u64().unwrap_or(1) == 1
-            && storage::ha_storage_ok(ctx, cluster, m).await;
+            && storage::ha_storage_ok(ctx, cluster, m).await?;
         m["haEligible"] = json!(eligible);
     }
     let slots = if models[..valid]

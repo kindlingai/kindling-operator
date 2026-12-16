@@ -333,7 +333,6 @@ pub fn place(
         .iter()
         .map(|n| !n["spec"]["schedulable"].as_bool().unwrap_or(true))
         .collect();
-    let node_ready = |n: &str| idx.get(n).is_some_and(|&i| ready(&nodes[i]));
     let hard_lost = |n: &str| idx.get(n).is_none_or(|&i| dead[i]);
 
     for pod in pods {
@@ -366,20 +365,13 @@ pub fn place(
             continue;
         };
         let ha = crate::maintenance::ha_eligible(cluster, model);
-        // Cordoned or wrong-class nodes move; with HA on a Ready node, open `next` instead.
+        // Cordoned or wrong-class nodes move; with HA, open `next` until the node is hard lost.
         let soft_move = |n: &str| {
             idx.get(n)
                 .is_some_and(|&i| unschedulable[i] || !req.class_ok(&infos[i].class))
         };
         todo.extend(sync_replicas(
-            model,
-            mi,
-            req.ranks,
-            ha,
-            &hard_lost,
-            &soft_move,
-            &node_ready,
-            now,
+            model, mi, req.ranks, ha, &hard_lost, &soft_move, now,
         ));
         reqs.insert(mi, req);
     }
@@ -559,9 +551,9 @@ fn assign_successor(
 
 /// Reconciles `status.replicas` of an Auto model with `spec.replicas`: creates missing entries,
 /// drops surplus ones and unplaces replicas that lost a node (`hard_lost`), changed `ranks` or
-/// crashed on their node. For a cordoned or wrong-class Ready node (`soft_move`), opens `next`
-/// on an HA-eligible running replica instead of unplacing it. Returns the replicas (and
-/// unplaced successors) that need nodes.
+/// crashed on their node. For a cordoned or wrong-class node that is not hard lost (`soft_move`),
+/// opens `next` on an HA-eligible running replica instead of unplacing it. Returns the replicas
+/// (and unplaced successors) that need nodes.
 #[allow(clippy::too_many_arguments)]
 fn sync_replicas(
     model: &mut Value,
@@ -570,7 +562,6 @@ fn sync_replicas(
     ha: bool,
     hard_lost: &dyn Fn(&str) -> bool,
     soft_move: &dyn Fn(&str) -> bool,
-    node_ready: &dyn Fn(&str) -> bool,
     now: i64,
 ) -> Vec<Todo> {
     let replicas = model["spec"]["replicas"].as_u64().unwrap_or(1) as usize;
@@ -644,12 +635,8 @@ fn sync_replicas(
             continue;
         }
 
-        let ha_move = any_soft_move
-            && !rank_count_changed
-            && !crashed
-            && !any_hard_lost
-            && ha_serving
-            && ranks[0]["node"].as_str().is_some_and(node_ready);
+        let ha_move =
+            any_soft_move && !rank_count_changed && !crashed && !any_hard_lost && ha_serving;
 
         if ha_move {
             if !e["next"].is_object() {
@@ -687,6 +674,13 @@ fn sync_replicas(
             }
         }
 
+        // Cancel a `move` rollout once the node is schedulable and of the right class again.
+        if ha && !any_soft_move && e["next"].is_object() && e["next"]["reason"] == "move" {
+            let o = object(&mut e);
+            o.remove("next");
+            o.remove("updating");
+        }
+
         if ha && e["next"].is_object() {
             let next_ranks = array(&e["next"]["ranks"]).to_vec();
             if !next_ranks.is_empty()
@@ -695,6 +689,16 @@ fn sync_replicas(
                     .as_str()
                     .is_none_or(|n| hard_lost(n) || soft_move(n))
             {
+                if let Some(node) = next_ranks[0]["node"].as_str().filter(|s| !s.is_empty()) {
+                    let mut failed: Vec<String> = array(&e["failedNodes"])
+                        .iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect();
+                    if !failed.iter().any(|f| f == node) {
+                        failed.push(node.to_string());
+                    }
+                    e["failedNodes"] = json!(failed);
+                }
                 let next = object(&mut e["next"]);
                 next.insert("ranks".into(), json!([]));
                 next.insert("state".into(), "pending".into());
@@ -813,6 +817,14 @@ fn assignments(model: &Value) -> Vec<(usize, usize, String, u64, String)> {
                         ));
                     }
                 }
+            }
+            if let Some(e) = entry
+                && e["retiring"].is_object()
+                && e["retiring"]["goneAt"].is_null()
+                && let Some(node) = e["retiring"]["node"].as_str()
+                && let Some(pod) = e["retiring"]["pod"].as_str().filter(|s| !s.is_empty())
+            {
+                out.push((replica, 0, node.to_string(), 0, pod.to_string()));
             }
         } else {
             for (rank, node) in array(&model["spec"]["placement"]["nodes"][replica])
@@ -936,7 +948,10 @@ fn collect_victims(
         }
         let ha_model = crate::maintenance::ha_eligible(cluster, &models[mi]);
         for (pos, r) in array(&models[mi]["status"]["replicas"]).iter().enumerate() {
-            if r["state"].as_str() == Some("failed") || r["next"].is_object() {
+            if r["state"].as_str() == Some("failed")
+                || r["next"].is_object()
+                || r["retiring"].is_object()
+            {
                 continue;
             }
             if let Some(placed) = r["placedAt"].as_str().and_then(parse_rfc3339)
@@ -1040,11 +1055,12 @@ fn try_rebalance(
         return None;
     }
 
-    // While any HA victim is still moving for rebalancing, wait without planning another move.
+    // While any HA victim is still moving or retiring its source pod for rebalancing,
+    // wait without planning another move.
     let mut in_flight: Vec<String> = vec![];
     for m in models.iter() {
         for r in array(&m["status"]["replicas"]) {
-            if r["next"]["reason"] == "rebalancing" {
+            if r["next"]["reason"] == "rebalancing" || r["retiring"].is_object() {
                 let n = name(m).to_string();
                 if !in_flight.contains(&n) {
                     in_flight.push(n);
@@ -2534,17 +2550,133 @@ mod tests {
         assert_eq!(models[2]["status"]["replicas"][0]["reason"], "rebalancing");
         assert_eq!(node_of(&models[2], 0, 0), None);
 
-        // Pass 3: small finishes swapping to b and retires its old pod on a; big now fits on a!
+        // Pass 3: small swapped to b (clearing next), but its old pod small-0-0 is still retiring
+        // on a and live free memory on a/b has not updated yet. Big must keep waiting without
+        // evicting small2 from b to a.
         models[0]["status"]["replicas"][0] = json!({
             "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.2:8080",
             "placedAt": rfc3339(NOW + 20),
-            "ranks": [{"rank": 0, "node": "b", "pod": "small-0-0-b", "instanceId": "small0000001"}]
+            "ranks": [{"rank": 0, "node": "b", "pod": "small-0-0-b", "instanceId": "small0000001"}],
+            "retiring": {"node": "a", "pod": "small-0-0"}
         });
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW + 22);
+        assert_eq!(node_of(&models[1], 0, 0).as_deref(), Some("b"));
+        assert!(models[1]["status"]["replicas"][0].get("next").is_none());
+        assert_eq!(models[2]["status"]["replicas"][0]["reason"], "rebalancing");
+        assert_eq!(node_of(&models[2], 0, 0), None);
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 20 * GIB);
+
+        // Pass 4: small-0-0 exits and node telemetry updates -> retiring clears and big fits on a!
+        models[0]["status"]["replicas"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("retiring");
         nodes[0]["status"]["live"]["deviceFreeBytes"] = json!(95 * GIB);
         nodes[1]["status"]["live"]["deviceFreeBytes"] = json!(45 * GIB);
         place(&cluster, &mut nodes, &mut models, &[], &[], NOW + 25);
         assert_eq!(node_of(&models[2], 0, 0).as_deref(), Some("a"));
         assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("b"));
         assert_eq!(nodes[0]["status"]["allocatedBytes"], 80 * GIB);
+    }
+
+    #[test]
+    fn ha_gpu_resource_slot_accounting_after_swap_with_b_pod() {
+        let mut c = cluster();
+        c["spec"]["nodeClasses"][0]["gpu"] =
+            json!({"access": "Resource", "resourceName": "nvidia.com/gpu"});
+        let kube2 = vec![
+            json!({"metadata": {"name": "a"}, "status": {"allocatable": {"nvidia.com/gpu": "2"}}}),
+        ];
+        let kube1 = vec![
+            json!({"metadata": {"name": "a"}, "status": {"allocatable": {"nvidia.com/gpu": "1"}}}),
+        ];
+
+        // After an HA swap, `m` survives on node `a` under the `-b` pod name (`m-0-0-b`), and the
+        // live pod list contains that `-b` pod (the old `m-0-0` is already retired).
+        let live_b = json!({
+            "metadata": {"name": "m-0-0-b", "namespace": "ns", "labels": {MODEL_LABEL: "m"}},
+            "spec": {"nodeName": "a"},
+            "status": {"phase": "Running"}
+        });
+        let mut m = model("m", 40, 1);
+        m["spec"]["rollout"] = json!({"highAvailability": true});
+        m["status"]["replicas"] = json!([{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.2:8080",
+            "ranks": [{"rank": 0, "node": "a", "pod": "m-0-0-b", "instanceId": "id0"}]
+        }]);
+
+        // 1. On a 2-slot node, `m-0-0-b` must consume 1 slot (not 2 via double-counting `m-0-0`
+        // and `m-0-0-b`), so a second model fits while a third is blocked by GPU slots.
+        let mut nodes = vec![node("a", 100, "10.0.0.1")];
+        let mut models = vec![m.clone(), model("other", 20, 1), model("third", 20, 1)];
+        place(
+            &c,
+            &mut nodes,
+            &mut models,
+            &kube2,
+            std::slice::from_ref(&live_b),
+            NOW,
+        );
+        assert_eq!(node_of(&models[1], 0, 0).as_deref(), Some("a"));
+        assert_eq!(node_of(&models[2], 0, 0), None);
+        assert!(
+            models[2]["status"]["replicas"][0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("GPU slots full (2/2)"),
+            "{:?}",
+            models[2]["status"]["replicas"][0]["message"]
+        );
+
+        // 2. Starting a second HA rollout of `m` (successor `m-0-0`) fits into slot 2 of 2, and
+        // charges both `m-0-0-b` and `m-0-0` so another model cannot also squeeze in.
+        let mut m_roll = m.clone();
+        m_roll["status"]["replicas"][0]["next"] =
+            json!({"reason": "update", "startSeq": 1, "state": "pending", "ranks": []});
+        let mut nodes = vec![node("a", 100, "10.0.0.1")];
+        let mut models = vec![m_roll.clone(), model("other", 20, 1)];
+        place(
+            &c,
+            &mut nodes,
+            &mut models,
+            &kube2,
+            std::slice::from_ref(&live_b),
+            NOW,
+        );
+        assert_eq!(
+            models[0]["status"]["replicas"][0]["next"]["ranks"][0]["node"],
+            "a"
+        );
+        assert_eq!(
+            models[0]["status"]["replicas"][0]["next"]["ranks"][0]["pod"],
+            "m-0-0"
+        );
+        assert_eq!(node_of(&models[1], 0, 0), None);
+        assert!(
+            models[1]["status"]["replicas"][0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("GPU slots full (2/2)"),
+            "{:?}",
+            models[1]["status"]["replicas"][0]["message"]
+        );
+
+        // 3. On a 1-slot node, `m`'s successor (`m-0-0`) is never treated as holding `m-0-0-b`'s
+        // slot, so it stays pending with GPU slots full (1/1).
+        let mut nodes = vec![node("a", 100, "10.0.0.1")];
+        let mut models = vec![m_roll];
+        place(&c, &mut nodes, &mut models, &kube1, &[live_b], NOW);
+        assert_eq!(
+            models[0]["status"]["replicas"][0]["next"]["ranks"],
+            json!([])
+        );
+        assert!(
+            models[0]["status"]["replicas"][0]["next"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("GPU slots full (1/1)"),
+            "{:?}",
+            models[0]["status"]["replicas"][0]["next"]["message"]
+        );
     }
 }

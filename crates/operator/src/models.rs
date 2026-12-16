@@ -1070,6 +1070,33 @@ fn replica(
     };
     let kill_all = |out: &mut Out, ps: &[&Value]| ps.iter().for_each(|p| kill(out, p));
 
+    // Keep a rebalancing retirement marker until the old pod is gone and capacity is observed.
+    if r["retiring"].is_object() {
+        let ret_pod = s(&r["retiring"], "/pod");
+        let ret_node = s(&r["retiring"], "/node");
+        let still_alive = ret_pod.is_some_and(|rp| {
+            mine.iter()
+                .any(|p| name(p) == rp && !matches!(phase(p), "Failed" | "Succeeded"))
+        });
+        if !still_alive {
+            let node_obs = ret_node
+                .and_then(|rn| run.node(rn))
+                .and_then(|n| parse_ts(n, "/status/live/observedAt"));
+            let gone_at = parse_ts(&r["retiring"], "/goneAt");
+            let observed_after = match (node_obs, gone_at) {
+                (Some(obs_ts), Some(gone)) => obs_ts > gone || now - gone >= run.failover(),
+                (Some(_), None) => {
+                    put(&mut r["retiring"], "goneAt", json!(ts(now)));
+                    false
+                }
+                (None, _) => true,
+            };
+            if observed_after {
+                del(&mut r, &["retiring"]);
+            }
+        }
+    }
+
     if assigned.len() != ranks as usize {
         kill_all(out, mine);
         // Placement owns state and reason of an unplaced replica (`pending`/`no_fit`, or the old failure).
@@ -1180,6 +1207,15 @@ fn replica(
         if r["next"].is_object() && !old_running {
             // The old pod stopped serving while a successor exists: swap at once if placed.
             if let Some(next_node) = s(&r["next"]["ranks"][0], "/node").map(String::from) {
+                if r["next"]["reason"] == "rebalancing"
+                    && let Some(old_pod) = keep.first()
+                {
+                    put(
+                        &mut r,
+                        "retiring",
+                        json!({"node": assigned[0], "pod": name(old_pod)}),
+                    );
+                }
                 kill_all(out, &keep);
                 let next_seq = n(&r["next"], "/startSeq").unwrap_or(start_seq);
                 put(&mut r, "startSeq", json!(next_seq));
@@ -1231,6 +1267,7 @@ fn replica(
                 i,
                 &mut r,
                 &mut rank_vals[0],
+                keep[0],
                 &next_pods,
                 obs,
                 out,
@@ -1405,11 +1442,45 @@ fn advance_next(
     i: u32,
     r: &mut Value,
     cur_rank: &mut Value,
+    cur_pod: &Value,
     next_pods: &[&Value],
     obs: &HashMap<String, Obs>,
     out: &mut Out,
     start_seq: u64,
 ) -> Option<Value> {
+    let reason = r["next"]["reason"].as_str().unwrap_or_default().to_string();
+    let cur_node_name = s(cur_rank, "/node").unwrap_or_default().to_string();
+    // Cancel an in-flight rollout once the serving pod already satisfies the desired state or move reason.
+    let cancel = match reason.as_str() {
+        "update" | "restart" => run.node(&cur_node_name).is_some_and(|node| {
+            let mut want_in = run.input(node, i, 0, 1, 0, 0, "");
+            want_in.start_seq = start_seq;
+            let want = mp::pod(&want_in);
+            ann(cur_pod, mp::ANN_HASH) == ann(&want, mp::ANN_HASH)
+                && ann(cur_pod, mp::ANN_START_SEQ) == Some(&start_seq.to_string())
+        }),
+        "move" => run.node(&cur_node_name).is_some_and(|node| {
+            let node_cls = class(&run.cluster["spec"], node)["name"]
+                .as_str()
+                .unwrap_or_default();
+            node["spec"]["schedulable"] != false
+                && s(run.model, "/spec/placement/nodeClass").is_none_or(|want| want == node_cls)
+        }),
+        _ => false,
+    };
+    if cancel {
+        for np in next_pods {
+            if !deleting(np) {
+                out.delete.push((
+                    name(np).to_string(),
+                    !run.node_ok(ann(np, mp::ANN_NODE).unwrap_or_default()),
+                ));
+            }
+        }
+        del(r, &["next", "updating"]);
+        return None;
+    }
+
     let next_seq = n(&r["next"], "/startSeq").unwrap_or(start_seq);
     if next_seq != start_seq {
         // A newer startSeq supersedes any in-flight successor and clears failedNodes.
@@ -1422,15 +1493,11 @@ fn advance_next(
             }
         }
         del(r, &["failedNodes"]);
-        let reason = if r["next"]["reason"] == "move" {
-            "move"
-        } else {
-            "restart"
-        };
+        let next_reason = if reason == "move" { "move" } else { "restart" };
         put(
             r,
             "next",
-            json!({"reason": reason, "startSeq": start_seq, "ranks": [], "state": "pending"}),
+            json!({"reason": next_reason, "startSeq": start_seq, "ranks": [], "state": "pending"}),
         );
         return None;
     }
@@ -1454,8 +1521,26 @@ fn advance_next(
         del(&mut r["next"], &["catalogWait"]);
     };
 
+    let Some(next_node) = run.node(&next_node_name) else {
+        fail_successor(r, out, format!("node {next_node_name} is not joined"));
+        return None;
+    };
+    let mut succ_in = run.input(next_node, i, 0, 1, 0, 0, "");
+    succ_in.start_seq = next_seq;
+    let want_succ = mp::pod_named(&succ_in, Some(&next_pod_name));
+
     if let Some(np) = next_pod {
         if deleting(np) {
+            put(&mut r["next"], "state", json!("pending"));
+            put(&mut r["next"]["ranks"][0], "state", json!("pending"));
+            return None;
+        }
+        // Verify the successor pod matches the current desired spec and startSeq before promoting.
+        if ann(np, mp::ANN_HASH) != ann(&want_succ, mp::ANN_HASH)
+            || ann(np, mp::ANN_START_SEQ) != Some(&next_seq.to_string())
+        {
+            out.delete
+                .push((name(np).to_string(), !run.node_ok(&next_node_name)));
             put(&mut r["next"], "state", json!("pending"));
             put(&mut r["next"]["ranks"][0], "state", json!("pending"));
             return None;
@@ -1475,6 +1560,13 @@ fn advance_next(
             put(&mut swapped, "placedAt", json!(ts(run.now)));
             put(&mut swapped, "state", json!("running"));
             del(&mut swapped, &["next", "reason", "message", "catalogWait"]);
+            if reason == "rebalancing" {
+                put(
+                    &mut swapped,
+                    "retiring",
+                    json!({"node": cur_node_name, "pod": name(cur_pod)}),
+                );
+            }
             match sv.endpoint {
                 Some(ep) => put(&mut swapped, "endpoint", json!(ep)),
                 None => del(&mut swapped, &["endpoint"]),
@@ -1500,7 +1592,7 @@ fn advance_next(
         }
     }
 
-    // Successor has not run yet: fail it off this node if the node disappeared, was cordoned,
+    // Successor has not run yet: fail it off this node if the node was cordoned
     // or stayed not Ready past the failover window.
     let dead = !run.node_ok(&next_node_name);
     match (
@@ -1515,10 +1607,6 @@ fn advance_next(
         (false, true) => del(&mut r["next"]["ranks"][0], &["nodeNotReadySince"]),
         _ => {}
     }
-    let Some(next_node) = run.node(&next_node_name) else {
-        fail_successor(r, out, format!("node {next_node_name} is not joined"));
-        return None;
-    };
     if run
         .cordoned(std::slice::from_ref(&next_node_name))
         .is_some()
@@ -1538,10 +1626,6 @@ fn advance_next(
         fail_successor(r, out, format!("node {next_node_name} is not ready"));
         return None;
     }
-
-    let mut succ_in = run.input(next_node, i, 0, 1, 0, 0, "");
-    succ_in.start_seq = next_seq;
-    let want_succ = mp::pod_named(&succ_in, Some(&next_pod_name));
 
     let Some(np) = next_pod else {
         if dead {
@@ -1573,15 +1657,6 @@ fn advance_next(
         del(&mut r["next"]["ranks"][0], &["progress", "step", "detail"]);
         return None;
     };
-
-    if ann(np, mp::ANN_HASH) != ann(&want_succ, mp::ANN_HASH)
-        || ann(np, mp::ANN_START_SEQ) != Some(&next_seq.to_string())
-    {
-        out.delete.push((name(np).to_string(), dead));
-        put(&mut r["next"], "state", json!("pending"));
-        put(&mut r["next"]["ranks"][0], "state", json!("pending"));
-        return None;
-    }
 
     let sv = head_verdict(np, obs);
     put(&mut r["next"], "state", json!(sv.state));
@@ -3794,9 +3869,14 @@ mod tests {
     #[test]
     fn ha_start_seq_raise_opens_next_one_replica_at_a_time_without_resetting_entry() {
         let mut c = cluster();
+        c["spec"]["nodeClasses"][0]["gpu"] = json!({"access": "Runtime"});
+        c["spec"]["nodeClasses"][0]["headroomBytes"] = json!(0);
         // Maintenance window closed: startSeq restart must still open next.
         c["spec"]["_maintenance"] = json!({"open": false, "nextStart": "2026-06-20T02:00:00Z"});
-        let ns = nodes();
+        let mut ns = vec![
+            auto_knode("a", "10.0.0.1", 100),
+            auto_knode("b", "10.0.0.2", 100),
+        ];
         let mut m = ha_auto_model(json!({"replicas": 2, "startSeq": 1}));
         m["status"] = json!({"replicas": [
             {
@@ -3828,9 +3908,12 @@ mod tests {
             true,
         );
 
-        // Raise startSeq to 2: replica 0 opens next (keeping old state/endpoint/startSeq and
-        // clearing failedNodes); replica 1 waits because Roll::allow serializes them.
+        // Pass 1: raise startSeq to 2 -> replica 0 opens next (keeping old state/endpoint/startSeq
+        // and clearing failedNodes); replica 1 waits because Roll::allow serializes them.
         m["spec"]["startSeq"] = json!(2);
+        let mut ms = vec![m.clone()];
+        crate::placement::place(&c, &mut ns, &mut ms, &[], &[p0.clone(), p1.clone()], NOW);
+        m = ms.pop().unwrap();
         let out = adv(
             &run(&m, &c, &ns, NOW),
             &[p0.clone(), p1.clone()],
@@ -3846,19 +3929,173 @@ mod tests {
         assert_eq!(r0["next"]["reason"], "restart");
         assert_eq!(r0["next"]["startSeq"], 2);
         assert_eq!(r0["next"]["ranks"], json!([]));
-
         let r1 = &out.replicas[1];
         assert_eq!(r1["state"], "running");
         assert_eq!(r1["startSeq"], 1);
         assert!(r1.get("next").is_none());
         assert!(r1.get("updating").is_none());
-
-        // On the next pass while replica 0 still has `next`, replica 1 still does not open `next`.
         m["status"]["replicas"] = Value::Array(out.replicas);
-        let out = adv(&run(&m, &c, &ns, NOW + 5), &[p0, p1], &HashMap::new());
+
+        // Pass 2: place picks node a for replica 0's successor; advance creates demo-0-0-b;
+        // replica 1 still waits.
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[p0.clone(), p1.clone()],
+            NOW + 5,
+        );
+        m = ms.pop().unwrap();
+        assert_eq!(m["status"]["replicas"][0]["next"]["ranks"][0]["node"], "a");
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 5),
+            &[p0.clone(), p1.clone()],
+            &HashMap::new(),
+        );
         assert!(out.delete.is_empty());
+        assert_eq!(out.create.len(), 1);
+        assert_eq!(out.create[0]["metadata"]["name"], "demo-0-0-b");
+        assert_eq!(ann(&out.create[0], mp::ANN_START_SEQ), Some("2"));
         assert!(out.replicas[0]["next"].is_object());
         assert!(out.replicas[1].get("next").is_none());
+        let mut p0_b = out.create[0].clone();
+        p0_b["metadata"]["creationTimestamp"] = json!(ts(NOW + 5));
+        p0_b["status"] = json!({"phase": "Running", "podIP": "10.1.1.3",
+            "conditions": [{"type": "Ready", "status": "True"}]});
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Pass 3: demo-0-0-b turns Ready -> replica 0 swaps (startSeq 2, keeps id0, deletes
+        // nothing yet); replica 1 still waits on this pass because replica 0 was busy in prev.
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[p0.clone(), p0_b.clone(), p1.clone()],
+            NOW + 15,
+        );
+        m = ms.pop().unwrap();
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 15),
+            &[p0.clone(), p0_b.clone(), p1.clone()],
+            &HashMap::new(),
+        );
+        assert!(out.delete.is_empty() && out.create.is_empty());
+        assert_eq!(out.replicas[0]["state"], "running");
+        assert_eq!(out.replicas[0]["startSeq"], 2);
+        assert_eq!(out.replicas[0]["endpoint"], "10.1.1.3:8080");
+        assert_eq!(out.replicas[0]["ranks"][0]["pod"], "demo-0-0-b");
+        assert_eq!(out.replicas[0]["ranks"][0]["instanceId"], "id0");
+        assert!(out.replicas[0].get("next").is_none());
+        assert!(out.replicas[0].get("updating").is_none());
+        assert!(out.replicas[1].get("next").is_none());
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Pass 4: replica 0 retires demo-0-0, and replica 1 now opens its successor.
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[p0.clone(), p0_b.clone(), p1.clone()],
+            NOW + 20,
+        );
+        m = ms.pop().unwrap();
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 20),
+            &[p0, p0_b.clone(), p1.clone()],
+            &HashMap::new(),
+        );
+        assert_eq!(out.delete, [("demo-0-0".to_string(), false)]);
+        assert!(out.create.is_empty());
+        assert_eq!(out.replicas[1]["state"], "running");
+        assert_eq!(out.replicas[1]["startSeq"], 1);
+        assert_eq!(out.replicas[1]["endpoint"], "10.1.1.2:8080");
+        assert_eq!(out.replicas[1]["updating"], true);
+        assert_eq!(out.replicas[1]["next"]["reason"], "restart");
+        assert_eq!(out.replicas[1]["next"]["startSeq"], 2);
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Pass 5: demo-0-0 is gone; place picks node b for replica 1's successor; advance creates
+        // demo-1-0-b.
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[p0_b.clone(), p1.clone()],
+            NOW + 25,
+        );
+        m = ms.pop().unwrap();
+        assert_eq!(m["status"]["replicas"][1]["next"]["ranks"][0]["node"], "b");
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 25),
+            &[p0_b.clone(), p1.clone()],
+            &HashMap::new(),
+        );
+        assert!(out.delete.is_empty());
+        assert_eq!(out.create.len(), 1);
+        assert_eq!(out.create[0]["metadata"]["name"], "demo-1-0-b");
+        assert_eq!(ann(&out.create[0], mp::ANN_START_SEQ), Some("2"));
+        let mut p1_b = out.create[0].clone();
+        p1_b["metadata"]["creationTimestamp"] = json!(ts(NOW + 25));
+        p1_b["status"] = json!({"phase": "Running", "podIP": "10.1.1.4",
+            "conditions": [{"type": "Ready", "status": "True"}]});
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Pass 6: demo-1-0-b turns Ready -> replica 1 swaps (startSeq 2, keeps id1, deletes
+        // nothing yet).
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[p0_b.clone(), p1.clone(), p1_b.clone()],
+            NOW + 35,
+        );
+        m = ms.pop().unwrap();
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 35),
+            &[p0_b.clone(), p1.clone(), p1_b.clone()],
+            &HashMap::new(),
+        );
+        assert!(out.delete.is_empty() && out.create.is_empty());
+        assert_eq!(out.replicas[1]["state"], "running");
+        assert_eq!(out.replicas[1]["startSeq"], 2);
+        assert_eq!(out.replicas[1]["endpoint"], "10.1.1.4:8080");
+        assert_eq!(out.replicas[1]["ranks"][0]["pod"], "demo-1-0-b");
+        assert_eq!(out.replicas[1]["ranks"][0]["instanceId"], "id1");
+        assert!(out.replicas[1].get("next").is_none());
+        assert!(out.replicas[1].get("updating").is_none());
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Pass 7: replica 1 retires demo-1-0; both replicas now serve at startSeq 2.
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[p0_b.clone(), p1.clone(), p1_b.clone()],
+            NOW + 40,
+        );
+        m = ms.pop().unwrap();
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 40),
+            &[p0_b, p1, p1_b],
+            &HashMap::new(),
+        );
+        assert_eq!(out.delete, [("demo-1-0".to_string(), false)]);
+        assert!(out.create.is_empty());
+        assert_eq!(out.replicas[0]["startSeq"], 2);
+        assert_eq!(out.replicas[1]["startSeq"], 2);
+        assert!(!updating(&out.replicas));
     }
 
     #[test]
@@ -4008,8 +4245,110 @@ mod tests {
         assert_eq!(out.create[0]["metadata"]["name"], "demo-0-0-b");
         m["status"]["replicas"] = Value::Array(out.replicas);
 
-        // 2. If node b is cordoned before the successor runs, its pod is deleted, b is added to
-        // failedNodes, and next.ranks is cleared while old_pod keeps serving.
+        // 2. If node b is cordoned before the successor runs, going through `place` first must
+        // record b in failedNodes, clear next.ranks, delete the successor pod, keep old_pod
+        // serving, and never retry b at the same startSeq once b is uncordoned.
+        let mut c_auto = cluster();
+        c_auto["spec"]["nodeClasses"][0]["gpu"] = json!({"access": "Runtime"});
+        c_auto["spec"]["nodeClasses"][0]["headroomBytes"] = json!(0);
+        let mut auto_ns = vec![
+            auto_knode("a", "10.0.0.1", 10),
+            auto_knode("b", "10.0.0.2", 80),
+        ];
+        let succ_loading = live_named(
+            &run(&m, &c_auto, &auto_ns, NOW),
+            "b",
+            0,
+            Some("demo-0-0-b"),
+            "10.1.1.2",
+            "Running",
+            false,
+        );
+        auto_ns[1]["spec"]["schedulable"] = json!(false);
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c_auto,
+            &mut auto_ns,
+            &mut ms,
+            &[],
+            &[old_pod.clone(), succ_loading.clone()],
+            NOW,
+        );
+        m = ms.pop().unwrap();
+        let out = adv(
+            &run(&m, &c_auto, &auto_ns, NOW),
+            &[old_pod.clone(), succ_loading.clone()],
+            &HashMap::new(),
+        );
+        assert_eq!(out.delete, [("demo-0-0-b".to_string(), false)]);
+        assert_eq!(out.replicas[0]["state"], "running");
+        assert_eq!(out.replicas[0]["failedNodes"], json!(["b"]));
+        assert_eq!(out.replicas[0]["next"]["ranks"], json!([]));
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Once b is uncordoned, placement must remember b failed at this startSeq and not retry it.
+        auto_ns[1]["spec"]["schedulable"] = json!(true);
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c_auto,
+            &mut auto_ns,
+            &mut ms,
+            &[],
+            std::slice::from_ref(&old_pod),
+            NOW + 5,
+        );
+        m = ms.pop().unwrap();
+        assert_eq!(m["status"]["replicas"][0]["next"]["ranks"], json!([]));
+        assert!(
+            m["status"]["replicas"][0]["next"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("b: previous start failed"),
+            "{:?}",
+            m["status"]["replicas"][0]["next"]
+        );
+
+        // 3. Turning HA off mid-replacement drops next, deletes the successor pod, and falls back
+        // to restarting the old pod in place.
+        m["spec"]["rollout"] = json!({"highAvailability": false});
+        let out = adv(
+            &run(&m, &c_auto, &auto_ns, NOW + 10),
+            &[old_pod, succ_loading],
+            &HashMap::new(),
+        );
+        assert!(out.replicas[0].get("next").is_none());
+        let deleted: Vec<&str> = out.delete.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(deleted.contains(&"demo-0-0-b"));
+        assert!(deleted.contains(&"demo-0-0"));
+    }
+
+    #[test]
+    fn ha_transient_not_ready_blip_keeps_serving_pod_until_failover() {
+        let mut c = cluster();
+        c["spec"]["nodeClasses"] = json!([
+            {"name": "c", "gpu": {"access": "Runtime"}, "headroomBytes": 0},
+            {"name": "d", "gpu": {"access": "Runtime"}, "headroomBytes": 0},
+        ]);
+        let mut ns = vec![
+            auto_knode("a", "10.0.0.1", 80),
+            auto_knode("b", "10.0.0.2", 80),
+        ];
+        let mut m = ha_auto_model(json!({}));
+        m["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+            "ranks": [{"rank": 0, "node": "a", "pod": "demo-0-0", "instanceId": "id0"}],
+            "next": {"reason": "move", "startSeq": 1, "state": "loading",
+                     "ranks": [{"rank": 0, "node": "b", "pod": "demo-0-0-b"}]}
+        }]});
+        let old_pod = live_named(
+            &run(&m, &c, &ns, NOW),
+            "a",
+            0,
+            None,
+            "10.1.1.1",
+            "Running",
+            true,
+        );
         let succ_loading = live_named(
             &run(&m, &c, &ns, NOW),
             "b",
@@ -4019,29 +4358,710 @@ mod tests {
             "Running",
             false,
         );
-        ns[1]["spec"] = json!({"schedulable": false});
+
+        // Node a is cordoned and has a 5 s NotReady blip (inside failoverAfterSeconds = 120).
+        ns[0]["spec"]["schedulable"] = json!(false);
+        ns[0]["status"]["conditions"] =
+            json!([{"type": "Ready", "status": "False", "lastTransitionTime": ts(NOW - 5)}]);
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[old_pod.clone(), succ_loading.clone()],
+            NOW,
+        );
+        m = ms.pop().unwrap();
         let out = adv(
             &run(&m, &c, &ns, NOW),
             &[old_pod.clone(), succ_loading.clone()],
             &HashMap::new(),
         );
-        assert_eq!(out.delete, [("demo-0-0-b".to_string(), false)]);
-        assert_eq!(out.replicas[0]["state"], "running");
-        assert_eq!(out.replicas[0]["failedNodes"], json!(["b"]));
-        assert_eq!(out.replicas[0]["next"]["ranks"], json!([]));
+        assert!(
+            out.delete.is_empty(),
+            "serving pod must not be deleted on a brief NotReady blip: {:?}",
+            out.delete
+        );
+        let rep = &out.replicas[0];
+        assert_eq!(rep["state"], "running");
+        assert_eq!(rep["endpoint"], "10.1.1.1:8080");
+        assert_eq!(rep["ranks"][0]["node"], "a");
+        assert_eq!(rep["next"]["ranks"][0]["node"], "b");
+        m["status"]["replicas"] = Value::Array(out.replicas);
 
-        // 3. Turning HA off mid-replacement drops next, deletes the successor pod, and falls back
-        // to restarting the old pod in place.
-        ns[1]["spec"] = json!({"schedulable": true});
-        m["spec"]["rollout"] = json!({"highAvailability": false});
+        // Wrong-class node briefly NotReady also keeps serving pod and successor.
+        ns[0]["spec"]["schedulable"] = json!(true);
+        ns[1]["status"]["nodeClass"] = json!("d");
+        m["spec"]["placement"]["nodeClass"] = json!("d");
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[old_pod.clone(), succ_loading.clone()],
+            NOW + 5,
+        );
+        m = ms.pop().unwrap();
         let out = adv(
-            &run(&m, &c, &ns, NOW),
+            &run(&m, &c, &ns, NOW + 5),
+            &[old_pod.clone(), succ_loading.clone()],
+            &HashMap::new(),
+        );
+        assert!(out.delete.is_empty());
+        assert_eq!(out.replicas[0]["ranks"][0]["node"], "a");
+        assert_eq!(out.replicas[0]["next"]["ranks"][0]["node"], "b");
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Once node a stays NotReady past failoverAfterSeconds, placement adopts b and force-deletes a.
+        ns[0]["status"]["conditions"] =
+            json!([{"type": "Ready", "status": "False", "lastTransitionTime": ts(NOW - 125)}]);
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[old_pod.clone(), succ_loading.clone()],
+            NOW + 10,
+        );
+        m = ms.pop().unwrap();
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 10),
             &[old_pod, succ_loading],
             &HashMap::new(),
         );
+        assert_eq!(out.delete, [("demo-0-0".to_string(), true)]);
+        assert_eq!(out.replicas[0]["ranks"][0]["node"], "b");
         assert!(out.replicas[0].get("next").is_none());
-        let deleted: Vec<&str> = out.delete.iter().map(|(n, _)| n.as_str()).collect();
-        assert!(deleted.contains(&"demo-0-0-b"));
-        assert!(deleted.contains(&"demo-0-0"));
+    }
+
+    #[test]
+    fn ha_ready_successor_with_stale_start_seq_or_spec_hash_is_never_promoted() {
+        let mut c = cluster();
+        c["spec"]["nodeClasses"][0]["gpu"] = json!({"access": "Runtime"});
+        c["spec"]["nodeClasses"][0]["headroomBytes"] = json!(0);
+        let mut ns = vec![
+            auto_knode("a", "10.0.0.1", 10),
+            auto_knode("b", "10.0.0.2", 80),
+        ];
+        let mut m = ha_auto_model(json!({"startSeq": 1}));
+        m["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+            "ranks": [{"rank": 0, "node": "a", "pod": "demo-0-0", "instanceId": "id0"}],
+            "next": {"reason": "update", "startSeq": 1, "state": "loading",
+                     "ranks": [{"rank": 0, "node": "b", "pod": "demo-0-0-b"}]}
+        }]});
+        let old_pod = live_named(
+            &run(&m, &c, &ns, NOW),
+            "a",
+            0,
+            None,
+            "10.1.1.1",
+            "Running",
+            true,
+        );
+        // Successor started for startSeq 1 with --v1.
+        m["spec"]["extraArgs"] = json!(["--v1"]);
+        let old_succ_loading = live_named(
+            &run(&m, &c, &ns, NOW),
+            "b",
+            0,
+            Some("demo-0-0-b"),
+            "10.1.1.2",
+            "Running",
+            false,
+        );
+        let old_succ_ready = live_named(
+            &run(&m, &c, &ns, NOW),
+            "b",
+            0,
+            Some("demo-0-0-b"),
+            "10.1.1.2",
+            "Running",
+            true,
+        );
+
+        // User raises startSeq to 2 while old_succ_loading is loading.
+        m["spec"]["startSeq"] = json!(2);
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[old_pod.clone(), old_succ_loading.clone()],
+            NOW,
+        );
+        m = ms.pop().unwrap();
+        let out = adv(
+            &run(&m, &c, &ns, NOW),
+            &[old_pod.clone(), old_succ_loading],
+            &HashMap::new(),
+        );
+        assert_eq!(out.delete, [("demo-0-0-b".to_string(), false)]);
+        assert_eq!(out.replicas[0]["next"]["startSeq"], 2);
+        assert_eq!(out.replicas[0]["next"]["ranks"], json!([]));
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Delete fails/lags: old_succ_ready (still startSeq 1!) turns Ready while placement picks
+        // node b and name demo-0-0-b again. It must NOT be promoted!
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[old_pod.clone(), old_succ_ready.clone()],
+            NOW + 5,
+        );
+        m = ms.pop().unwrap();
+        assert_eq!(m["status"]["replicas"][0]["next"]["ranks"][0]["node"], "b");
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 5),
+            &[old_pod.clone(), old_succ_ready],
+            &HashMap::new(),
+        );
+        assert_eq!(out.delete, [("demo-0-0-b".to_string(), false)]);
+        assert_eq!(out.replicas[0]["state"], "running");
+        assert_eq!(out.replicas[0]["startSeq"], 1);
+        assert_eq!(out.replicas[0]["endpoint"], "10.1.1.1:8080");
+        assert_eq!(out.replicas[0]["next"]["startSeq"], 2);
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Once deleted, advance creates a matching startSeq-2 pod; then spec changes again to --v2
+        // right as that startSeq-2/--v1 pod turns Ready.
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            std::slice::from_ref(&old_pod),
+            NOW + 10,
+        );
+        m = ms.pop().unwrap();
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 10),
+            std::slice::from_ref(&old_pod),
+            &HashMap::new(),
+        );
+        assert_eq!(out.create.len(), 1);
+        let mut v1_seq2_ready = out.create[0].clone();
+        v1_seq2_ready["metadata"]["creationTimestamp"] = json!(ts(NOW + 10));
+        v1_seq2_ready["status"] = json!({"phase": "Running", "podIP": "10.1.1.3",
+            "conditions": [{"type": "Ready", "status": "True"}]});
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Spec changes to --v2 just as v1_seq2_ready turns Ready -> must delete, not promote!
+        m["spec"]["extraArgs"] = json!(["--v2"]);
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[old_pod.clone(), v1_seq2_ready.clone()],
+            NOW + 15,
+        );
+        m = ms.pop().unwrap();
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 15),
+            &[old_pod.clone(), v1_seq2_ready],
+            &HashMap::new(),
+        );
+        assert_eq!(out.delete, [("demo-0-0-b".to_string(), false)]);
+        assert_eq!(out.replicas[0]["startSeq"], 1);
+        assert_eq!(out.replicas[0]["endpoint"], "10.1.1.1:8080");
+        assert!(out.replicas[0]["next"].is_object());
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Recreate with --v2 and startSeq 2, turn Ready -> now promotes cleanly.
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            std::slice::from_ref(&old_pod),
+            NOW + 20,
+        );
+        m = ms.pop().unwrap();
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 20),
+            std::slice::from_ref(&old_pod),
+            &HashMap::new(),
+        );
+        assert_eq!(out.create.len(), 1);
+        let mut v2_seq2_ready = out.create[0].clone();
+        v2_seq2_ready["metadata"]["creationTimestamp"] = json!(ts(NOW + 20));
+        v2_seq2_ready["status"] = json!({"phase": "Running", "podIP": "10.1.1.4",
+            "conditions": [{"type": "Ready", "status": "True"}]});
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[old_pod.clone(), v2_seq2_ready.clone()],
+            NOW + 25,
+        );
+        m = ms.pop().unwrap();
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 25),
+            &[old_pod, v2_seq2_ready],
+            &HashMap::new(),
+        );
+        assert!(out.delete.is_empty());
+        assert_eq!(out.replicas[0]["state"], "running");
+        assert_eq!(out.replicas[0]["startSeq"], 2);
+        assert_eq!(out.replicas[0]["endpoint"], "10.1.1.4:8080");
+        assert!(out.replicas[0].get("next").is_none());
+    }
+
+    #[test]
+    fn ha_reverted_update_and_undone_move_cancel_next_and_free_rollout_budget() {
+        let mut c = cluster();
+        c["spec"]["nodeClasses"] = json!([
+            {"name": "c", "gpu": {"access": "Runtime"}, "headroomBytes": 0},
+            {"name": "d", "gpu": {"access": "Runtime"}, "headroomBytes": 0},
+        ]);
+        // Only node a exists with 10 GiB free -> no room for a 40 GiB successor.
+        let mut ns = vec![auto_knode("a", "10.0.0.1", 10)];
+        let mut m = ha_auto_model(json!({}));
+        m["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+            "ranks": [{"rank": 0, "node": "a", "pod": "demo-0-0", "instanceId": "id0"}]
+        }]});
+        let old_pod = live_named(
+            &run(&m, &c, &ns, NOW),
+            "a",
+            0,
+            None,
+            "10.1.1.1",
+            "Running",
+            true,
+        );
+
+        // Spec changes -> opens update next; placement finds no room -> next.ranks stays empty.
+        m["spec"]["extraArgs"] = json!(["--x"]);
+        let out = adv(
+            &run(&m, &c, &ns, NOW),
+            std::slice::from_ref(&old_pod),
+            &HashMap::new(),
+        );
+        assert_eq!(out.replicas[0]["updating"], true);
+        assert_eq!(out.replicas[0]["next"]["reason"], "update");
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            std::slice::from_ref(&old_pod),
+            NOW + 5,
+        );
+        m = ms.pop().unwrap();
+        assert_eq!(m["status"]["replicas"][0]["next"]["ranks"], json!([]));
+        assert!(updating(array(&m["status"]["replicas"])));
+
+        // User reverts spec so serving pod matches again -> cancels next & frees rollout budget!
+        m["spec"]["extraArgs"] = json!([]);
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            std::slice::from_ref(&old_pod),
+            NOW + 10,
+        );
+        m = ms.pop().unwrap();
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 10),
+            std::slice::from_ref(&old_pod),
+            &HashMap::new(),
+        );
+        assert!(out.delete.is_empty() && out.create.is_empty());
+        assert!(out.replicas[0].get("next").is_none());
+        assert!(out.replicas[0].get("updating").is_none());
+        assert!(!updating(&out.replicas));
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        // A second model in the cluster is now unblocked to roll because rollout_busy is false.
+        let mut other = ha_auto_model(json!({}));
+        other["metadata"]["name"] = json!("other");
+        other["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.9:8080",
+            "ranks": [{"rank": 0, "node": "a", "pod": "other-0-0", "instanceId": "id9"}]
+        }]});
+        let other_pod = live_named(
+            &run(&other, &c, &ns, NOW + 10),
+            "a",
+            0,
+            None,
+            "10.1.1.9",
+            "Running",
+            true,
+        );
+        other["spec"]["extraArgs"] = json!(["--y"]);
+        let mut other_run = run(&other, &c, &ns, NOW + 10);
+        other_run.rollout_busy = updating(array(&m["status"]["replicas"]));
+        let other_out = adv(&other_run, &[other_pod], &HashMap::new());
+        assert_eq!(other_out.replicas[0]["next"]["reason"], "update");
+
+        // Reverted update when a successor pod is already loading deletes it and clears updating.
+        ns.push(auto_knode("b", "10.0.0.2", 80));
+        m["spec"]["extraArgs"] = json!(["--x"]);
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 11),
+            std::slice::from_ref(&old_pod),
+            &HashMap::new(),
+        );
+        m["status"]["replicas"] = Value::Array(out.replicas);
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            std::slice::from_ref(&old_pod),
+            NOW + 12,
+        );
+        m = ms.pop().unwrap();
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 12),
+            std::slice::from_ref(&old_pod),
+            &HashMap::new(),
+        );
+        assert_eq!(out.create.len(), 1);
+        let mut upd_succ = out.create[0].clone();
+        upd_succ["metadata"]["creationTimestamp"] = json!(ts(NOW + 12));
+        upd_succ["status"] = json!({"phase": "Running", "podIP": "10.1.1.4",
+            "conditions": [{"type": "Ready", "status": "False"}]});
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        m["spec"]["extraArgs"] = json!([]);
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[old_pod.clone(), upd_succ.clone()],
+            NOW + 13,
+        );
+        m = ms.pop().unwrap();
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 13),
+            &[old_pod.clone(), upd_succ],
+            &HashMap::new(),
+        );
+        assert_eq!(out.delete, [("demo-0-0-b".to_string(), false)]);
+        assert!(out.replicas[0].get("next").is_none());
+        assert!(out.replicas[0].get("updating").is_none());
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Move cancellation when node a is uncordoned while successor pod is loading on b.
+        ns[0]["spec"]["schedulable"] = json!(false);
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            std::slice::from_ref(&old_pod),
+            NOW + 15,
+        );
+        m = ms.pop().unwrap();
+        assert_eq!(m["status"]["replicas"][0]["next"]["reason"], "move");
+        assert_eq!(m["status"]["replicas"][0]["next"]["ranks"][0]["node"], "b");
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 15),
+            std::slice::from_ref(&old_pod),
+            &HashMap::new(),
+        );
+        assert_eq!(out.create.len(), 1);
+        let mut succ_loading = out.create[0].clone();
+        succ_loading["metadata"]["creationTimestamp"] = json!(ts(NOW + 15));
+        succ_loading["status"] = json!({"phase": "Running", "podIP": "10.1.1.2",
+            "conditions": [{"type": "Ready", "status": "False"}]});
+        assert_eq!(out.replicas[0]["updating"], true);
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Uncordon a -> cancels move, deletes successor pod, clears updating, keeps serving pod.
+        ns[0]["spec"]["schedulable"] = json!(true);
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[old_pod.clone(), succ_loading.clone()],
+            NOW + 20,
+        );
+        m = ms.pop().unwrap();
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 20),
+            &[old_pod.clone(), succ_loading],
+            &HashMap::new(),
+        );
+        assert_eq!(out.delete, [("demo-0-0-b".to_string(), false)]);
+        assert!(out.create.is_empty());
+        assert_eq!(out.replicas[0]["state"], "running");
+        assert_eq!(out.replicas[0]["endpoint"], "10.1.1.1:8080");
+        assert!(out.replicas[0].get("next").is_none());
+        assert!(out.replicas[0].get("updating").is_none());
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Wrong-class move also cancels once nodeClass matches again.
+        ns[1]["status"]["nodeClass"] = json!("d");
+        m["spec"]["placement"]["nodeClass"] = json!("d");
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            std::slice::from_ref(&old_pod),
+            NOW + 25,
+        );
+        m = ms.pop().unwrap();
+        assert_eq!(m["status"]["replicas"][0]["next"]["reason"], "move");
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 25),
+            std::slice::from_ref(&old_pod),
+            &HashMap::new(),
+        );
+        assert_eq!(out.create.len(), 1);
+        let mut class_succ = out.create[0].clone();
+        class_succ["metadata"]["creationTimestamp"] = json!(ts(NOW + 25));
+        class_succ["status"] = json!({"phase": "Running", "podIP": "10.1.1.3",
+            "conditions": [{"type": "Ready", "status": "False"}]});
+        m["status"]["replicas"] = Value::Array(out.replicas);
+
+        m["spec"]["placement"]["nodeClass"] = json!("c");
+        let mut ms = vec![m.clone()];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[old_pod.clone(), class_succ.clone()],
+            NOW + 30,
+        );
+        m = ms.pop().unwrap();
+        let out = adv(
+            &run(&m, &c, &ns, NOW + 30),
+            &[old_pod, class_succ],
+            &HashMap::new(),
+        );
+        assert_eq!(out.delete, [("demo-0-0-b".to_string(), false)]);
+        assert!(out.replicas[0].get("next").is_none());
+        assert!(out.replicas[0].get("updating").is_none());
+    }
+
+    #[test]
+    fn ha_rebalancing_keeps_waiting_through_retire_and_telemetry() {
+        const GIB: u64 = 1 << 30;
+        let mut c = cluster();
+        c["spec"]["nodeClasses"][0]["gpu"] = json!({"access": "Runtime"});
+        c["spec"]["nodeClasses"][0]["headroomBytes"] = json!(0);
+
+        let mut a = auto_knode("a", "10.0.0.1", 75);
+        a["status"]["inventory"]["deviceMemoryBytes"] = json!(100 * GIB);
+        a["status"]["live"]["observedAt"] = json!(ts(NOW - 5));
+        let mut b = auto_knode("b", "10.0.0.2", 65);
+        b["status"]["inventory"]["deviceMemoryBytes"] = json!(100 * GIB);
+        b["status"]["live"]["observedAt"] = json!(ts(NOW - 5));
+        let mut ns = vec![a, b];
+
+        let mut small = ha_auto_model(json!({"memoryBytes": 20 * GIB}));
+        small["metadata"]["name"] = json!("small");
+        small["status"]["replicas"] = json!([{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+            "placedAt": ts(NOW - 300),
+            "ranks": [{"rank": 0, "node": "a", "pod": "small-0-0", "instanceId": "small0000001"}]
+        }]);
+        let mut small2 = portal_model(json!({"memoryBytes": 30 * GIB}));
+        small2["metadata"]["name"] = json!("small2");
+        small2["status"]["replicas"] = json!([{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.2:8080",
+            "placedAt": ts(NOW - 300),
+            "ranks": [{"rank": 0, "node": "b", "pod": "small2-0-0", "instanceId": "small0000002"}]
+        }]);
+        let mut big = portal_model(json!({"memoryBytes": 80 * GIB}));
+        big["metadata"]["name"] = json!("big");
+
+        let small_old = live_named(
+            &run(&small, &c, &ns, NOW),
+            "a",
+            0,
+            None,
+            "10.1.1.1",
+            "Running",
+            true,
+        );
+        let small2_pod = live_named(
+            &run(&small2, &c, &ns, NOW),
+            "b",
+            0,
+            None,
+            "10.1.1.2",
+            "Running",
+            true,
+        );
+
+        // Pass 1: place opens rebalancing next on b for small; big waits; advance creates small-0-0-b.
+        let mut ms = vec![small, small2, big];
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[small_old.clone(), small2_pod.clone()],
+            NOW,
+        );
+        assert_eq!(
+            ms[0]["status"]["replicas"][0]["next"]["reason"],
+            "rebalancing"
+        );
+        assert_eq!(ms[2]["status"]["replicas"][0]["reason"], "rebalancing");
+        let out = adv(
+            &run(&ms[0], &c, &ns, NOW),
+            std::slice::from_ref(&small_old),
+            &HashMap::new(),
+        );
+        assert_eq!(out.create.len(), 1);
+        let mut small_succ_ready = out.create[0].clone();
+        small_succ_ready["metadata"]["creationTimestamp"] = json!(ts(NOW + 5));
+        small_succ_ready["status"] = json!({"phase": "Running", "podIP": "10.1.1.3",
+            "conditions": [{"type": "Ready", "status": "True"}]});
+        ms[0]["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Pass 2: small-0-0-b turns Ready -> advance swaps small to b (does NOT delete small-0-0 yet).
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[
+                small_old.clone(),
+                small_succ_ready.clone(),
+                small2_pod.clone(),
+            ],
+            NOW + 10,
+        );
+        let out = adv(
+            &run(&ms[0], &c, &ns, NOW + 10),
+            &[small_old.clone(), small_succ_ready.clone()],
+            &HashMap::new(),
+        );
+        assert!(out.delete.is_empty());
+        assert_eq!(out.replicas[0]["ranks"][0]["node"], "b");
+        assert!(out.replicas[0].get("next").is_none());
+        ms[0]["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Pass 3 (the critical gap between swap and retirement):
+        // small-0-0 is still alive on a, live free memory on a/b has not updated yet.
+        // Placement runs first and MUST keep big Waiting without evicting small2 from b to a!
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[
+                small_old.clone(),
+                small_succ_ready.clone(),
+                small2_pod.clone(),
+            ],
+            NOW + 15,
+        );
+        assert_eq!(
+            ms[1]["status"]["replicas"][0]["ranks"][0]["node"], "b",
+            "small2 must not be evicted while small-0-0 is retiring"
+        );
+        assert!(ms[1]["status"]["replicas"][0].get("next").is_none());
+        assert_eq!(ms[2]["status"]["replicas"][0]["reason"], "rebalancing");
+        assert!(
+            ms[2]["status"]["replicas"][0]["ranks"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Advance in Pass 3 retires small-0-0 on a.
+        let out = adv(
+            &run(&ms[0], &c, &ns, NOW + 15),
+            &[small_old, small_succ_ready.clone()],
+            &HashMap::new(),
+        );
+        assert_eq!(out.delete, [("small-0-0".to_string(), false)]);
+        ms[0]["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Pass 4: small-0-0 is gone from pods, but node a's telemetry has not updated yet
+        // (observedAt is still NOW - 5, live free still 75 GiB). Big still waits, small2 untouched!
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[small_succ_ready.clone(), small2_pod.clone()],
+            NOW + 20,
+        );
+        assert_eq!(ms[1]["status"]["replicas"][0]["ranks"][0]["node"], "b");
+        assert_eq!(ms[2]["status"]["replicas"][0]["reason"], "rebalancing");
+        let out = adv(
+            &run(&ms[0], &c, &ns, NOW + 20),
+            std::slice::from_ref(&small_succ_ready),
+            &HashMap::new(),
+        );
+        ms[0]["status"]["replicas"] = Value::Array(out.replicas);
+
+        // Pass 5: still stale telemetry -> big still waits, small2 untouched.
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[small_succ_ready.clone(), small2_pod.clone()],
+            NOW + 25,
+        );
+        assert_eq!(ms[1]["status"]["replicas"][0]["ranks"][0]["node"], "b");
+        assert_eq!(ms[2]["status"]["replicas"][0]["reason"], "rebalancing");
+
+        // Pass 6: node agent reports fresh capacity (95 GiB free on a, 45 GiB on b) -> big lands on a!
+        ns[0]["status"]["live"] = json!({
+            "deviceFreeBytes": 95 * GIB,
+            "hostAvailableBytes": 1000 * GIB,
+            "observedAt": ts(NOW + 28)
+        });
+        ns[1]["status"]["live"] = json!({
+            "deviceFreeBytes": 45 * GIB,
+            "hostAvailableBytes": 1000 * GIB,
+            "observedAt": ts(NOW + 28)
+        });
+        crate::placement::place(
+            &c,
+            &mut ns,
+            &mut ms,
+            &[],
+            &[small_succ_ready.clone(), small2_pod],
+            NOW + 30,
+        );
+        assert_eq!(ms[2]["status"]["replicas"][0]["ranks"][0]["node"], "a");
+        assert_eq!(ms[1]["status"]["replicas"][0]["ranks"][0]["node"], "b");
+        assert_eq!(ms[0]["status"]["replicas"][0]["ranks"][0]["node"], "b");
+        let out = adv(
+            &run(&ms[0], &c, &ns, NOW + 30),
+            &[small_succ_ready],
+            &HashMap::new(),
+        );
+        assert!(out.replicas[0].get("retiring").is_none());
     }
 }
