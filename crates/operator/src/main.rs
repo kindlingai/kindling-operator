@@ -212,7 +212,7 @@ async fn reconcile(
     mark_ha_eligibility(cluster, &mut models[..valid], async |m| {
         storage::ha_storage_ok(ctx, cluster, m).await
     })
-    .await;
+    .await?;
     let slots = if models[..valid]
         .iter()
         .any(|m| m["spec"]["placement"]["mode"] == "Auto")
@@ -274,7 +274,7 @@ async fn mark_ha_eligibility(
     cluster: &Value,
     models: &mut [Value],
     mut storage_ok: impl AsyncFnMut(&Value) -> Result<bool>,
-) {
+) -> Result<()> {
     for m in models {
         let check = maintenance::effective_ha(cluster, m)
             && m["spec"]["placement"]["mode"] == "Auto"
@@ -284,17 +284,10 @@ async fn mark_ha_eligibility(
             m["haEligible"] = json!(false);
             continue;
         }
-        match storage_ok(m).await {
-            Ok(ok) => m["haEligible"] = json!(ok),
-            Err(e) => {
-                warn!(
-                    model = name(m),
-                    "ha storage lookup failed, freezing model for this pass: {e:#}"
-                );
-                m["haFrozen"] = json!(true);
-            }
-        }
+        // An unreadable claim is unknown, never "not eligible": end the pass and retry.
+        m["haEligible"] = json!(storage_ok(m).await?);
     }
+    Ok(())
 }
 
 #[tokio::main]
@@ -367,7 +360,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn mark_ha_eligibility_short_circuits_and_freezes_only_failing_model() {
+    async fn mark_ha_eligibility_short_circuits_and_fails_the_pass_on_a_lookup_error() {
         let mk = |n: &str, mode: &str, rep: u64, ranks: u64, ha: Value| {
             json!({"metadata": {"name": n}, "spec": {
                 "replicas": rep, "ranks": ranks,
@@ -380,11 +373,11 @@ mod tests {
             mk("ha-off", "Auto", 1, 1, json!(false)),
             mk("manual", "Manual", 1, 1, Value::Null),
             mk("multi", "Auto", 1, 2, Value::Null),
-            mk("bad-pvc", "Auto", 1, 1, Value::Null),
             mk("good-pvc", "Auto", 1, 1, Value::Null),
+            mk("bad-pvc", "Auto", 1, 1, Value::Null),
         ];
         let mut looked_up = vec![];
-        mark_ha_eligibility(&cluster, &mut models, async |m| {
+        let result = mark_ha_eligibility(&cluster, &mut models, async |m| {
             looked_up.push(name(m).to_string());
             if name(m) == "bad-pvc" {
                 Err(anyhow::anyhow!("apiserver timeout"))
@@ -394,14 +387,12 @@ mod tests {
         })
         .await;
 
-        assert_eq!(looked_up, ["bad-pvc", "good-pvc"]);
+        assert!(result.is_err());
+        assert_eq!(looked_up, ["good-pvc", "bad-pvc"]);
         for m in &models[..4] {
             assert_eq!(m["haEligible"], json!(false), "{}", name(m));
-            assert!(!maintenance::ha_frozen(m), "{}", name(m));
         }
-        assert!(maintenance::ha_frozen(&models[4]));
-        assert!(models[4].get("haEligible").is_none());
-        assert!(!maintenance::ha_frozen(&models[5]));
-        assert_eq!(models[5]["haEligible"], json!(true));
+        assert_eq!(models[4]["haEligible"], json!(true));
+        assert!(models[5].get("haEligible").is_none());
     }
 }

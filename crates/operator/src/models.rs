@@ -2089,11 +2089,7 @@ fn model_nodes(model: &Value) -> Vec<String> {
     if auto(model) {
         array(&model["status"]["replicas"])
             .iter()
-            .flat_map(|r| {
-                array(&r["ranks"])
-                    .iter()
-                    .chain(array(&r["next"]["ranks"]).iter())
-            })
+            .flat_map(|r| array(&r["ranks"]))
             .filter_map(|k| s(k, "/node").map(String::from))
             .collect()
     } else {
@@ -2124,6 +2120,52 @@ fn withdrawn<'a>(model: &Value, pods: &'a [Value], excluded: &[Value]) -> Vec<&'
     .collect()
 }
 
+/// Indexes of the models rejected for a served name another model holds on one of their nodes.
+/// The earliest-created model keeps a (node, served name); `served` is `None` for an invalid model.
+fn name_conflicts(models: &mut [Value], served: &[Option<String>]) -> BTreeSet<usize> {
+    let mut claims: HashMap<(String, String), String> = HashMap::new();
+    let mut order: Vec<usize> = (0..models.len()).filter(|k| served[*k].is_some()).collect();
+    order.sort_by_key(|k| {
+        (
+            s(&models[*k], "/metadata/creationTimestamp").map(String::from),
+            name(&models[*k]).to_string(),
+        )
+    });
+    let mut conflicted = BTreeSet::new();
+    for &k in &order {
+        let me = name(&models[k]).to_string();
+        for node in model_nodes(&models[k]) {
+            let key = (node, served[k].clone().expect("filtered valid"));
+            if *claims.entry(key).or_insert_with(|| me.clone()) != me {
+                conflicted.insert(k);
+            }
+        }
+    }
+    // A successor may not land where another model serves the name. Give up that node instead
+    // of rejecting the model, whose old pod is still serving.
+    for &k in &order {
+        let me = name(&models[k]).to_string();
+        for r in models[k]["status"]["replicas"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            let Some(node) = s(&r["next"]["ranks"][0], "/node").map(String::from) else {
+                continue;
+            };
+            let key = (node.clone(), served[k].clone().expect("filtered valid"));
+            if *claims.entry(key).or_insert_with(|| me.clone()) != me {
+                mark_failed(r, std::slice::from_ref(&node));
+                r["next"]["ranks"] = json!([]);
+                r["next"]["state"] = json!("pending");
+                r["next"]["message"] =
+                    json!(format!("another model serves this name on node {node}"));
+            }
+        }
+    }
+    conflicted
+}
+
 pub async fn reconcile(
     ctx: &Context,
     cluster: &Value,
@@ -2144,27 +2186,12 @@ pub async fn reconcile(
         .map(|m| check(m, cluster, nodes, desired))
         .collect();
 
-    // The earliest-created model keeps a (node, served name); later ones are rejected.
-    let mut claims: HashMap<(String, String), String> = HashMap::new();
-    let mut order: Vec<usize> = (0..models.len()).filter(|k| checks[*k].is_ok()).collect();
-    order.sort_by_key(|k| {
-        (
-            s(&models[*k], "/metadata/creationTimestamp").map(String::from),
-            name(&models[*k]).to_string(),
-        )
-    });
-    let mut conflicted = BTreeSet::new();
-    for k in order {
-        let served = served_name(&models[k], checks[k].as_ref().expect("filtered valid"));
-        for node in model_nodes(&models[k]) {
-            let owner = claims
-                .entry((node, served.clone()))
-                .or_insert_with(|| name(&models[k]).to_string());
-            if owner != name(&models[k]) {
-                conflicted.insert(k);
-            }
-        }
-    }
+    let served: Vec<Option<String>> = checks
+        .iter()
+        .zip(models.iter())
+        .map(|(c, m)| c.as_ref().ok().map(|r| served_name(m, r)))
+        .collect();
+    let conflicted = name_conflicts(models, &served);
 
     let mut ports: BTreeSet<u16> = pods
         .iter()
@@ -2182,9 +2209,6 @@ pub async fn reconcile(
         .iter()
         .any(|m| updating(array(&m["status"]["replicas"])));
     for (k, model) in models.iter_mut().enumerate() {
-        if crate::maintenance::ha_frozen(model) {
-            continue;
-        }
         let generation = model
             .pointer("/metadata/generation")
             .and_then(Value::as_i64);
@@ -4875,8 +4899,10 @@ mod tests {
             "conditions": [{"type": "Ready", "status": "True"}]});
         m["status"]["replicas"] = Value::Array(out.replicas);
 
-        // Before Pass 2: a's pod disappears, b's pod turns Ready, and a is uncordoned.
+        // Before Pass 2: a's pod disappears, b's pod turns Ready, a is uncordoned and b cordoned.
+        // Placement must leave the Ready successor to `advance`.
         ns[0]["spec"]["schedulable"] = json!(true);
+        ns[1]["spec"]["schedulable"] = json!(false);
         let mut ms = vec![m];
         crate::placement::place(
             &c,
@@ -4908,133 +4934,36 @@ mod tests {
         assert!(r.get("next").is_none() && r.get("updating").is_none());
     }
 
-    #[tokio::test]
-    async fn reconcile_skips_frozen_model_without_writing_status_or_touching_pods() {
-        use std::sync::{Arc, Mutex};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let c = cluster();
-        let mut ns = vec![
-            auto_knode("a", "10.0.0.1", 80),
-            auto_knode("b", "10.0.0.2", 80),
-        ];
-        let prep = |mut m: Value, n: &str, dep: &str, st: Value| {
-            m["apiVersion"] = json!("kindlingai.dev/v1alpha1");
-            m["kind"] = json!("KindlingModel");
-            m["metadata"]["name"] = json!(n);
-            m["metadata"]["uid"] = json!(format!("uid-{n}"));
-            m["metadata"]["generation"] = json!(1);
-            m["metadata"]["labels"][LABEL_DEPLOYMENT_ID] = json!(dep);
-            m["status"] = st;
-            m
-        };
-        let frozen_status = json!({"replicas": [{
+    #[test]
+    fn ha_successor_on_a_name_conflict_node_gives_up_the_node_not_the_model() {
+        // An older hand-written model serves the same name on b, where the successor was placed.
+        let mut manual = model(json!({"placement": {"nodes": [["b"]]}}));
+        manual["metadata"]["name"] = json!("manual");
+        manual["metadata"]["creationTimestamp"] = json!("2026-01-01T00:00:00Z");
+        let mut ha = ha_auto_model(json!({}));
+        ha["metadata"]["creationTimestamp"] = json!("2026-02-01T00:00:00Z");
+        ha["status"] = json!({"replicas": [{
             "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
-            "ranks": [{"rank": 0, "node": "a", "pod": "frozen-0-0", "instanceId": "id0"}]
+            "ranks": [{"rank": 0, "node": "a", "pod": "demo-0-0", "instanceId": "id0"}],
+            "next": {"reason": "update", "startSeq": 1, "state": "fetching",
+                     "ranks": [{"rank": 0, "node": "b", "pod": "demo-0-0-b"}]}
         }]});
-        let mut frozen = prep(
-            ha_auto_model(json!({"extraArgs": ["--changed"]})),
-            "frozen",
-            "dep-f",
-            frozen_status.clone(),
-        );
-        frozen["haFrozen"] = json!(true);
-        let mut frozen_pod = live_named(
-            &run(&frozen, &c, &ns, NOW),
-            "a",
-            0,
-            None,
-            "10.1.1.1",
-            "Running",
-            true,
-        );
-        frozen_pod["metadata"]["annotations"][mp::ANN_HASH] = json!("stale-hash");
-        frozen_pod["metadata"]["ownerReferences"] =
-            json!([{"controller": true, "uid": "uid-frozen"}]);
-        let sibling = prep(
-            portal_model(json!({})),
-            "sibling",
-            "dep-s",
-            json!({"replicas": [{
-                "index": 0, "startSeq": 1, "state": "pending", "ranks": [{"rank": 0, "node": "b", "instanceId": "id1"}]
-            }]}),
-        );
-        let pins: Vec<String> =
-            catalog::pins(&sibling, validate_recipe(RECIPE).unwrap().pinned_repos)
-                .into_iter()
-                .map(|p| p.hash)
-                .collect();
-        for node in &mut ns {
-            node["status"]["catalog"] =
-                json!({"observedAt": ts(Utc::now().timestamp()), "pins": pins});
-        }
+        let mut models = vec![manual, ha];
+        let served = vec![Some("demo".to_string()); 2];
 
-        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(vec![]));
-        let rec = seen.clone();
-        let pod_list = json!({"apiVersion": "v1", "kind": "PodList", "items": [frozen_pod]});
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            while let Ok((mut s, _)) = listener.accept().await {
-                let (rec, pod_list) = (rec.clone(), pod_list.clone());
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 16384];
-                    let Ok(n) = s.read(&mut buf).await else {
-                        return;
-                    };
-                    let first = String::from_utf8_lossy(&buf[..n]);
-                    let mut parts = first.lines().next().unwrap_or_default().split_whitespace();
-                    let (m, p) = (
-                        parts.next().unwrap_or_default().to_string(),
-                        parts.next().unwrap_or_default().to_string(),
-                    );
-                    rec.lock().unwrap().push((m.clone(), p.clone()));
-                    let (st, body) = if m == "GET" && p.contains("/pods?") {
-                        ("200 OK", pod_list)
-                    } else if m == "GET" {
-                        (
-                            "404 Not Found",
-                            json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404}),
-                        )
-                    } else {
-                        (
-                            "200 OK",
-                            json!({"apiVersion": "v1", "kind": "Object", "metadata": {"name": "ok"}}),
-                        )
-                    };
-                    let b = body.to_string();
-                    let _ = s.write_all(format!("HTTP/1.1 {st}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len()).as_bytes()).await;
-                });
-            }
-        });
-
-        let ctx = Context {
-            client: kube::Client::try_from(kube::Config::new(
-                format!("http://{addr}").parse().unwrap(),
-            ))
-            .unwrap(),
-            ns: "ns".into(),
-            http: reqwest::Client::new(),
-        };
-        let desired =
-            json!({"deployments": [{"deployment_id": "dep-f"}, {"deployment_id": "dep-s"}]});
-        let mut models = vec![frozen, sibling];
-        reconcile(&ctx, &c, &ns, &mut models, &desired)
-            .await
-            .unwrap();
-        server.abort();
-
-        assert_eq!(models[0]["status"], frozen_status);
-        let reqs = seen.lock().unwrap().clone();
-        assert!(!reqs.iter().any(|(_, p)| p.contains("frozen")), "{reqs:?}");
-        assert!(
-            reqs.iter()
-                .any(|(m, p)| m == "PATCH" && p.contains("/kindlingmodels/sibling/status")),
-            "{reqs:?}"
+        assert!(name_conflicts(&mut models, &served).is_empty());
+        let r = &models[1]["status"]["replicas"][0];
+        assert_eq!(
+            (&r["state"], &r["ranks"][0]["node"]),
+            (&json!("running"), &json!("a"))
         );
-        assert!(
-            reqs.iter().any(|(m, p)| m == "POST" && p.contains("/pods")),
-            "{reqs:?}"
+        assert_eq!(
+            (&r["next"]["ranks"], &r["failedNodes"]),
+            (&json!([]), &json!(["b"]))
         );
+
+        // Two models serving one name on one node still reject the later one.
+        models[1]["status"]["replicas"][0]["ranks"][0]["node"] = json!("b");
+        assert_eq!(name_conflicts(&mut models, &served), BTreeSet::from([1]));
     }
 }

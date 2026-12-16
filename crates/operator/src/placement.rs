@@ -358,9 +358,7 @@ pub fn place(
     let mut todo = vec![];
     let mut reqs: HashMap<usize, Req> = HashMap::new();
     for (mi, model) in models.iter_mut().enumerate() {
-        if model["spec"]["placement"]["mode"].as_str() != Some("Auto")
-            || crate::maintenance::ha_frozen(model)
-        {
+        if model["spec"]["placement"]["mode"].as_str() != Some("Auto") {
             continue;
         }
         let Some(req) = Req::new(spec, model) else {
@@ -673,13 +671,12 @@ fn sync_replicas(
             }
         }
 
+        // A cordoned successor node is left to `advance_next`, which knows whether its pod is Ready.
         if ha && e["next"].is_object() {
             let next_ranks = array(&e["next"]["ranks"]).to_vec();
             if !next_ranks.is_empty()
                 && e["next"]["state"] != "running"
-                && next_ranks[0]["node"]
-                    .as_str()
-                    .is_none_or(|n| hard_lost(n) || soft_move(n))
+                && next_ranks[0]["node"].as_str().is_none_or(hard_lost)
             {
                 if let Some(node) = next_ranks[0]["node"].as_str().filter(|s| !s.is_empty()) {
                     let mut failed: Vec<String> = array(&e["failedNodes"])
@@ -2469,43 +2466,6 @@ mod tests {
         assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("a"));
         assert_eq!(node_of(&models[1], 0, 0).as_deref(), Some("a"));
         assert_eq!(models[2]["status"]["replicas"][0]["reason"], "rebalancing");
-    }
-
-    #[test]
-    fn ha_frozen_model_is_untouched_and_still_charges_memory() {
-        let cluster = cluster();
-        let mut a = node("a", 100, "10.0.0.1");
-        a["status"]["inventory"]["deviceMemoryBytes"] = json!(100 * GIB);
-        a["spec"]["schedulable"] = json!(false);
-        let mut b = node("b", 100, "10.0.0.2");
-        b["status"]["inventory"]["deviceMemoryBytes"] = json!(100 * GIB);
-        let mut nodes = vec![a, b];
-
-        let mut frozen = model("frozen", 40, 1);
-        frozen["spec"]["rollout"] = json!({"highAvailability": true});
-        frozen["haFrozen"] = json!(true);
-        let frozen_status = json!({"replicas": [{
-            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
-            "placedAt": rfc3339(NOW - 300),
-            "ranks": [{"rank": 0, "node": "a", "pod": "frozen-0-0", "instanceId": "f0"}]
-        }]});
-        frozen["status"] = frozen_status.clone();
-        let mut models = vec![frozen, model("other", 70, 1)];
-
-        // Cordoned node a leaves frozen untouched while charging its 40 GiB and placing other on b.
-        place(&cluster, &mut nodes, &mut models, &[], &[], NOW);
-        assert_eq!(models[0]["status"], frozen_status);
-        assert_eq!(nodes[0]["status"]["allocatedBytes"], 40 * GIB);
-        assert_eq!(node_of(&models[1], 0, 0).as_deref(), Some("b"));
-
-        // Uncordoned a still counts frozen's 40 GiB (so 70 GiB does not fit) and never rebalances it.
-        nodes[0]["spec"]["schedulable"] = json!(true);
-        nodes[1]["status"]["live"]["deviceFreeBytes"] = json!(30 * GIB);
-        models.push(model("other2", 70, 1));
-        place(&cluster, &mut nodes, &mut models, &[], &[], NOW + 10);
-        assert_eq!(models[0]["status"], frozen_status);
-        assert_eq!(nodes[0]["status"]["allocatedBytes"], 40 * GIB);
-        assert_eq!(models[2]["status"]["replicas"][0]["reason"], "no_fit");
     }
 
     #[test]
