@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.27](https://github.com/kindlingai/kindling-operator/compare/v0.3.26...v0.3.27) (2026-12-16)
+
+
+### Features
+
+* **gateway:** configure upstream retries, failover, and replica health ([#75](https://github.com/kindlingai/kindling-operator/issues/75)) ([9b80df6](https://github.com/kindlingai/kindling-operator/commit/9b80df6396fc82a677136644b10bec2057d791db))
+* **gateway:** make multipart request body limit configurable ([#73](https://github.com/kindlingai/kindling-operator/issues/73)) ([60b83e4](https://github.com/kindlingai/kindling-operator/commit/60b83e489f9392fda958a219f794fc0dc170d7a9))
+* **operator:** manage sticky sessions automatically for horizontally scaled models ([#76](https://github.com/kindlingai/kindling-operator/issues/76)) ([5290def](https://github.com/kindlingai/kindling-operator/commit/5290def02f8ff65475cf5c6f4f8f2911fc8c7784))
+
 ## [0.3.26](https://github.com/kindlingai/kindling-operator/compare/v0.3.25...v0.3.26) (2026-12-16)
 
 
