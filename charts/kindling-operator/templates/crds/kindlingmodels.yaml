@@ -428,6 +428,9 @@ spec:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
                 type: array
+              stickySessions:
+                description: 'Managed by the operator: true when a prompt-cache-sensitive model is scaled horizontally (`spec.replicas > 1`).'
+                type: boolean
             type: object
             x-kubernetes-preserve-unknown-fields: true
         required:

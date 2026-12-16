@@ -206,6 +206,9 @@ pub struct ModelStatus {
     pub ready_replicas: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_generation: Option<i64>,
+    /// Managed by the operator: true when a prompt-cache-sensitive model is scaled horizontally (`spec.replicas > 1`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sticky_sessions: bool,
     /// `Ready`, `Placed`, `NotInPortal`, ...
     #[serde(default)]
     pub conditions: Vec<Condition>,

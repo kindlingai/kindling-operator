@@ -116,12 +116,18 @@ pub fn recipe_configmap(model: &Value, ns: &str) -> Value {
 
 pub fn service(model: &Value, ns: &str) -> Value {
     let m = name(model);
+    let session_affinity = if crate::models::sticky_sessions_enabled(model) {
+        "ClientIP"
+    } else {
+        "None"
+    };
     json!({
         "apiVersion": "v1", "kind": "Service",
         "metadata": {"name": m, "namespace": ns,
                      "labels": {LABEL_MODEL: m, MANAGED_BY: MANAGED_BY_OPERATOR}},
         "spec": {
             "type": "ClusterIP",
+            "sessionAffinity": session_affinity,
             "selector": {LABEL_MODEL: m, LABEL_SERVING: "true"},
             "ports": [{"name": "http", "port": HTTP_PORT, "targetPort": "http"}],
         },
@@ -827,5 +833,26 @@ mod tests {
         m["metadata"]["labels"] = json!({});
         cluster["spec"]["engine"]["allowPortalCompaction"] = json!(false);
         assert!(has_init(&m, &cluster));
+    }
+
+    #[test]
+    fn service_enables_client_ip_affinity_only_for_scaled_cache_sensitive_models() {
+        let single =
+            json!({"metadata": {"name": "qwen"}, "spec": {"workload": "llm", "replicas": 1}});
+        assert_eq!(service(&single, "ns")["spec"]["sessionAffinity"], "None");
+
+        let scaled =
+            json!({"metadata": {"name": "qwen"}, "spec": {"workload": "llm", "replicas": 2}});
+        assert_eq!(
+            service(&scaled, "ns")["spec"]["sessionAffinity"],
+            "ClientIP"
+        );
+
+        let scaled_embed =
+            json!({"metadata": {"name": "emb"}, "spec": {"workload": "embed", "replicas": 2}});
+        assert_eq!(
+            service(&scaled_embed, "ns")["spec"]["sessionAffinity"],
+            "None"
+        );
     }
 }
