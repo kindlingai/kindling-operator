@@ -292,6 +292,38 @@ pub async fn prepare(ctx: &Context, cluster: &Value, model: &mut Value) -> Resul
     Ok(())
 }
 
+fn ha_storage_allows(config: &Value, model: &Value, existing_pvc: Option<&Value>) -> bool {
+    let Ok(claim) = select(config, model) else {
+        return false;
+    };
+    let Some(claim) = claim else {
+        return true;
+    };
+    let modes = match existing_pvc {
+        Some(pvc) => array(&pvc["spec"]["accessModes"]),
+        None if claim.supplied => return false,
+        None => array(&config["accessModes"]),
+    };
+    modes.iter().any(|m| m == "ReadWriteMany")
+}
+
+/// Whether `model` mounts no model-data claim, or one with `ReadWriteMany` so two pods can
+/// coexist during an HA rollout.
+pub async fn ha_storage_ok(ctx: &Context, cluster: &Value, model: &Value) -> bool {
+    let config = &cluster["spec"]["storage"]["modelData"];
+    let Ok(claim) = select(config, model) else {
+        return false;
+    };
+    let Some(claim) = claim else {
+        return true;
+    };
+    let existing = match ctx.get(PVC, &claim.name).await {
+        Ok(pvc) => pvc,
+        Err(_) => return false,
+    };
+    ha_storage_allows(config, model, existing.as_ref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,5 +451,36 @@ mod tests {
         m["spec"]["env"] = json!([{"name":"TESSERA_VOICES_DIR","value":"/cache"}]);
         assert!(select(&c, &m).is_err());
         assert!(select(&Value::Null, &m).unwrap().is_none());
+    }
+
+    #[test]
+    fn ha_storage_requires_no_claim_or_read_write_many() {
+        let mut m = model();
+        let mut c = config();
+        // No claim (disabled or workload not covered).
+        assert!(ha_storage_allows(&Value::Null, &m, None));
+        let mut llm = m.clone();
+        llm["spec"]["workload"] = json!("llm");
+        assert!(ha_storage_allows(&c, &llm, None));
+
+        // Provisioned claim before creation uses config accessModes.
+        assert!(ha_storage_allows(&c, &m, None));
+        c["accessModes"] = json!(["ReadWriteOnce"]);
+        assert!(!ha_storage_allows(&c, &m, None));
+
+        // Existing PVC accessModes override config.
+        let rwx = json!({"spec": {"accessModes": ["ReadWriteMany"]}});
+        let rwo = json!({"spec": {"accessModes": ["ReadWriteOnce"]}});
+        assert!(ha_storage_allows(&c, &m, Some(&rwx)));
+        c["accessModes"] = json!(["ReadWriteMany"]);
+        assert!(!ha_storage_allows(&c, &m, Some(&rwo)));
+
+        // Supplied claim missing in cluster is not HA-safe; existing RWX is.
+        c["bindings"]["portal-abc123def456"] = json!({"existingClaim": "shared-voices"});
+        assert!(!ha_storage_allows(&c, &m, None));
+        assert!(ha_storage_allows(&c, &m, Some(&rwx)));
+        assert!(!ha_storage_allows(&c, &m, Some(&rwo)));
+        m["spec"]["replicas"] = json!(0);
+        assert!(ha_storage_allows(&c, &m, None));
     }
 }

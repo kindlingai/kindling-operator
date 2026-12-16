@@ -756,6 +756,7 @@ fn sync_body(
         },
         "rollout_control": {
             "maintenance": maint.portal_report(pending),
+            "ha": maintenance::resolve_ha(&cluster["spec"], desired).portal_report(),
         },
         "nodes": nodes_report(&cluster["spec"], nodes, now),
         "replicas": replicas_report(cluster, models, desired, apply_errors),
@@ -897,6 +898,28 @@ fn truncate_detail(s: &str) -> String {
     }
 }
 
+/// Formats rank/replica detail for an in-flight HA successor, noting that the previous replica
+/// is still serving and staying within 200 characters.
+fn ha_detail(base: Option<&str>) -> String {
+    const NOTE: &str = "previous replica still serving";
+    const MAX: usize = 200;
+    match base.map(str::trim).filter(|s| !s.is_empty()) {
+        None => "Previous replica still serving".into(),
+        Some(b) => {
+            let suffix = format!(" ({NOTE})");
+            let budget = MAX.saturating_sub(suffix.chars().count());
+            let prefix = if b.chars().count() <= budget {
+                b.to_string()
+            } else {
+                let mut out: String = b.chars().take(budget.saturating_sub(3)).collect();
+                out.push_str("...");
+                out
+            };
+            format!("{prefix}{suffix}")
+        }
+    }
+}
+
 /// Rank states of the portal-managed replicas, as the portal sync expects them.
 fn replicas_report(
     cluster: &Value,
@@ -939,6 +962,84 @@ fn replicas_report(
             continue;
         }
         for r in array(&status["replicas"]) {
+            if r["next"].is_object() {
+                let next = &r["next"];
+                let next_state = next["state"].as_str().unwrap_or("pending");
+                let next_seq = next["startSeq"]
+                    .as_u64()
+                    .unwrap_or_else(|| r["startSeq"].as_u64().unwrap_or(seq));
+                let instance = array(&r["ranks"])
+                    .iter()
+                    .find(|k| k["rank"].as_u64().unwrap_or(0) == 0)
+                    .and_then(|k| k["instanceId"].as_str())
+                    .filter(|i| !i.is_empty());
+                let next_ranks = array(&next["ranks"]);
+                let ranks: Vec<_> = next_ranks
+                    .iter()
+                    .filter_map(|k| {
+                        let instance = instance?;
+                        let progress = &k["progress"];
+                        let reason = array(&next["catalogWait"])
+                            .iter()
+                            .find(|gap| gap["node"] == k["node"])
+                            .and_then(|gap| gap["reason"].as_str())
+                            .filter(|s| {
+                                matches!(
+                                    *s,
+                                    "report_missing"
+                                        | "report_stale"
+                                        | "loader_unreachable"
+                                        | "catalog_missing"
+                                )
+                            });
+                        let mut entry = json!({
+                            "reason": reason,
+                            "rank": k["rank"].as_u64().unwrap_or_default(),
+                            "node": k["node"],
+                            "instance_id": instance,
+                            "state": k["state"].as_str().unwrap_or(next_state),
+                            "progress": progress.is_object().then(|| json!({
+                                "done": progress["done"].as_u64().unwrap_or_default(),
+                                "total": progress["total"].as_u64().unwrap_or_default()})),
+                            "resident_bytes": 0,
+                            "load_seconds": null,
+                        });
+                        if let Some(step) = k["step"].as_str().filter(|s| !s.is_empty()) {
+                            entry["step"] = json!(truncate_detail(step));
+                        }
+                        let detail =
+                            ha_detail(k["detail"].as_str().or_else(|| next["message"].as_str()));
+                        entry["detail"] = json!(detail);
+                        Some(entry)
+                    })
+                    .collect();
+                let reason = if !array(&next["catalogWait"]).is_empty() {
+                    json!("waiting_for_catalog")
+                } else if next_ranks.is_empty()
+                    && next["message"].as_str().is_some_and(|s| !s.is_empty())
+                {
+                    json!("no_fit")
+                } else {
+                    Value::Null
+                };
+                let mut rep = json!({
+                    "deployment_id": id,
+                    "replica": r["index"].as_u64().unwrap_or_default(),
+                    "start_seq": next_seq,
+                    "state": next_state,
+                    "reason": reason,
+                    "ranks": ranks,
+                });
+                if next_state != "running" {
+                    if let Some(msg) = next["message"].as_str().filter(|s| !s.is_empty()) {
+                        rep["detail"] = json!(ha_detail(Some(msg)));
+                    } else if next_ranks.is_empty() {
+                        rep["detail"] = json!(ha_detail(None));
+                    }
+                }
+                out.push(rep);
+                continue;
+            }
             let state = r["state"].as_str().unwrap_or("pending");
             let ranks: Vec<_> = array(&r["ranks"])
                 .iter()
@@ -1210,6 +1311,11 @@ fn render(d: &Value) -> Result<Value, String> {
     if let Some(p) = d["profile"].as_str().filter(|p| !p.is_empty()) {
         spec["profile"] = json!(p);
     }
+    match &d["ha"] {
+        Value::Null => {}
+        Value::Bool(on) => spec["rollout"] = json!({"highAvailability": on}),
+        _ => return Err("ha must be a boolean".into()),
+    }
     execution(d, &mut spec)?;
     if let Some(n) = k["served_model_name"].as_str().filter(|n| !n.is_empty()) {
         spec["servedModelName"] = json!(n);
@@ -1293,6 +1399,12 @@ fn differs(live: &Value, want: &Value) -> bool {
     spec_keys.iter().any(|k| blank(&ls[k]) != blank(&ws[k]))
         || without_nulls(&ls["knobs"]) != without_nulls(&ws["knobs"])
         || ls["placement"]["mode"] != ws["placement"]["mode"]
+        || ls
+            .pointer("/rollout/highAvailability")
+            .and_then(Value::as_bool)
+            != ws
+                .pointer("/rollout/highAvailability")
+                .and_then(Value::as_bool)
         || execution_view(ls) != execution_view(ws)
         || [LABEL_OWNER, LABEL_DEPLOYMENT_ID]
             .iter()
@@ -1325,6 +1437,9 @@ fn plan(cluster: &Value, models: &[Value], desired: &Value) -> Plan {
         return plan;
     }
     if let Some(err) = maintenance::portal_error(desired) {
+        plan.notes.push(err);
+    }
+    if let Some(err) = maintenance::ha_portal_error(desired) {
         plan.notes.push(err);
     }
     let mut keep = HashSet::new();
@@ -2253,7 +2368,7 @@ mod tests {
             now,
         );
         let rc = &body["rollout_control"];
-        assert!(rc.get("ha").is_none());
+        assert_eq!(rc["ha"], json!({"source": "none", "default": false}));
         assert_eq!(rc["maintenance"]["source"], "portal");
         assert_eq!(rc["maintenance"]["state"], "closed");
         assert_eq!(
@@ -2320,5 +2435,181 @@ mod tests {
         assert!(eff.schedule.is_none());
         portal.notes.clear();
         assert!(portal.status().get("error").is_none());
+    }
+
+    #[test]
+    fn ha_deployment_mapping_cluster_default_precedence_and_successor_reporting() {
+        let now = DateTime::parse_from_rfc3339("2026-06-15T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // 1. Deployment `ha` maps to `spec.rollout.highAvailability`, tracks drift, rejects bad types.
+        let mut d = deployment("d1", "qwen");
+        let inherit = render(&d).unwrap();
+        assert!(inherit["spec"].get("rollout").is_none());
+
+        d["ha"] = json!(true);
+        let on = render(&d).unwrap();
+        assert_eq!(on["spec"]["rollout"]["highAvailability"], true);
+        d["ha"] = json!(false);
+        let off = render(&d).unwrap();
+        assert_eq!(off["spec"]["rollout"]["highAvailability"], false);
+
+        let mut live_defaulted = inherit.clone();
+        live_defaulted["spec"]["rollout"] = json!(null);
+        assert!(!differs(&live_defaulted, &inherit));
+        live_defaulted["spec"]["rollout"] = json!({"highAvailability": null});
+        assert!(!differs(&live_defaulted, &inherit));
+        assert!(differs(&live_defaulted, &on));
+        assert!(differs(&live_defaulted, &off));
+        assert!(differs(&on, &off));
+        assert!(differs(&off, &inherit));
+
+        d["ha"] = json!("yes");
+        assert!(render(&d).is_err());
+
+        // 2. Cluster default resolves: model override > cluster spec > desired.rollout.ha > false.
+        let mut c = cluster();
+        c["spec"]["portal"] = json!({"url": "https://app.kindlingai.dev"});
+        let desired_none = json!({"deployments": []});
+        let desired_portal_on = json!({"deployments": [], "rollout": {"ha": true}});
+        let desired_portal_off = json!({"deployments": [], "rollout": {"ha": false}});
+
+        assert_eq!(
+            maintenance::resolve_ha(&c["spec"], &desired_none).portal_report(),
+            json!({"source": "none", "default": false})
+        );
+        assert_eq!(
+            maintenance::resolve_ha(&c["spec"], &desired_portal_on).portal_report(),
+            json!({"source": "portal", "default": true})
+        );
+        assert_eq!(
+            maintenance::resolve_ha(&c["spec"], &desired_portal_off).portal_report(),
+            json!({"source": "portal", "default": false})
+        );
+
+        // Cluster spec wins over portal desired.rollout.ha.
+        let mut c_spec_off = c.clone();
+        c_spec_off["spec"]["rollout"] = json!({"highAvailability": false});
+        assert_eq!(
+            maintenance::resolve_ha(&c_spec_off["spec"], &desired_portal_on).portal_report(),
+            json!({"source": "cluster", "default": false})
+        );
+        let mut c_spec_on = c.clone();
+        c_spec_on["spec"]["rollout"] = json!({"highAvailability": true});
+        assert_eq!(
+            maintenance::resolve_ha(&c_spec_on["spec"], &desired_portal_off).portal_report(),
+            json!({"source": "cluster", "default": true})
+        );
+
+        // Model override wins over cluster and portal defaults.
+        maintenance::resolve_ha(&c["spec"], &desired_portal_on).apply_to_spec(&mut c["spec"]);
+        assert!(maintenance::effective_ha(&c, &inherit));
+        assert!(!maintenance::effective_ha(&c, &off));
+        assert!(!maintenance::effective_ha(&c_spec_off, &inherit));
+        assert!(maintenance::effective_ha(&c_spec_off, &on));
+
+        // Sync body carries rollout_control.ha.
+        let eff = maintenance::resolve(&c["spec"], &desired_portal_on, now);
+        let body = sync_body(
+            &c,
+            &[],
+            &[],
+            &desired_portal_on,
+            &HashMap::new(),
+            "v1.34.1",
+            1,
+            false,
+            json!([]),
+            &eff,
+            &PendingVersions::default(),
+            now,
+        );
+        assert_eq!(
+            body["rollout_control"]["ha"],
+            json!({"source": "portal", "default": true})
+        );
+
+        // Invalid desired.rollout.ha is noted in plan.notes.
+        let bad_ha = json!({"deployments": [], "rollout": {"ha": "on"}});
+        let p = plan(&c, &[], &bad_ha);
+        assert!(p.notes.iter().any(|n| n.contains("rollout.ha")));
+
+        // 3. replicas_report sends the successor's state, node, progress, step and <=200-char detail
+        // under next.startSeq while the old pod still serves.
+        let desired = json!({"deployments": [deployment("d1", "qwen")]});
+        let mut live = portal_model("d1", "qwen", "c1");
+        let long_detail = "x".repeat(250);
+        live["status"] = json!({
+            "replicas": [
+                {
+                    "index": 0,
+                    "startSeq": 2,
+                    "state": "running",
+                    "endpoint": "10.1.1.1:8080",
+                    "ranks": [{"rank": 0, "node": "spark-1", "pod": "qwen-0-0", "instanceId": "inst00000001", "state": "running"}],
+                    "next": {
+                        "reason": "restart",
+                        "startSeq": 4,
+                        "state": "loading",
+                        "ranks": [{
+                            "rank": 0,
+                            "node": "spark-5",
+                            "pod": "qwen-0-0-b",
+                            "state": "loading",
+                            "progress": {"done": 6, "total": 10},
+                            "step": "Loading weights",
+                            "detail": long_detail
+                        }]
+                    }
+                },
+                {
+                    "index": 1,
+                    "startSeq": 2,
+                    "state": "running",
+                    "endpoint": "10.1.1.2:8080",
+                    "ranks": [{"rank": 0, "node": "spark-2", "pod": "qwen-1-0", "instanceId": "inst00000002", "state": "running"}],
+                    "next": {
+                        "reason": "restart",
+                        "startSeq": 4,
+                        "state": "pending",
+                        "message": "spark-2: 20.0 GiB free (need 40.0 GiB)",
+                        "ranks": []
+                    }
+                }
+            ]
+        });
+        let report = replicas_report(&c, &[live], &desired, &HashMap::new());
+        assert_eq!(report.len(), 2);
+        let r0 = &report[0];
+        assert_eq!(r0["start_seq"], 4);
+        assert_eq!(r0["state"], "loading");
+        assert_eq!(r0["ranks"][0]["node"], "spark-5");
+        assert_eq!(r0["ranks"][0]["instance_id"], "inst00000001");
+        assert_eq!(r0["ranks"][0]["state"], "loading");
+        assert_eq!(r0["ranks"][0]["progress"], json!({"done": 6, "total": 10}));
+        assert_eq!(r0["ranks"][0]["step"], "Loading weights");
+        let detail = r0["ranks"][0]["detail"].as_str().unwrap();
+        assert!(
+            detail.chars().count() <= 200,
+            "len={}",
+            detail.chars().count()
+        );
+        assert!(
+            detail.contains("previous replica still serving"),
+            "{detail}"
+        );
+
+        let r1 = &report[1];
+        assert_eq!(r1["start_seq"], 4);
+        assert_eq!(r1["state"], "pending");
+        assert_eq!(r1["reason"], "no_fit");
+        assert_eq!(r1["ranks"], json!([]));
+        let detail1 = r1["detail"].as_str().unwrap();
+        assert!(detail1.chars().count() <= 200);
+        assert!(
+            detail1.contains("previous replica still serving"),
+            "{detail1}"
+        );
     }
 }

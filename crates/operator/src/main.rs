@@ -180,6 +180,8 @@ async fn reconcile(
     // earlier in the same pass; resolve channels after the sync if that ever matters.
     window = maintenance::resolve(&cluster["spec"], portal.desired(), chrono::Utc::now());
     window.apply_to_spec(&mut cluster["spec"]);
+    let ha = maintenance::resolve_ha(&cluster["spec"], portal.desired());
+    ha.apply_to_spec(&mut cluster["spec"]);
     let spec = &cluster["spec"];
     models.retain(|m| m["metadata"]["deletionTimestamp"].is_null());
     let desired = portal.desired();
@@ -207,6 +209,13 @@ async fn reconcile(
     let valid = models.partition_point(|m| {
         models::validate(m, cluster, &nodes, desired).is_ok() && m["catalogConflict"] != true
     });
+    for m in &mut models[..valid] {
+        let eligible = maintenance::effective_ha(cluster, m)
+            && m["spec"]["placement"]["mode"] == "Auto"
+            && m["spec"]["ranks"].as_u64().unwrap_or(1) == 1
+            && storage::ha_storage_ok(ctx, cluster, m).await;
+        m["haEligible"] = json!(eligible);
+    }
     let slots = if models[..valid]
         .iter()
         .any(|m| m["spec"]["placement"]["mode"] == "Auto")

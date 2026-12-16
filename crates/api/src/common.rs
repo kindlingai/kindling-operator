@@ -37,3 +37,14 @@ pub struct Progress {
     #[serde(default)]
     pub total: u64,
 }
+
+/// Rollout settings for replacing running model replicas.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RolloutSpec {
+    /// Start a replacement pod and wait until it serves before removing the old pod.
+    /// On `KindlingCluster`, absent means `false` (unless set in the portal).
+    /// On `KindlingModel`, absent inherits the cluster default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_availability: Option<bool>,
+}

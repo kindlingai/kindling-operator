@@ -49,6 +49,10 @@ cluster:
   #     - days: [Sat, Sun]            # Mon..Sun (UTC day the window starts); omitted or empty means every day
   #       start: "02:00"              # 24-hour HH:MM, UTC
   #       durationMinutes: 240        # 1 to 1440
+  # High-availability rollouts: start a replacement pod and wait until it serves before
+  # removing the old pod. Keep commented in chart defaults so older CRDs keep upgrading.
+  # rollout:
+  #   highAvailability: false
   # Absent `portal` = offline mode: infra, hand-written models and multi-box runs only.
   # portal:
   #   url: https://app.kindlingai.dev

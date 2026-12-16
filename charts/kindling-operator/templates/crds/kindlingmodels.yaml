@@ -240,6 +240,18 @@ spec:
                 format: uint32
                 minimum: 0.0
                 type: integer
+              rollout:
+                description: Rollout overrides for this model. Absent inherits the cluster default.
+                nullable: true
+                properties:
+                  highAvailability:
+                    description: |-
+                      Start a replacement pod and wait until it serves before removing the old pod.
+                      On `KindlingCluster`, absent means `false` (unless set in the portal).
+                      On `KindlingModel`, absent inherits the cluster default.
+                    nullable: true
+                    type: boolean
+                type: object
               servedModelName:
                 default: ''
                 description: 'Default: `kindling::recipe::effective_model_name`.'
@@ -337,6 +349,93 @@ spec:
                     message:
                       nullable: true
                       type: string
+                    next:
+                      description: In-flight HA replacement for this replica. Present only while a successor is starting.
+                      nullable: true
+                      properties:
+                        message:
+                          description: Human-readable status or reason the successor could not be placed yet.
+                          nullable: true
+                          type: string
+                        ranks:
+                          default: []
+                          description: Placed rank of the successor; empty until placed.
+                          items:
+                            properties:
+                              detail:
+                                description: Human-readable container/init/loading status detail for operators and Portal UI.
+                                nullable: true
+                                type: string
+                              instanceId:
+                                description: 12 random chars from `[a-z0-9]`, kept until the replica is removed.
+                                nullable: true
+                                type: string
+                              loadSeconds:
+                                format: double
+                                nullable: true
+                                type: number
+                              node:
+                                nullable: true
+                                type: string
+                              nodeNotReadySince:
+                                description: RFC 3339; since when the rank's node has not been Ready.
+                                nullable: true
+                                type: string
+                              pod:
+                                nullable: true
+                                type: string
+                              progress:
+                                description: Byte progress of a transfer or load.
+                                nullable: true
+                                properties:
+                                  done:
+                                    default: 0
+                                    format: uint64
+                                    minimum: 0.0
+                                    type: integer
+                                  total:
+                                    default: 0
+                                    format: uint64
+                                    minimum: 0.0
+                                    type: integer
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
+                              rank:
+                                default: 0
+                                format: uint32
+                                minimum: 0.0
+                                type: integer
+                              residentBytes:
+                                format: uint64
+                                minimum: 0.0
+                                nullable: true
+                                type: integer
+                              state:
+                                nullable: true
+                                type: string
+                              step:
+                                description: Current loading step label reported by the engine (e.g. `loading weights`).
+                                nullable: true
+                                type: string
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                          type: array
+                        reason:
+                          description: Why this replacement was started (`update`, `restart`, `move`, or `rebalancing`).
+                          nullable: true
+                          type: string
+                        startSeq:
+                          default: 0
+                          description: '`startSeq` the successor runs.'
+                          format: uint64
+                          minimum: 0.0
+                          type: integer
+                        state:
+                          description: Current state of the successor (`pending`, `fetching`, `loading`, `running`).
+                          nullable: true
+                          type: string
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
                     peerPort:
                       description: Peer port of a multi-box replica (HTTP is this plus 100).
                       format: uint16

@@ -6,7 +6,7 @@ use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{Condition, SecretKeyRef};
+use crate::{Condition, RolloutSpec, SecretKeyRef};
 
 /// Cluster-wide configuration. The operator reconciles only the object named `default`.
 #[derive(CustomResource, Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -33,6 +33,9 @@ pub struct ClusterSpec {
     /// (unless configured in the portal).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maintenance: Option<MaintenanceSpec>,
+    /// Cluster-wide rollout defaults for replacing running model replicas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<RolloutSpec>,
     /// Inventory by default. Joining a GPU worker requires an inference selector or a manual class.
     #[serde(default)]
     pub discovery: HardwareDiscovery,
