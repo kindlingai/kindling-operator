@@ -1,0 +1,105 @@
+{{- $defaultBackend := dict "group" "" "kind" "Service" "name" "kindling-gateway" "port" 8080 -}}
+{{- with .Values.gateway.ingress }}
+{{- if .enabled }}
+{{- if and $.Values.cluster.create (not $.Values.cluster.portal) }}
+{{- fail "gateway.ingress.enabled requires cluster.portal (the gateway Service is only rendered in portal mode)" }}
+{{- end }}
+{{- if and $.Values.networkPolicy.enabled $.Values.networkPolicy.gateway.clientsFrom (not .ingressFrom) }}
+{{- fail "gateway.ingress.ingressFrom must list the Ingress controller peers while networkPolicy.enabled and networkPolicy.gateway.clientsFrom is set" }}
+{{- end }}
+{{- if not .hosts }}
+{{- fail "gateway.ingress.hosts must not be empty when gateway.ingress.enabled" }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: kindling-gateway
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- merge (include "kindling.objectLabels" (dict "name" "kindling-gateway" "ctx" $) | fromYaml) (deepCopy (.labels | default dict)) | toYaml | nindent 4 }}
+  {{- with .annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  {{- with .tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range .hosts }}
+    {{- if .host }}
+    - host: {{ .host | quote }}
+      http:
+    {{- else }}
+    - http:
+    {{- end }}
+        paths:
+          {{- $paths := .paths | default (list (dict "path" "/" "pathType" "Prefix")) }}
+          {{- range $paths }}
+          - path: {{ .path | quote }}
+            pathType: {{ .pathType | default "Prefix" }}
+            backend:
+              service:
+                name: kindling-gateway
+                port:
+                  number: 8080
+          {{- end }}
+    {{- end }}
+{{- end }}
+{{- end }}
+{{- with .Values.gateway.httpRoute }}
+{{- if .enabled }}
+{{- if and $.Values.cluster.create (not $.Values.cluster.portal) }}
+{{- fail "gateway.httpRoute.enabled requires cluster.portal (the gateway Service is only rendered in portal mode)" }}
+{{- end }}
+{{- if and $.Values.networkPolicy.enabled $.Values.networkPolicy.gateway.clientsFrom (not .ingressFrom) }}
+{{- fail "gateway.httpRoute.ingressFrom must list the Gateway controller peers while networkPolicy.enabled and networkPolicy.gateway.clientsFrom is set" }}
+{{- end }}
+{{- if not .parentRefs }}
+{{- fail "gateway.httpRoute.parentRefs must not be empty when gateway.httpRoute.enabled" }}
+{{- end }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: kindling-gateway
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- merge (include "kindling.objectLabels" (dict "name" "kindling-gateway" "ctx" $) | fromYaml) (deepCopy (.labels | default dict)) | toYaml | nindent 4 }}
+  {{- with .annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  parentRefs:
+    {{- toYaml .parentRefs | nindent 4 }}
+  {{- with .hostnames }}
+  hostnames:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- if .rules }}
+    {{- range .rules }}
+    {{- $rule := deepCopy . }}
+    {{- if not (hasKey $rule "backendRefs") }}
+    {{- $_ := set $rule "backendRefs" (list $defaultBackend) }}
+    {{- end }}
+    - {{ toYaml $rule | nindent 6 | trim }}
+    {{- end }}
+    {{- else }}
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - group: ""
+          kind: Service
+          name: kindling-gateway
+          port: 8080
+    {{- end }}
+{{- end }}
+{{- end }}

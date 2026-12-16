@@ -98,6 +98,28 @@ Deployments are then created in the portal; the operator receives them as portal
 
 Models you wrote by hand stay private by default. Set `portal.reportManualModels: true` to list them in the portal as read-only entries. The operator sends only each model's name, workload, desired replica count (including 0), memory budget, and the node, state and resident bytes of each rank. Recipes, arguments, environment, secrets and logs are never sent. The portal does not manage these models, count them in its placement or route traffic to them. Setting the field back to `false` stops the reports, and the portal drops what it held.
 
+### Exposing the gateway
+
+In portal mode, the operator creates `Service/kindling-gateway` on port `8080` (`cluster.gateway.serviceType`, default `ClusterIP`; `cluster.gateway.replicas`, default `2`). To expose it outside the cluster, enable either `gateway.ingress` (`networking.k8s.io/v1`) or `gateway.httpRoute` (`gateway.networking.k8s.io/v1`):
+
+```yaml
+gateway:
+  httpRoute:
+    enabled: true
+    parentRefs:
+      - group: gateway.networking.k8s.io
+        kind: Gateway
+        name: public
+        namespace: nginx-gateway
+        sectionName: https
+    hostnames: [api.example.com]
+    # Required when networkPolicy.enabled and networkPolicy.gateway.clientsFrom is set:
+    ingressFrom:
+      - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: nginx-gateway}}
+```
+
+The gateway buffers request bodies up to 64 MiB and proxies SSE and WebSocket streams, so configure your Ingress or Gateway controller timeouts and body-size limits accordingly. Use `extraObjects` for controller-specific companion resources such as `SnippetsFilter`, `ClientSettingsPolicy`, or `ReferenceGrant`.
+
 ## Image pull secrets
 
 Set `imagePullSecrets: [{name: regcred}]`. It applies to the operator and every pod the chart and operator create, unless `cluster.imagePullSecrets` is set.
