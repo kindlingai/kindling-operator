@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.26](https://github.com/kindlingai/kindling-operator/compare/v0.3.25...v0.3.26) (2026-12-16)
+
+
+### Features
+
+* **chart:** add gateway Ingress/HTTPRoute exposure and extraObjects ([#71](https://github.com/kindlingai/kindling-operator/issues/71)) ([c643bdb](https://github.com/kindlingai/kindling-operator/commit/c643bdbf5b216deb935eb812923537cfcc8c7f9c))
+
 ## [0.3.25](https://github.com/kindlingai/kindling-operator/compare/v0.3.24...v0.3.25) (2026-12-15)
 
 
