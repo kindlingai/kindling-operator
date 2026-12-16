@@ -38,4 +38,4 @@ Check that your GPU nodes appear. If the list is empty, compare `kubectl get nod
 
 ## Upgrade or remove
 
-Use `helm upgrade` with your values file and the desired chart version. `helm uninstall` leaves the CRDs, cluster object and managed workloads in place. To remove the workloads too, follow the [uninstall steps](https://github.com/kindlingai/kindling-operator/blob/main/docs/install.md#uninstall) **before** uninstalling the operator.
+Use `helm upgrade` with your values file and the desired chart version. To keep channel updates from restarting running models outside a schedule, set [`cluster.maintenance`](https://github.com/kindlingai/kindling-operator/blob/main/docs/install.md#maintenance-windows). `helm uninstall` leaves the CRDs, cluster object and managed workloads in place. To remove the workloads too, follow the [uninstall steps](https://github.com/kindlingai/kindling-operator/blob/main/docs/install.md#uninstall) **before** uninstalling the operator.

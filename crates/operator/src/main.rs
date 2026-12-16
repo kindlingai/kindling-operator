@@ -175,7 +175,10 @@ async fn reconcile(
     {
         models = ctx.list("KindlingModel").await?;
     }
-    window = maintenance::resolve(&cluster["spec"], portal.desired(), now);
+    // Fresh clock: the sync above can take seconds, and no roll may start after the window closes.
+    // shortcut: a schedule first delivered by this sync cannot undo a channel version adopted
+    // earlier in the same pass; resolve channels after the sync if that ever matters.
+    window = maintenance::resolve(&cluster["spec"], portal.desired(), chrono::Utc::now());
     window.apply_to_spec(&mut cluster["spec"]);
     let spec = &cluster["spec"];
     models.retain(|m| m["metadata"]["deletionTimestamp"].is_null());

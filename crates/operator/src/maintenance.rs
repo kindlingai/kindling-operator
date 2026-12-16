@@ -181,7 +181,8 @@ fn weekday_lower(d: Weekday) -> &'static str {
 
 fn parse_start(s: &str) -> Option<NaiveTime> {
     let b = s.as_bytes();
-    if b.len() != 5 || b[2] != b':' {
+    // `u32::from_str` accepts a sign, so `+2:00` would pass without this.
+    if b.len() != 5 || b[2] != b':' || !s.bytes().all(|c| c == b':' || c.is_ascii_digit()) {
         return None;
     }
     let hh: u32 = s[0..2].parse().ok()?;
@@ -209,14 +210,14 @@ fn parse_schedule(v: &Value, portal: bool) -> Result<Schedule, String> {
         return Err(format!("maintenance has an unsupported key `{k}`"));
     }
     let tz = match obj.get(tz_key) {
-        None | Some(Value::Null) => chrono_tz::UTC,
+        None => chrono_tz::UTC,
         Some(Value::String(s)) => s
             .parse::<Tz>()
             .map_err(|_| format!("unknown time zone `{s}`"))?,
         Some(_) => return Err(format!("{tz_key} must be a string")),
     };
     let raw_windows = match obj.get("windows") {
-        None | Some(Value::Null) => &[][..],
+        None => &[][..],
         Some(Value::Array(list)) => list.as_slice(),
         Some(_) => return Err("windows must be a list".into()),
     };
@@ -238,7 +239,7 @@ fn parse_schedule(v: &Value, portal: bool) -> Result<Schedule, String> {
             return Err(format!("windows[{idx}] has an unsupported key `{k}`"));
         }
         let days = match wobj.get("days") {
-            None | Some(Value::Null) => vec![],
+            None => vec![],
             Some(Value::Array(list)) => {
                 let mut seen = [false; 7];
                 for item in list {
@@ -651,6 +652,11 @@ mod tests {
             json!({"timeZone": "UTC", "windows": [{"start": "24:00", "durationMinutes": 60}]}),
             json!({"timeZone": "UTC", "windows": [{"start": "2:00", "durationMinutes": 60}]}),
             json!({"timeZone": "UTC", "windows": [{"start": "02:60", "durationMinutes": 60}]}),
+            json!({"timeZone": "UTC", "windows": [{"start": "+2:00", "durationMinutes": 60}]}),
+            json!({"timeZone": "UTC", "windows": [{"start": "02:+5", "durationMinutes": 60}]}),
+            json!({"timeZone": "UTC", "windows": null}),
+            json!({"timeZone": null, "windows": []}),
+            json!({"timeZone": "UTC", "windows": [{"days": null, "start": "02:00", "durationMinutes": 60}]}),
             json!({"timeZone": "UTC", "windows": [{"start": "02:00", "durationMinutes": 0}]}),
             json!({"timeZone": "UTC", "windows": [{"start": "02:00", "durationMinutes": 1441}]}),
             json!({"timeZone": "UTC", "windows": [{"days": ["Funday"], "start": "02:00", "durationMinutes": 60}]}),

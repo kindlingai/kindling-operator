@@ -230,6 +230,7 @@ impl Updates {
 
         let mut shared_resolved = false;
         let mut shared_kept = false;
+        let mut shared_held = false;
 
         if let (Some(ch), Some(base)) = (
             shared_ch.as_deref(),
@@ -255,6 +256,7 @@ impl Updates {
                     out.any_unavailable = true;
                 }
                 shared_kept = true;
+                shared_held |= held;
                 out.loader_version = if held {
                     json!(version.to_string())
                 } else {
@@ -290,6 +292,7 @@ impl Updates {
                     out.any_unavailable = true;
                 }
                 shared_kept = true;
+                shared_held |= held;
                 out.mentat_version = if held {
                     json!(version.to_string())
                 } else {
@@ -300,7 +303,9 @@ impl Updates {
         }
 
         if let Some(ch) = shared_ch.as_deref() {
-            if shared_resolved {
+            // A held component still runs the old channel's version. Recording the new channel
+            // now would turn its pending switch into a same-channel downgrade, which is refused.
+            if shared_resolved && !shared_held {
                 out.channel = json!(ch);
             } else if shared_kept {
                 out.channel = status["channel"].clone();
@@ -562,6 +567,45 @@ mod tests {
         assert_eq!(pick("canary", &state, None), canary);
         assert_eq!(pick("stable", &state, None), canary);
         assert_eq!(pick("stable", &state, Some(&stable)), stable);
+    }
+
+    #[test]
+    fn channel_switch_held_by_the_window_survives_later_passes() {
+        // Stable offers an older loader than the recorded canary one, and the same mentat.
+        let updates = Updates {
+            loader: Some(Version::new(0, 3, 3)),
+            mentat: Some(Version::new(0, 29, 1)),
+            ..Default::default()
+        };
+        let spec = |open: bool| {
+            json!({
+                "portal": {"url": "https://app.kindlingai.dev"},
+                "channel": "stable",
+                "engine": {"image": "custom/tessera:1"},
+                "modelStore": {"image": "ghcr.io/kindlingai/model-loader:0.3.2"},
+                "mentat": {"enabled": true, "image": "ghcr.io/kindlingai/mentatd:0.29.0"},
+                "_maintenance": {"open": open},
+            })
+        };
+        let mut status =
+            json!({"channel": "canary", "loaderVersion": "0.3.4", "mentatVersion": "0.29.1"});
+        for _ in 0..2 {
+            let mut closed = spec(false);
+            let patch = updates.apply_all(&status, &mut closed);
+            assert_eq!(patch.channel, "canary");
+            assert_eq!(patch.loader_version, "0.3.4");
+            assert_eq!(patch.pending.loader.as_deref(), Some("0.3.3"));
+            status = json!({"channel": patch.channel, "loaderVersion": patch.loader_version,
+                "mentatVersion": patch.mentat_version});
+        }
+        let mut open = spec(true);
+        let patch = updates.apply_all(&status, &mut open);
+        assert_eq!(patch.channel, "stable");
+        assert_eq!(
+            open["modelStore"]["image"],
+            "ghcr.io/kindlingai/model-loader:0.3.3"
+        );
+        assert!(patch.pending.is_empty());
     }
 
     #[test]
