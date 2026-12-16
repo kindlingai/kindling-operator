@@ -139,9 +139,9 @@ async fn get(http: &reqwest::Client, url: &str, bearer: Option<&str>) -> Result<
 }
 
 async fn scrape(http: &reqwest::Client, base: &str, key: &str) -> Result<(u64, u64)> {
-    Ok(parse_prometheus_tokens(
-        &get(http, &format!("{base}/metrics"), Some(key)).await?,
-    ))
+    let (prompt, generation, _cached) =
+        parse_prometheus_tokens(&get(http, &format!("{base}/metrics"), Some(key)).await?);
+    Ok((prompt, generation))
 }
 
 async fn fetch_gateway(http: &reqwest::Client, url: &str) -> Result<Snapshot> {
@@ -258,6 +258,7 @@ impl Usage {
                     start: *start,
                     prompt_tokens: 0,
                     generation_tokens: 0,
+                    cached_prompt_tokens: 0,
                     busy_ms: 0,
                     routes: vec![],
                     by_key: BTreeMap::new(),
@@ -303,6 +304,7 @@ impl Usage {
                 start: cell.1,
                 prompt_tokens: 0,
                 generation_tokens: 0,
+                cached_prompt_tokens: 0,
                 busy_ms: 0,
                 routes: vec![],
                 by_key: BTreeMap::new(),
@@ -359,6 +361,7 @@ mod tests {
             start,
             prompt_tokens: 0,
             generation_tokens: 0,
+            cached_prompt_tokens: 0,
             busy_ms: busy,
             routes: vec![route("/v1/chat/completions", ok, 2)],
             by_key: keys.iter().map(|(k, n)| (k.to_string(), *n)).collect(),

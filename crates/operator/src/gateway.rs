@@ -19,6 +19,28 @@ pub const ADMIN_PORT: u16 = 9090;
 const NAME_LABEL: &str = "app.kubernetes.io/name";
 const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 const OWN_VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_MAX_MULTIPART_BODY_BYTES: u64 = kindling_api::DEFAULT_MAX_MULTIPART_BODY_BYTES;
+const MIN_MEMORY_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+const MEMORY_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+
+fn max_multipart_bytes(spec: &Value) -> u64 {
+    spec.pointer("/gateway/maxMultipartBodyBytes")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MAX_MULTIPART_BODY_BYTES)
+}
+
+fn memory_limit(max_multipart: u64) -> String {
+    let needed = max_multipart
+        .saturating_mul(2)
+        .saturating_add(MEMORY_HEADROOM_BYTES);
+    if needed <= MIN_MEMORY_LIMIT_BYTES {
+        "1Gi".into()
+    } else {
+        let mib = needed.div_ceil(1024 * 1024);
+        format!("{mib}Mi")
+    }
+}
 
 fn str_at<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
     v.pointer(ptr)
@@ -40,6 +62,8 @@ fn deployment(spec: &Value, ns: &str) -> Value {
         .pointer("/gateway/replicas")
         .and_then(Value::as_u64)
         .unwrap_or(2);
+    let max_multipart = max_multipart_bytes(spec);
+    let mem_limit = memory_limit(max_multipart);
     let max_retries = spec
         .pointer("/gateway/retries/maxRetries")
         .and_then(Value::as_u64)
@@ -79,6 +103,7 @@ fn deployment(spec: &Value, ns: &str) -> Value {
             ],
             "env": [
                 {"name": "NAMESPACE", "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}}},
+                {"name": "MAX_MULTIPART_BODY_BYTES", "value": max_multipart.to_string()},
                 {"name": "GATEWAY_MAX_RETRIES", "value": max_retries.to_string()},
                 {"name": "GATEWAY_RETRY_5XX", "value": retry_5xx.to_string()},
                 {"name": "GATEWAY_UNHEALTHY_THRESHOLD", "value": unhealthy_threshold.to_string()},
@@ -89,8 +114,8 @@ fn deployment(spec: &Value, ns: &str) -> Value {
                 "periodSeconds": 5, "failureThreshold": 2},
             "livenessProbe": {"httpGet": {"path": "/healthz", "port": "admin"},
                 "periodSeconds": 10, "failureThreshold": 3},
-            // Request bodies up to 64 MiB are buffered to read the model name.
-            "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"memory": "1Gi"}},
+            // Request bodies are buffered up to the configured JSON/multipart limits to read the model name.
+            "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"memory": mem_limit}},
             "securityContext": {"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true,
                 "capabilities": {"drop": ["ALL"]}},
         }],
@@ -295,5 +320,40 @@ mod tests {
         assert_eq!(custom["GATEWAY_UNHEALTHY_THRESHOLD"], "5");
         assert_eq!(custom["GATEWAY_COOLDOWN_SECONDS"], "60");
         assert_eq!(custom["GATEWAY_CONNECT_TIMEOUT_SECONDS"], "10");
+    }
+
+    #[test]
+    fn max_multipart_limit_propagates_to_env_and_scales_memory_limit() {
+        let default_d = deployment(&json!({}), "n");
+        let default_c = &pod(&default_d)["containers"][0];
+        assert_eq!(
+            default_c["env"][1],
+            json!({"name": "MAX_MULTIPART_BODY_BYTES", "value": "104857600"})
+        );
+        assert_eq!(default_c["resources"]["limits"]["memory"], "1Gi");
+
+        // 200 MiB fits within 1 GiB (2 * 200 + 256 = 656 MiB <= 1024 MiB).
+        let med_d = deployment(
+            &json!({"gateway": {"maxMultipartBodyBytes": 209_715_200}}),
+            "n",
+        );
+        let med_c = &pod(&med_d)["containers"][0];
+        assert_eq!(
+            med_c["env"][1],
+            json!({"name": "MAX_MULTIPART_BODY_BYTES", "value": "209715200"})
+        );
+        assert_eq!(med_c["resources"]["limits"]["memory"], "1Gi");
+
+        // 512 MiB bumps the memory limit to 2 * 512 + 256 = 1280 MiB.
+        let big_d = deployment(
+            &json!({"gateway": {"maxMultipartBodyBytes": 536_870_912}}),
+            "n",
+        );
+        let big_c = &pod(&big_d)["containers"][0];
+        assert_eq!(
+            big_c["env"][1],
+            json!({"name": "MAX_MULTIPART_BODY_BYTES", "value": "536870912"})
+        );
+        assert_eq!(big_c["resources"]["limits"]["memory"], "1280Mi");
     }
 }

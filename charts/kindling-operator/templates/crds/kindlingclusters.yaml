@@ -245,6 +245,7 @@ spec:
               gateway:
                 default:
                   image: ''
+                  maxMultipartBodyBytes: 104857600
                   replicas: 2
                   retries:
                     connectTimeoutSeconds: 5
@@ -259,6 +260,12 @@ spec:
                     default: ''
                     description: Empty means the chart's appVersion.
                     type: string
+                  maxMultipartBodyBytes:
+                    default: 104857600
+                    description: Maximum multipart/form-data request body buffered for model-name routing, in bytes (default 100 MiB).
+                    format: uint64
+                    minimum: 0.0
+                    type: integer
                   replicas:
                     default: 2
                     format: uint32
