@@ -576,6 +576,12 @@ pub fn ha_eligible(cluster: &Value, model: &Value) -> bool {
     effective_ha(cluster, model)
 }
 
+/// Whether `model` is frozen for this pass (for example because its model-data claim could not
+/// be read). Frozen models are skipped by placement and model reconciliation.
+pub fn ha_frozen(model: &Value) -> bool {
+    model["haFrozen"] == true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

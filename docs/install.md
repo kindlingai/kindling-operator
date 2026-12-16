@@ -177,7 +177,7 @@ cluster:
     highAvailability: true
 ```
 
-- When enabled, updates, `startSeq` restarts, cordoned or wrong-class node moves on a Ready node, and rebalancing start a replacement pod first, wait until it serves, swap traffic to it, and retire the old pod on the following pass.
+- When enabled, updates, `startSeq` restarts, and cordoned or wrong-class node moves on a Ready node start a replacement pod first, wait until it serves, swap traffic to it, and retire the old pod on the following pass. Rebalancing never evicts an HA-eligible replica.
 - Applies to `placement.mode: Auto` single-rank (`ranks: 1`) replicas that mount no model-data claim or a `ReadWriteMany` claim. Multi-node (`ranks > 1`) and `Manual` models continue restarting in place.
 - Starting a second copy needs spare memory (and a spare GPU slot in `Resource` mode) on the current node or another eligible node. When no node fits, the change waits while the old pod keeps serving; free capacity or turn HA off for that deployment to restart in place.
 - Precedence is `KindlingModel.spec.rollout.highAvailability`, then `cluster.rollout.highAvailability`, then the portal cluster default, then `false`. Toggling HA never restarts running pods.

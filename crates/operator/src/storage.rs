@@ -324,8 +324,8 @@ where
 }
 
 /// Whether `model` mounts no model-data claim, or one with `ReadWriteMany` so two pods can
-/// coexist during an HA rollout. Propagates Kubernetes read errors so a transient API failure
-/// aborts the pass instead of silently disabling HA.
+/// coexist during an HA rollout. Propagates Kubernetes read errors so the caller can freeze
+/// only this model for the pass instead of silently disabling HA.
 pub async fn ha_storage_ok(ctx: &Context, cluster: &Value, model: &Value) -> Result<bool> {
     ha_storage_ok_with(
         cluster,

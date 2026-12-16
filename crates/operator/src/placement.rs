@@ -358,7 +358,9 @@ pub fn place(
     let mut todo = vec![];
     let mut reqs: HashMap<usize, Req> = HashMap::new();
     for (mi, model) in models.iter_mut().enumerate() {
-        if model["spec"]["placement"]["mode"].as_str() != Some("Auto") {
+        if model["spec"]["placement"]["mode"].as_str() != Some("Auto")
+            || crate::maintenance::ha_frozen(model)
+        {
             continue;
         }
         let Some(req) = Req::new(spec, model) else {
@@ -409,10 +411,7 @@ pub fn place(
             let cur_node = entry["ranks"][0]["node"]
                 .as_str()
                 .and_then(|n| idx.get(n).copied());
-            let allow_current = !matches!(
-                entry["next"]["reason"].as_str(),
-                Some("move" | "rebalancing")
-            );
+            let allow_current = entry["next"]["reason"].as_str() != Some("move");
             let own = allow_current.then_some(t.index);
             let eligible: Vec<usize> = (0..infos.len())
                 .filter(|&i| {
@@ -674,13 +673,6 @@ fn sync_replicas(
             }
         }
 
-        // Cancel a `move` rollout once the node is schedulable and of the right class again.
-        if ha && !any_soft_move && e["next"].is_object() && e["next"]["reason"] == "move" {
-            let o = object(&mut e);
-            o.remove("next");
-            o.remove("updating");
-        }
-
         if ha && e["next"].is_object() {
             let next_ranks = array(&e["next"]["ranks"]).to_vec();
             if !next_ranks.is_empty()
@@ -818,14 +810,6 @@ fn assignments(model: &Value) -> Vec<(usize, usize, String, u64, String)> {
                     }
                 }
             }
-            if let Some(e) = entry
-                && e["retiring"].is_object()
-                && e["retiring"]["goneAt"].is_null()
-                && let Some(node) = e["retiring"]["node"].as_str()
-                && let Some(pod) = e["retiring"]["pod"].as_str().filter(|s| !s.is_empty())
-            {
-                out.push((replica, 0, node.to_string(), 0, pod.to_string()));
-            }
         } else {
             for (rank, node) in array(&model["spec"]["placement"]["nodes"][replica])
                 .iter()
@@ -922,7 +906,6 @@ struct Victim {
     node: usize,
     budget: u64,
     failed: Vec<String>,
-    ha: bool,
     pod_key: String,
 }
 
@@ -943,15 +926,16 @@ fn collect_victims(
     let mut victims = vec![];
     for (&mi, vreq) in reqs {
         // Strictly smaller single-rank Auto models only: guarantees rebalancing can never cycle.
-        if mi == target_model || vreq.ranks != 1 || vreq.budget >= target_budget {
+        // HA-eligible models are never evicted by rebalancing.
+        if mi == target_model
+            || vreq.ranks != 1
+            || vreq.budget >= target_budget
+            || crate::maintenance::ha_eligible(cluster, &models[mi])
+        {
             continue;
         }
-        let ha_model = crate::maintenance::ha_eligible(cluster, &models[mi]);
         for (pos, r) in array(&models[mi]["status"]["replicas"]).iter().enumerate() {
-            if r["state"].as_str() == Some("failed")
-                || r["next"].is_object()
-                || r["retiring"].is_object()
-            {
+            if r["state"].as_str() == Some("failed") {
                 continue;
             }
             if let Some(placed) = r["placedAt"].as_str().and_then(parse_rfc3339)
@@ -986,7 +970,6 @@ fn collect_victims(
                 node: node_i,
                 budget: vreq.budget,
                 failed,
-                ha: ha_model && r["state"] == "running",
                 pod_key,
             });
         }
@@ -1036,6 +1019,16 @@ fn try_rebalance(
     hosts: &mut Hosts,
     now: i64,
 ) -> Option<RebalanceOutcome> {
+    let idx: HashMap<String, usize> = infos
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.name.clone(), i))
+        .collect();
+    let victims = collect_victims(cluster, t.model, req.budget, reqs, models, &idx, now);
+    if victims.is_empty() {
+        return None;
+    }
+
     // Group candidate nodes (already eligible OR physically capable of hosting `req`) by
     // `(class, rdma_net)` for multi-rank models, or individually for single-rank models.
     let mut candidates: Vec<usize> = (0..infos.len())
@@ -1052,48 +1045,6 @@ fn try_rebalance(
         })
         .collect();
     if candidates.len() < req.ranks {
-        return None;
-    }
-
-    // While any HA victim is still moving or retiring its source pod for rebalancing,
-    // wait without planning another move.
-    let mut in_flight: Vec<String> = vec![];
-    for m in models.iter() {
-        for r in array(&m["status"]["replicas"]) {
-            if r["next"]["reason"] == "rebalancing" || r["retiring"].is_object() {
-                let n = name(m).to_string();
-                if !in_flight.contains(&n) {
-                    in_flight.push(n);
-                }
-            }
-        }
-    }
-    if !in_flight.is_empty() {
-        let entry = &models[t.model]["status"]["replicas"][t.pos];
-        let msg = if entry["reason"] == "rebalancing" {
-            entry["message"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-        } else {
-            None
-        }
-        .unwrap_or_else(|| {
-            format!(
-                "Rebalancing: waiting for {} to finish moving",
-                in_flight.join(", ")
-            )
-        });
-        return Some(RebalanceOutcome::Waiting(msg));
-    }
-
-    let idx: HashMap<String, usize> = infos
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.name.clone(), i))
-        .collect();
-    let victims = collect_victims(cluster, t.model, req.budget, reqs, models, &idx, now);
-    if victims.is_empty() {
         return None;
     }
 
@@ -1195,7 +1146,7 @@ fn try_rebalance(
                             && j != src
                             && !v.failed.contains(&sim_infos[j].name)
                             && !hosts_other(&sim_hosts, v.model, j, None)
-                            && fits(vreq, &sim_infos[j], v.index, v.ha)
+                            && fits(vreq, &sim_infos[j], v.index, false)
                     })
                     .collect();
                 // Prefer smaller-total fitting nodes first (packs small models onto smaller GPUs),
@@ -1211,31 +1162,13 @@ fn try_rebalance(
                     ok = false;
                     break;
                 };
-                if !v.ha {
-                    sim_infos[src].alloc = sim_infos[src].alloc.saturating_sub(v.budget);
-                    sim_infos[src].pods.remove(&v.pod_key);
-                    remove_host(&mut sim_hosts, v.model, src, v.index);
-                }
+                sim_infos[src].alloc = sim_infos[src].alloc.saturating_sub(v.budget);
+                sim_infos[src].pods.remove(&v.pod_key);
+                remove_host(&mut sim_hosts, v.model, src, v.index);
 
-                let dest_pod_key = if v.ha {
-                    let cur_pod =
-                        models[v.model]["status"]["replicas"][v.pos]["ranks"][0]["pod"].as_str();
-                    format!(
-                        "{}/{}",
-                        vreq.ns,
-                        crate::model_pod::alternate_pod_name(
-                            &vreq.model,
-                            v.index as u32,
-                            0,
-                            cur_pod,
-                        )
-                    )
-                } else {
-                    vreq.pod_key(v.index, 0)
-                };
                 sim_infos[dest].alloc += v.budget;
                 sim_infos[dest].fresh += v.budget;
-                sim_infos[dest].pods.insert(dest_pod_key);
+                sim_infos[dest].pods.insert(vreq.pod_key(v.index, 0));
                 add_host(&mut sim_hosts, v.model, dest, v.index);
                 relocations.push((vi, dest));
             }
@@ -1258,63 +1191,42 @@ fn try_rebalance(
     } = plan?;
     // Apply victim relocations to models, infos, and hosts.
     let mut notes = vec![];
-    let mut any_ha_victim = false;
     for (vi, dest) in relocations {
         let v = &victims[vi];
         let vreq = &reqs[&v.model];
         let src = v.node;
         let src_name = infos[src].name.clone();
         let dest_name = infos[dest].name.clone();
-        let model_start_seq = models[v.model]["spec"]["startSeq"].as_u64().unwrap_or(1);
         let entry = &mut models[v.model]["status"]["replicas"][v.pos];
-        if v.ha {
-            any_ha_victim = true;
-            let cur_pod = entry["ranks"][0]["pod"].as_str();
-            let succ_pod =
-                crate::model_pod::alternate_pod_name(&vreq.model, v.index as u32, 0, cur_pod);
-            let v_start_seq = entry["startSeq"].as_u64().unwrap_or(model_start_seq);
-            entry["next"] = json!({
-                "reason": "rebalancing",
-                "startSeq": v_start_seq,
-                "state": "pending",
-                "ranks": [{"rank": 0, "node": dest_name, "pod": succ_pod}],
-            });
-            // Keep the source node charged until the successor swaps in.
-            infos[dest].alloc += v.budget;
-            infos[dest].fresh += v.budget;
-            infos[dest].pods.insert(format!("{}/{}", vreq.ns, succ_pod));
-            add_host(hosts, v.model, dest, v.index);
-        } else {
-            let prev_id = entry["ranks"][0]["instanceId"].as_str().map(String::from);
-            let mut r = json!({"rank": 0, "node": dest_name});
-            if let Some(id) = prev_id {
-                r["instanceId"] = id.into();
-            }
-            let o = object(entry);
-            for k in [
-                "reason",
-                "message",
-                "endpoint",
-                "peerPort",
-                "retryAt",
-                "healthySince",
-            ] {
-                o.remove(k);
-            }
-            o.insert("attempts".into(), 0.into());
-            o.insert("state".into(), "pending".into());
-            o.insert("placedAt".into(), rfc3339(now).into());
-            o.insert("ranks".into(), json!([r]));
-
-            infos[src].alloc = infos[src].alloc.saturating_sub(v.budget);
-            infos[src].pods.remove(&v.pod_key);
-            remove_host(hosts, v.model, src, v.index);
-
-            infos[dest].alloc += v.budget;
-            infos[dest].fresh += v.budget;
-            infos[dest].pods.insert(vreq.pod_key(v.index, 0));
-            add_host(hosts, v.model, dest, v.index);
+        let prev_id = entry["ranks"][0]["instanceId"].as_str().map(String::from);
+        let mut r = json!({"rank": 0, "node": dest_name});
+        if let Some(id) = prev_id {
+            r["instanceId"] = id.into();
         }
+        let o = object(entry);
+        for k in [
+            "reason",
+            "message",
+            "endpoint",
+            "peerPort",
+            "retryAt",
+            "healthySince",
+        ] {
+            o.remove(k);
+        }
+        o.insert("attempts".into(), 0.into());
+        o.insert("state".into(), "pending".into());
+        o.insert("placedAt".into(), rfc3339(now).into());
+        o.insert("ranks".into(), json!([r]));
+
+        infos[src].alloc = infos[src].alloc.saturating_sub(v.budget);
+        infos[src].pods.remove(&v.pod_key);
+        remove_host(hosts, v.model, src, v.index);
+
+        infos[dest].alloc += v.budget;
+        infos[dest].fresh += v.budget;
+        infos[dest].pods.insert(vreq.pod_key(v.index, 0));
+        add_host(hosts, v.model, dest, v.index);
 
         notes.push(format!("{} ({src_name} -> {dest_name})", vreq.model));
     }
@@ -1331,13 +1243,11 @@ fn try_rebalance(
         });
     }
 
-    // If live free memory already suffices on every target node (e.g. blocked only by alloc/slot)
-    // and no victim is moving via HA, place the replica now; otherwise wait for evicted pods to
-    // exit (or swap) and release the source node.
-    if !any_ha_victim
-        && targets
-            .iter()
-            .all(|&i| fits(req, &infos[i], t.index, false))
+    // If live free memory already suffices on every target node (e.g. blocked only by alloc/slot),
+    // place the replica now; otherwise wait for evicted pods to exit and release live VRAM.
+    if targets
+        .iter()
+        .all(|&i| fits(req, &infos[i], t.index, false))
     {
         Some(RebalanceOutcome::Placed(targets))
     } else {
@@ -2506,77 +2416,96 @@ mod tests {
     }
 
     #[test]
-    fn ha_rebalancing_victim_gets_next_and_waiting_replica_places_after_swap() {
+    fn ha_replica_is_not_rebalanced_while_non_ha_still_is() {
         let cluster = cluster();
-        let mut a = node("a", 75, "10.0.0.1");
+        let sized = |n: &str, free: u64, total: u64, addr: &str| {
+            let mut x = node(n, free, addr);
+            x["status"]["inventory"]["deviceMemoryBytes"] = json!(total * GIB);
+            x
+        };
+        let running = |n: &str, gib: u64, on: &str, ha: bool| {
+            let mut m = model(n, gib, 1);
+            m["spec"]["rollout"] = json!({"highAvailability": ha});
+            m["status"]["replicas"] = json!([{
+                "index": 0, "startSeq": 1, "state": "running", "placedAt": rfc3339(NOW - 300),
+                "ranks": [{"rank": 0, "node": on, "pod": format!("{n}-0-0"), "instanceId": format!("{n}0")}]
+            }]);
+            m
+        };
+
+        // Pass 1: small (HA) is skipped by collect_victims; big stays no_fit.
+        let mut nodes = vec![
+            sized("a", 75, 100, "10.0.0.1"),
+            sized("b", 45, 50, "10.0.0.2"),
+        ];
+        let mut models = vec![running("small", 20, "a", true), model("big", 80, 1)];
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("a"));
+        assert!(models[0]["status"]["replicas"][0].get("next").is_none());
+        assert_eq!(models[1]["status"]["replicas"][0]["reason"], "no_fit");
+
+        // Pass 2: turning HA off lets rebalancing evict small a -> b, then big lands on a.
+        models[0]["spec"]["rollout"]["highAvailability"] = json!(false);
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW + 10);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("b"));
+        assert_eq!(models[1]["status"]["replicas"][0]["reason"], "rebalancing");
+        nodes[0]["status"]["live"]["deviceFreeBytes"] = json!(95 * GIB);
+        nodes[1]["status"]["live"]["deviceFreeBytes"] = json!(25 * GIB);
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW + 20);
+        assert_eq!(node_of(&models[1], 0, 0).as_deref(), Some("a"));
+
+        // With both an HA replica (20 GiB on a) and a non-HA replica (30 GiB on b),
+        // rebalancing skips the smaller HA replica and evicts the non-HA one instead.
+        let mut nodes = vec![
+            sized("a", 75, 100, "10.0.0.1"),
+            sized("b", 65, 100, "10.0.0.2"),
+        ];
+        let mut models = vec![
+            running("small", 20, "a", true),
+            running("small2", 30, "b", false),
+            model("big", 80, 1),
+        ];
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("a"));
+        assert_eq!(node_of(&models[1], 0, 0).as_deref(), Some("a"));
+        assert_eq!(models[2]["status"]["replicas"][0]["reason"], "rebalancing");
+    }
+
+    #[test]
+    fn ha_frozen_model_is_untouched_and_still_charges_memory() {
+        let cluster = cluster();
+        let mut a = node("a", 100, "10.0.0.1");
         a["status"]["inventory"]["deviceMemoryBytes"] = json!(100 * GIB);
-        let mut b = node("b", 65, "10.0.0.2");
+        a["spec"]["schedulable"] = json!(false);
+        let mut b = node("b", 100, "10.0.0.2");
         b["status"]["inventory"]["deviceMemoryBytes"] = json!(100 * GIB);
         let mut nodes = vec![a, b];
 
-        let mut small = model("small", 20, 1);
-        small["spec"]["rollout"] = json!({"highAvailability": true});
-        small["status"]["replicas"] = json!([{
+        let mut frozen = model("frozen", 40, 1);
+        frozen["spec"]["rollout"] = json!({"highAvailability": true});
+        frozen["haFrozen"] = json!(true);
+        let frozen_status = json!({"replicas": [{
             "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
             "placedAt": rfc3339(NOW - 300),
-            "ranks": [{"rank": 0, "node": "a", "pod": "small-0-0", "instanceId": "small0000001"}]
-        }]);
-        let mut small2 = model("small2", 30, 1);
-        small2["status"]["replicas"] = json!([{
-            "index": 0, "startSeq": 1, "state": "running", "placedAt": rfc3339(NOW - 300),
-            "ranks": [{"rank": 0, "node": "b", "pod": "small2-0-0", "instanceId": "small0000002"}]
-        }]);
-        let big = model("big", 80, 1);
-        let mut models = vec![small, small2, big];
+            "ranks": [{"rank": 0, "node": "a", "pod": "frozen-0-0", "instanceId": "f0"}]
+        }]});
+        frozen["status"] = frozen_status.clone();
+        let mut models = vec![frozen, model("other", 70, 1)];
 
-        // Pass 1: small gets next on b (ranks stays on a!), both a and b are charged, big waits.
+        // Cordoned node a leaves frozen untouched while charging its 40 GiB and placing other on b.
         place(&cluster, &mut nodes, &mut models, &[], &[], NOW);
-        let sr = &models[0]["status"]["replicas"][0];
-        assert_eq!(sr["state"], "running");
-        assert_eq!(sr["ranks"][0]["node"], "a");
-        assert_eq!(sr["next"]["reason"], "rebalancing");
-        assert_eq!(sr["next"]["ranks"][0]["node"], "b");
-        assert_eq!(sr["next"]["ranks"][0]["pod"], "small-0-0-b");
-        assert_eq!(nodes[0]["status"]["allocatedBytes"], 20 * GIB);
-        assert_eq!(nodes[1]["status"]["allocatedBytes"], 50 * GIB);
-        assert_eq!(models[2]["status"]["replicas"][0]["reason"], "rebalancing");
-        assert_eq!(node_of(&models[2], 0, 0), None);
-
-        // Pass 2: while small still has next.reason == rebalancing, big keeps Waiting without
-        // planning another move (small2 stays untouched on b).
-        place(&cluster, &mut nodes, &mut models, &[], &[], NOW + 5);
+        assert_eq!(models[0]["status"], frozen_status);
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 40 * GIB);
         assert_eq!(node_of(&models[1], 0, 0).as_deref(), Some("b"));
-        assert!(models[1]["status"]["replicas"][0].get("next").is_none());
-        assert_eq!(models[2]["status"]["replicas"][0]["reason"], "rebalancing");
-        assert_eq!(node_of(&models[2], 0, 0), None);
 
-        // Pass 3: small swapped to b (clearing next), but its old pod small-0-0 is still retiring
-        // on a and live free memory on a/b has not updated yet. Big must keep waiting without
-        // evicting small2 from b to a.
-        models[0]["status"]["replicas"][0] = json!({
-            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.2:8080",
-            "placedAt": rfc3339(NOW + 20),
-            "ranks": [{"rank": 0, "node": "b", "pod": "small-0-0-b", "instanceId": "small0000001"}],
-            "retiring": {"node": "a", "pod": "small-0-0"}
-        });
-        place(&cluster, &mut nodes, &mut models, &[], &[], NOW + 22);
-        assert_eq!(node_of(&models[1], 0, 0).as_deref(), Some("b"));
-        assert!(models[1]["status"]["replicas"][0].get("next").is_none());
-        assert_eq!(models[2]["status"]["replicas"][0]["reason"], "rebalancing");
-        assert_eq!(node_of(&models[2], 0, 0), None);
-        assert_eq!(nodes[0]["status"]["allocatedBytes"], 20 * GIB);
-
-        // Pass 4: small-0-0 exits and node telemetry updates -> retiring clears and big fits on a!
-        models[0]["status"]["replicas"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("retiring");
-        nodes[0]["status"]["live"]["deviceFreeBytes"] = json!(95 * GIB);
-        nodes[1]["status"]["live"]["deviceFreeBytes"] = json!(45 * GIB);
-        place(&cluster, &mut nodes, &mut models, &[], &[], NOW + 25);
-        assert_eq!(node_of(&models[2], 0, 0).as_deref(), Some("a"));
-        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("b"));
-        assert_eq!(nodes[0]["status"]["allocatedBytes"], 80 * GIB);
+        // Uncordoned a still counts frozen's 40 GiB (so 70 GiB does not fit) and never rebalances it.
+        nodes[0]["spec"]["schedulable"] = json!(true);
+        nodes[1]["status"]["live"]["deviceFreeBytes"] = json!(30 * GIB);
+        models.push(model("other2", 70, 1));
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW + 10);
+        assert_eq!(models[0]["status"], frozen_status);
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 40 * GIB);
+        assert_eq!(models[2]["status"]["replicas"][0]["reason"], "no_fit");
     }
 
     #[test]
