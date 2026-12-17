@@ -262,6 +262,92 @@ spec:
                 format: uint64
                 minimum: 0.0
                 type: integer
+              variants:
+                description: Ordered hardware variants for floating deployments. Empty uses the top-level fields.
+                items:
+                  properties:
+                    knobs:
+                      default:
+                        defaultReasoningEffort: null
+                        kvCacheTokens: null
+                        maxModelLen: null
+                        slots: null
+                      properties:
+                        defaultReasoningEffort:
+                          description: Passed as `tesserax --default-reasoning-effort`; tesserax checks it against the chat template.
+                          nullable: true
+                          type: string
+                        kvCacheTokens:
+                          format: uint64
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        maxModelLen:
+                          format: uint64
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        slots:
+                          format: uint64
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                      type: object
+                    match:
+                      description: Hardware match for one variant (same keys as the `kindlingai.dev/match` annotation).
+                      nullable: true
+                      properties:
+                        arch_match:
+                          nullable: true
+                          type: string
+                        backend:
+                          nullable: true
+                          type: string
+                        device_match:
+                          nullable: true
+                          type: string
+                        max_memory_bytes:
+                          format: uint64
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        min_host_memory_bytes:
+                          format: uint64
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        min_memory_bytes:
+                          format: uint64
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                    memoryBytes:
+                      format: uint64
+                      minimum: 0.0
+                      type: integer
+                    minTesserax:
+                      nullable: true
+                      type: string
+                    name:
+                      type: string
+                    profile:
+                      nullable: true
+                      type: string
+                    recipe:
+                      properties:
+                        toml:
+                          type: string
+                      required:
+                      - toml
+                      type: object
+                  required:
+                  - memoryBytes
+                  - name
+                  - recipe
+                  type: object
+                type: array
               workload:
                 default: llm
                 description: |-
@@ -434,6 +520,10 @@ spec:
                           description: Current state of the successor (`pending`, `fetching`, `loading`, `running`).
                           nullable: true
                           type: string
+                        variant:
+                          description: Variant name chosen for the successor when `spec.variants` is set.
+                          nullable: true
+                          type: string
                       type: object
                       x-kubernetes-preserve-unknown-fields: true
                     peerPort:
@@ -522,6 +612,10 @@ spec:
                       minimum: 0.0
                       type: integer
                     state:
+                      nullable: true
+                      type: string
+                    variant:
+                      description: Variant name chosen for this replica when `spec.variants` is set.
                       nullable: true
                       type: string
                   type: object

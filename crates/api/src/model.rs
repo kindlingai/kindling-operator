@@ -73,6 +73,43 @@ pub struct ModelSpec {
     pub extra_args: Vec<String>,
     #[serde(default)]
     pub env: Vec<EnvVar>,
+    /// Ordered hardware variants for floating deployments. Empty uses the top-level fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<ModelVariant>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelVariant {
+    pub name: String,
+    pub recipe: Recipe,
+    pub memory_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub knobs: Knobs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#match: Option<VariantMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_tesserax: Option<String>,
+}
+
+/// Hardware match for one variant (same keys as the `kindlingai.dev/match` annotation).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
+pub struct VariantMatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_match: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch_match: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_host_memory_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -253,6 +290,9 @@ pub struct ReplicaStatus {
     /// RFC 3339.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed_at: Option<String>,
+    /// Variant name chosen for this replica when `spec.variants` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
     #[serde(default)]
     pub ranks: Vec<RankStatus>,
     /// In-flight HA replacement for this replica. Present only while a successor is starting.
@@ -277,6 +317,9 @@ pub struct ReplicaNextStatus {
     /// Human-readable status or reason the successor could not be placed yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Variant name chosen for the successor when `spec.variants` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
     /// Placed rank of the successor; empty until placed.
     #[serde(default)]
     pub ranks: Vec<RankStatus>,
@@ -366,5 +409,37 @@ mod tests {
                 "{bad:?} should fail"
             );
         }
+    }
+
+    #[test]
+    fn variants_default_empty_and_round_trip() {
+        let plain: ModelSpec = serde_json::from_str(r#"{"recipe":{"toml":"x"}}"#).unwrap();
+        assert!(plain.variants.is_empty());
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("variants")
+                .is_none()
+        );
+
+        let m: ModelSpec = serde_json::from_str(
+            r#"{"recipe":{"toml":"x"},"variants":[
+                {"name":"clef-spark","recipe":{"toml":"a"},"memoryBytes":1000,
+                 "profile":"fast","knobs":{"slots":4},
+                 "match":{"backend":"cuda","device_match":"GB10"},"minTesserax":"0.8.0"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.variants.len(), 1);
+        let v = serde_json::to_value(&m).unwrap();
+        assert_eq!(v["variants"][0]["name"], "clef-spark");
+        assert_eq!(v["variants"][0]["memoryBytes"], 1000);
+        assert_eq!(v["variants"][0]["match"]["device_match"], "GB10");
+        assert_eq!(v["variants"][0]["minTesserax"], "0.8.0");
+
+        let st: ReplicaStatus =
+            serde_json::from_str(r#"{"index":0,"variant":"clef-spark"}"#).unwrap();
+        assert_eq!(st.variant.as_deref(), Some("clef-spark"));
+        assert_eq!(serde_json::to_value(&st).unwrap()["variant"], "clef-spark");
     }
 }
