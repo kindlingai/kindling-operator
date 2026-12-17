@@ -19,7 +19,7 @@ jobs:
   rust:
     needs: plan
     if: needs.plan.outputs.scope == 'full'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,7 +46,7 @@ jobs:
     if: >-
       github.event_name != 'push' ||
       !startsWith(github.event.head_commit.message, 'chore(main): release ')
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       images: ${{ steps.plan.outputs.images }}
@@ -87,7 +87,7 @@ jobs:
   chart:
     needs: plan
     if: needs.plan.outputs.scope != 'light'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -126,7 +126,7 @@ jobs:
     needs: plan
     # Branch protection requires each expanded name. A job-level skip loses the matrix.
     if: github.event_name == 'pull_request' || needs.plan.outputs.scope == 'full'
-    runs-on: ${{ needs.plan.outputs.scope != 'full' && 'ubuntu-latest' || matrix.arch == 'arm64' && 'blacksmith-4vcpu-ubuntu-2404-arm' || 'blacksmith-4vcpu-ubuntu-2404' }}
+    runs-on: ${{ needs.plan.outputs.scope == 'full' && matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -160,7 +160,7 @@ jobs:
   e2e:
     needs: plan
     if: needs.plan.outputs.scope != 'light'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
