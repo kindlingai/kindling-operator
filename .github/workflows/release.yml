@@ -23,7 +23,7 @@ env:
 jobs:
   release-please:
     if: github.ref_type == 'branch'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:
       group: release-please
@@ -47,7 +47,7 @@ jobs:
   setup:
     name: Setup
     if: github.ref_type == 'tag'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -77,7 +77,7 @@ jobs:
   build:
     name: Build / ${{ matrix.image.name }} / ${{ matrix.arch }}
     needs: setup
-    runs-on: ${{ matrix.arch == 'arm64' && 'blacksmith-4vcpu-ubuntu-2404-arm' || 'blacksmith-4vcpu-ubuntu-2404' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -124,7 +124,7 @@ jobs:
   merge:
     name: Merge / ${{ matrix.image.name }}
     needs: [setup, build]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -171,7 +171,7 @@ jobs:
   chart:
     name: Chart
     needs: [setup, merge]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -212,7 +212,7 @@ jobs:
   publish:
     name: Publish canary release
     needs: [setup, merge, chart]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:
       group: kindling-operator-delivery
