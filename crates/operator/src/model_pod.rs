@@ -31,6 +31,16 @@ pub fn pod_name(model: &str, replica: u32, rank: u32) -> String {
     format!("{model}-{replica}-{rank}")
 }
 
+/// Alternate pod name for an HA successor: `<model>-<replica>-<rank>` or that plus `-b`,
+/// whichever the current pod does not have.
+pub fn alternate_pod_name(model: &str, replica: u32, rank: u32, current: Option<&str>) -> String {
+    let base = pod_name(model, replica, rank);
+    match current {
+        Some(c) if c != base => base,
+        _ => format!("{base}-b"),
+    }
+}
+
 pub fn recipe_name(model: &str) -> String {
     format!("{model}-recipe")
 }
@@ -181,6 +191,12 @@ fn args(i: &PodIn, port: u16, multi: bool, key_args: &[&str]) -> Vec<String> {
 }
 
 pub fn pod(i: &PodIn) -> Value {
+    pod_named(i, None)
+}
+
+/// Renders a rank pod, hashing with the standard name first so an alternate `-b` pod name is not
+/// seen as stale against the standard-name desired pod.
+pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
     let model = name(i.model);
     let multi = i.ranks > 1;
     let head = i.rank == 0;
@@ -405,6 +421,9 @@ pub fn pod(i: &PodIn) -> Value {
     // Pods are immutable: the hash tells the lifecycle when the desired pod no longer matches.
     let h = hash(&pod);
     pod["metadata"]["annotations"][ANN_HASH] = json!(h);
+    if let Some(real_name) = name_override {
+        pod["metadata"]["name"] = json!(real_name);
+    }
     // Scrape authentication is selected by mutable metadata, not a pod restart.
     if i.model["metadata"]["labels"][LABEL_OWNER] == OWNER_PORTAL {
         pod["metadata"]["labels"][LABEL_OWNER] = json!(OWNER_PORTAL);
@@ -853,6 +872,51 @@ mod tests {
         assert_eq!(
             service(&scaled_embed, "ns")["spec"]["sessionAffinity"],
             "None"
+        );
+    }
+
+    #[test]
+    fn spec_hash_is_pinned_and_ignores_alternate_name_and_rollout() {
+        const PINNED: &str = "697d88c805105c0df67a01704952b6bf7166d049d372109fa1d5c20876793315";
+        let model = json!({"metadata": {"name": "qwen"}, "spec": {
+            "recipe": {"toml": "x"}, "memoryBytes": 1000, "servedModelName": "q",
+            "knobs": {"slots": 4}, "placement": {"mode": "Auto"}}});
+        let (cl, cluster, n) = (
+            class(json!({"access": "Resource", "resourceName": "nvidia.com/gpu"})),
+            cluster(),
+            node("spark-4", true),
+        );
+        let p = pod(&input(&model, &cluster, &cl, &n, 0, 1));
+        assert_eq!(p["metadata"]["name"], "qwen-0-0");
+        assert_eq!(p["metadata"]["annotations"][ANN_HASH], PINNED);
+
+        // Alternate name toggles cleanly and hashes identically to the standard name.
+        assert_eq!(alternate_pod_name("qwen", 0, 0, None), "qwen-0-0-b");
+        assert_eq!(
+            alternate_pod_name("qwen", 0, 0, Some("qwen-0-0")),
+            "qwen-0-0-b"
+        );
+        assert_eq!(
+            alternate_pod_name("qwen", 0, 0, Some("qwen-0-0-b")),
+            "qwen-0-0"
+        );
+        let alt = pod_named(&input(&model, &cluster, &cl, &n, 0, 1), Some("qwen-0-0-b"));
+        assert_eq!(alt["metadata"]["name"], "qwen-0-0-b");
+        assert_eq!(alt["metadata"]["annotations"][ANN_HASH], PINNED);
+
+        // Toggling rollout.highAvailability on cluster or model never changes the pod hash.
+        let mut m_ha = model.clone();
+        m_ha["spec"]["rollout"] = json!({"highAvailability": true});
+        let mut c_ha = cluster.clone();
+        c_ha["spec"]["rollout"] = json!({"highAvailability": true});
+        assert_eq!(
+            pod(&input(&m_ha, &c_ha, &cl, &n, 0, 1))["metadata"]["annotations"][ANN_HASH],
+            PINNED
+        );
+        m_ha["spec"]["rollout"]["highAvailability"] = json!(false);
+        assert_eq!(
+            pod(&input(&m_ha, &c_ha, &cl, &n, 0, 1))["metadata"]["annotations"][ANN_HASH],
+            PINNED
         );
     }
 }

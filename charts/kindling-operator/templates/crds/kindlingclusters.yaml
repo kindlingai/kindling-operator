@@ -1186,6 +1186,18 @@ spec:
                 required:
                 - tokenSecretRef
                 type: object
+              rollout:
+                description: Cluster-wide rollout defaults for replacing running model replicas.
+                nullable: true
+                properties:
+                  highAvailability:
+                    description: |-
+                      Start a replacement pod and wait until it serves before removing the old pod.
+                      On `KindlingCluster`, absent means `false` (unless set in the portal).
+                      On `KindlingModel`, absent inherits the cluster default.
+                    nullable: true
+                    type: boolean
+                type: object
               storage:
                 default:
                   modelData: null

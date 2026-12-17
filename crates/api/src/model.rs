@@ -3,7 +3,7 @@ use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{Condition, Progress, SecretKeyRef};
+use crate::{Condition, Progress, RolloutSpec, SecretKeyRef};
 
 /// A Tessera model served from a recipe, one pod per (replica, rank).
 #[derive(CustomResource, Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -66,6 +66,9 @@ pub struct ModelSpec {
     /// Raise to restart every replica.
     #[serde(default = "one64")]
     pub start_seq: u64,
+    /// Rollout overrides for this model. Absent inherits the cluster default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<RolloutSpec>,
     #[serde(default)]
     pub extra_args: Vec<String>,
     #[serde(default)]
@@ -250,6 +253,31 @@ pub struct ReplicaStatus {
     /// RFC 3339.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed_at: Option<String>,
+    #[serde(default)]
+    pub ranks: Vec<RankStatus>,
+    /// In-flight HA replacement for this replica. Present only while a successor is starting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<ReplicaNextStatus>,
+}
+
+/// In-flight HA successor of one serving replica.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
+pub struct ReplicaNextStatus {
+    /// Why this replacement was started (`update`, `restart`, or `move`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// `startSeq` the successor runs.
+    #[serde(default)]
+    pub start_seq: u64,
+    /// Current state of the successor (`pending`, `fetching`, `loading`, `running`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Human-readable status or reason the successor could not be placed yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Placed rank of the successor; empty until placed.
     #[serde(default)]
     pub ranks: Vec<RankStatus>,
 }

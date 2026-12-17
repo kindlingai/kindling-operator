@@ -29,6 +29,9 @@ imagePullSecrets:
 {{- if and (hasKey $spec "maintenance") (kindIs "invalid" $spec.maintenance) -}}
 {{- $spec = omit $spec "maintenance" -}}
 {{- end -}}
+{{- if and (hasKey $spec "rollout") (kindIs "invalid" $spec.rollout) -}}
+{{- $spec = omit $spec "rollout" -}}
+{{- end -}}
 {{- with $spec.modelStore.seed }}
 {{- if .nfs }}
 {{- $store := deepCopy $spec.modelStore }}

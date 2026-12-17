@@ -180,6 +180,8 @@ async fn reconcile(
     // earlier in the same pass; resolve channels after the sync if that ever matters.
     window = maintenance::resolve(&cluster["spec"], portal.desired(), chrono::Utc::now());
     window.apply_to_spec(&mut cluster["spec"]);
+    let ha = maintenance::resolve_ha(&cluster["spec"], portal.desired());
+    ha.apply_to_spec(&mut cluster["spec"]);
     let spec = &cluster["spec"];
     models.retain(|m| m["metadata"]["deletionTimestamp"].is_null());
     let desired = portal.desired();
@@ -207,6 +209,10 @@ async fn reconcile(
     let valid = models.partition_point(|m| {
         models::validate(m, cluster, &nodes, desired).is_ok() && m["catalogConflict"] != true
     });
+    mark_ha_eligibility(cluster, &mut models[..valid], async |m| {
+        storage::ha_storage_ok(ctx, cluster, m).await
+    })
+    .await?;
     let slots = if models[..valid]
         .iter()
         .any(|m| m["spec"]["placement"]["mode"] == "Auto")
@@ -262,6 +268,26 @@ async fn reconcile(
         }),
     )
     .await
+}
+
+async fn mark_ha_eligibility(
+    cluster: &Value,
+    models: &mut [Value],
+    mut storage_ok: impl AsyncFnMut(&Value) -> Result<bool>,
+) -> Result<()> {
+    for m in models {
+        let check = maintenance::effective_ha(cluster, m)
+            && m["spec"]["placement"]["mode"] == "Auto"
+            && m["spec"]["ranks"].as_u64().unwrap_or(1) == 1
+            && m["spec"]["replicas"].as_u64().unwrap_or(1) > 0;
+        if !check {
+            m["haEligible"] = json!(false);
+            continue;
+        }
+        // An unreadable claim is unknown, never "not eligible": end the pass and retry.
+        m["haEligible"] = json!(storage_ok(m).await?);
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -326,5 +352,47 @@ async fn main() -> Result<()> {
             warn!("reconcile: {e:#}");
         }
         tokio::select! {_=rx.recv()=>tokio::time::sleep(Duration::from_secs(1)).await,_=tokio::time::sleep(Duration::from_secs(5))=>()}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mark_ha_eligibility_short_circuits_and_fails_the_pass_on_a_lookup_error() {
+        let mk = |n: &str, mode: &str, rep: u64, ranks: u64, ha: Value| {
+            json!({"metadata": {"name": n}, "spec": {
+                "replicas": rep, "ranks": ranks,
+                "placement": {"mode": mode}, "rollout": {"highAvailability": ha}
+            }})
+        };
+        let cluster = json!({"spec": {"rollout": {"highAvailability": true}}});
+        let mut models = vec![
+            mk("zero", "Auto", 0, 1, Value::Null),
+            mk("ha-off", "Auto", 1, 1, json!(false)),
+            mk("manual", "Manual", 1, 1, Value::Null),
+            mk("multi", "Auto", 1, 2, Value::Null),
+            mk("good-pvc", "Auto", 1, 1, Value::Null),
+            mk("bad-pvc", "Auto", 1, 1, Value::Null),
+        ];
+        let mut looked_up = vec![];
+        let result = mark_ha_eligibility(&cluster, &mut models, async |m| {
+            looked_up.push(name(m).to_string());
+            if name(m) == "bad-pvc" {
+                Err(anyhow::anyhow!("apiserver timeout"))
+            } else {
+                Ok(true)
+            }
+        })
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(looked_up, ["good-pvc", "bad-pvc"]);
+        for m in &models[..4] {
+            assert_eq!(m["haEligible"], json!(false), "{}", name(m));
+        }
+        assert_eq!(models[4]["haEligible"], json!(true));
+        assert!(models[5].get("haEligible").is_none());
     }
 }

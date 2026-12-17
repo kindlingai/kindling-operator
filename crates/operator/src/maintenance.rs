@@ -481,6 +481,101 @@ pub fn held_message(spec: &Value) -> String {
     }
 }
 
+/// Effective cluster-wide HA rollout default for one reconcile pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HaDefault {
+    pub source: MaintenanceSource,
+    pub default: bool,
+}
+
+impl HaDefault {
+    pub fn apply_to_spec(&self, spec: &mut Value) {
+        spec["_ha"] = json!({"default": self.default});
+    }
+
+    /// `rollout_control.ha` in the portal sync request.
+    pub fn portal_report(&self) -> Value {
+        let source = match self.source {
+            MaintenanceSource::Cluster => "cluster",
+            MaintenanceSource::Portal => "portal",
+            MaintenanceSource::None => "none",
+        };
+        json!({"source": source, "default": self.default})
+    }
+}
+
+/// Resolves the effective cluster HA default: `KindlingCluster.spec.rollout.highAvailability`,
+/// else `desired.rollout.ha` from the portal, else `false`.
+pub fn resolve_ha(spec: &Value, desired: &Value) -> HaDefault {
+    if let Some(b) = spec
+        .pointer("/rollout/highAvailability")
+        .and_then(Value::as_bool)
+    {
+        return HaDefault {
+            source: MaintenanceSource::Cluster,
+            default: b,
+        };
+    }
+    if !spec["portal"].is_null()
+        && let Some(b) = desired.pointer("/rollout/ha").and_then(Value::as_bool)
+    {
+        return HaDefault {
+            source: MaintenanceSource::Portal,
+            default: b,
+        };
+    }
+    HaDefault {
+        source: MaintenanceSource::None,
+        default: false,
+    }
+}
+
+/// Validation error for `desired.rollout.ha`, if present and not a boolean.
+pub fn ha_portal_error(desired: &Value) -> Option<String> {
+    let rollout = desired.get("rollout")?.as_object()?;
+    let ha = rollout.get("ha")?;
+    if ha.is_null() || ha.is_boolean() {
+        None
+    } else {
+        Some("rollout.ha: must be a boolean".into())
+    }
+}
+
+/// Effective HA toggle for a model: its own `spec.rollout.highAvailability`,
+/// else `KindlingCluster.spec.rollout.highAvailability`, else the stashed portal default
+/// (`spec._ha.default`), else `false`.
+pub fn effective_ha(cluster: &Value, model: &Value) -> bool {
+    model
+        .pointer("/spec/rollout/highAvailability")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            cluster
+                .pointer("/spec/rollout/highAvailability")
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| {
+            cluster
+                .pointer("/spec/_ha/default")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false)
+}
+
+/// Whether `model` is eligible for HA rollouts: Auto placement, single rank, effective HA on,
+/// and no non-RWX model-data claim. Reads the per-pass stashed `model["haEligible"]` when
+/// present so `placement` and `models` agree.
+pub fn ha_eligible(cluster: &Value, model: &Value) -> bool {
+    if model["spec"]["placement"]["mode"].as_str() != Some("Auto")
+        || model["spec"]["ranks"].as_u64().unwrap_or(1) != 1
+    {
+        return false;
+    }
+    if let Some(b) = model["haEligible"].as_bool() {
+        return b;
+    }
+    effective_ha(cluster, model)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

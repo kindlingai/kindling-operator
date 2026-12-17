@@ -52,6 +52,13 @@
             }
           }
         },
+        "rollout": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "highAvailability": {"type": ["boolean", "null"]}
+          }
+        },
         "portal": {
           "type": ["object", "null"],
           "required": ["tokenSecretRef"],

@@ -167,6 +167,21 @@ cluster:
 - Explicit user actions and recovery are never held: new deployments, scaling, `startSeq` restarts (including portal edits and Restart), failover, crash restarts, cordon and class moves, and rebalancing apply at once. Chart upgrades still roll the operator, gateway, node agents, and loaders through Kubernetes while model pods wait for the window.
 - When connected to the portal, a cluster-level `cluster.maintenance` takes precedence over the portal schedule and is shown read-only in the portal. Without `cluster.maintenance`, the operator applies the schedule from the portal.
 
+### High-availability rollouts
+
+To replace running single-node `Auto` replicas without dropping traffic, enable `cluster.rollout.highAvailability`:
+
+```yaml
+cluster:
+  rollout:
+    highAvailability: true
+```
+
+- When enabled, updates, `startSeq` restarts, and cordoned or wrong-class node moves on a Ready node start a replacement pod first, wait until it serves, swap traffic to it, and retire the old pod on the following pass. Rebalancing never evicts an HA-eligible replica.
+- Applies to `placement.mode: Auto` single-rank (`ranks: 1`) replicas that mount no model-data claim or a `ReadWriteMany` claim. Multi-node (`ranks > 1`) and `Manual` models continue restarting in place.
+- Starting a second copy needs spare memory (and a spare GPU slot in `Resource` mode) on the current node or another eligible node. When no node fits, the change waits while the old pod keeps serving; free capacity or turn HA off for that deployment to restart in place.
+- Precedence is `KindlingModel.spec.rollout.highAvailability`, then `cluster.rollout.highAvailability`, then the portal cluster default, then `false`. Toggling HA never restarts running pods.
+
 ## Uninstall
 
 ```sh
