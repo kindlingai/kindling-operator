@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.28](https://github.com/kindlingai/kindling-operator/compare/v0.3.27...v0.3.28) (2026-12-17)
+
+
+### Features
+
+* **operator:** add high-availability rollouts ([#81](https://github.com/kindlingai/kindling-operator/issues/81)) ([e051215](https://github.com/kindlingai/kindling-operator/commit/e05121535f72acb95677239b8aabb4ce675c44c0))
+* **operator:** add maintenance windows for update-driven restarts ([#79](https://github.com/kindlingai/kindling-operator/issues/79)) ([3633145](https://github.com/kindlingai/kindling-operator/commit/363314599da3fde6b7b58abd2b538e96f82f63a8))
+* **operator:** float models across hardware variants ([#82](https://github.com/kindlingai/kindling-operator/issues/82)) ([57615b2](https://github.com/kindlingai/kindling-operator/commit/57615b20faef8e4bca7812d5161b02baa4398e25))
+
 ## [0.3.27](https://github.com/kindlingai/kindling-operator/compare/v0.3.26...v0.3.27) (2026-12-16)
 
 
