@@ -230,6 +230,67 @@ fn live(model: &Value, cluster: &Value, recipe: &ValidatedRecipe) -> Result<(), 
     Ok(())
 }
 
+fn validate_variants(model: &Value, workload: &str, ranks: u64) -> Result<(), Reject> {
+    let variants = array(&model["spec"]["variants"]);
+    if variants.is_empty() {
+        return Ok(());
+    }
+    if ranks > 1 {
+        return Err(invalid("variants require ranks == 1"));
+    }
+    if workload == "live" {
+        return Err(invalid("variants are not supported for workload live"));
+    }
+    let mut seen = BTreeSet::new();
+    for (idx, v) in variants.iter().enumerate() {
+        let Some(vname) = s(v, "/name") else {
+            return Err(invalid(format!("variants[{idx}] has no name")));
+        };
+        if !safe_token(vname, 128) {
+            return Err(invalid(format!(
+                "variants[{idx}].name `{vname}` must match `^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$`"
+            )));
+        }
+        if !seen.insert(vname) {
+            return Err(invalid(format!("variant `{vname}` is listed twice")));
+        }
+        let v_toml = s(v, "/recipe/toml").unwrap_or_default();
+        let v_recipe = validate_recipe(v_toml).map_err(|e| invalid(e.message))?;
+        validate_knobs(&InstanceKnobs {
+            max_model_len: n(v, "/knobs/maxModelLen"),
+            slots: n(v, "/knobs/slots"),
+            kv_cache_tokens: n(v, "/knobs/kvCacheTokens"),
+            served_model_name: s(model, "/spec/servedModelName").map(String::from),
+            default_reasoning_effort: s(v, "/knobs/defaultReasoningEffort").map(String::from),
+        })
+        .map_err(|e| invalid(e.message))?;
+        let v_profile = s(v, "/profile");
+        if let Some(p) = v_profile {
+            if !safe_token(p, 64) {
+                return Err(invalid(
+                    "`profile` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`",
+                ));
+            }
+            let defined = v_toml
+                .parse::<toml::Table>()
+                .ok()
+                .is_some_and(|t| t.get("profile").and_then(|x| x.get(p)).is_some());
+            if !defined {
+                return Err(invalid(format!(
+                    "variant `{vname}` recipe has no profile `{p}`"
+                )));
+            }
+        }
+        v_recipe
+            .check_workload(workload, v_profile, false)
+            .map_err(|e| invalid(e.message))?;
+        if n(v, "/memoryBytes").unwrap_or(0) == 0 {
+            return Err(invalid(format!("variant `{vname}` needs memoryBytes > 0")));
+        }
+    }
+    Ok(())
+}
+
 fn check(
     model: &Value,
     cluster: &Value,
@@ -260,20 +321,22 @@ fn check(
             return Err(invalid(format!("recipe has no profile `{p}`")));
         }
     }
-    if let Some(msg) = catalog::dependency_error(model) {
-        return Err(("missing_speech_codec", msg));
-    }
     if let Some(w) = s(model, "/spec/workload")
         && !kindling_api::Workload::is_valid(w)
     {
         return Err(invalid(format!("invalid workload `{w}`")));
     }
+    let workload = s(model, "/spec/workload").unwrap_or("llm");
     let (replicas, ranks) = (
         spec_u32(model, "replicas", 1) as usize,
         spec_u32(model, "ranks", 1) as u64,
     );
     if !(1..=MAX_RANKS).contains(&ranks) {
         return Err(invalid(format!("ranks must be 1..={MAX_RANKS}")));
+    }
+    validate_variants(model, workload, ranks)?;
+    if let Some(msg) = catalog::dependency_error(model) {
+        return Err(("missing_speech_codec", msg));
     }
     if ranks > 1 {
         if cluster
@@ -699,9 +762,10 @@ struct Run<'a> {
     cluster: &'a Value,
     nodes: &'a [Value],
     model: &'a Value,
-    recipe_hash: String,
     /// Weights the loaders must list before a replica starts (see `Run::gaps`).
     pins: Vec<Pin>,
+    /// Per-variant weights pins keyed by variant name (used when a replica selects a variant).
+    variant_pins: HashMap<String, Vec<Pin>>,
     now: i64,
     rollout_busy: bool,
 }
@@ -774,20 +838,39 @@ fn held(mut v: Verdict, gaps: Vec<Value>) -> Verdict {
 }
 
 impl Run<'_> {
+    fn recipe_hash(&self, replica: Option<&Value>) -> String {
+        hash(mp::variant_of(self.model, replica).recipe_toml)
+    }
+
+    fn pins_for(&self, replica: Option<&Value>) -> &[Pin] {
+        if let Some(vname) = replica.and_then(|r| s(r, "/variant"))
+            && let Some(pins) = self.variant_pins.get(vname)
+        {
+            return pins;
+        }
+        &self.pins
+    }
+
     /// What stops a new replica on `assigned` from starting: for each node, the agent report that
     /// is missing, stale or says the loader is unreachable, or else every needed pin the loader
     /// catalog does not list yet. Each entry has `node`, `phase` (`agent`, `loader` or
     /// `catalog`), `reason`, `message` and, for a pin, `repo` and `revision`. Empty when all
     /// loaders listed the pins (the weights themselves are fetched lazily by ranges).
+    #[cfg(test)]
     fn gaps(&self, assigned: &[String]) -> Vec<Value> {
+        self.gaps_for(assigned, None)
+    }
+
+    fn gaps_for(&self, assigned: &[String], replica: Option<&Value>) -> Vec<Value> {
+        let pins = self.pins_for(replica);
         assigned
             .iter()
-            .flat_map(|node| self.node_gaps(node))
+            .flat_map(|node| self.node_gaps(node, pins))
             .collect()
     }
 
-    fn node_gaps(&self, node: &str) -> Vec<Value> {
-        if self.pins.is_empty() {
+    fn node_gaps(&self, node: &str, pins: &[Pin]) -> Vec<Value> {
+        if pins.is_empty() {
             return vec![];
         }
         let c = self
@@ -819,8 +902,7 @@ impl Run<'_> {
             );
         }
         let listed = array(&c["pins"]);
-        self.pins
-            .iter()
+        pins.iter()
             .filter(|p| !listed.iter().any(|h| h == p.hash.as_str()))
             .map(|p| {
                 let short = &p.revision[..p.revision.len().min(12)];
@@ -864,6 +946,8 @@ impl Run<'_> {
     fn input<'a>(
         &'a self,
         node: &'a Value,
+        replica_status: Option<&'a Value>,
+        recipe_hash: &'a str,
         replica: u32,
         rank: u32,
         ranks: u32,
@@ -874,10 +958,11 @@ impl Run<'_> {
         PodIn {
             ns: self.ns,
             model: self.model,
+            replica_status,
             cluster: self.cluster,
             class: class(&self.cluster["spec"], node),
             node,
-            recipe_hash: &self.recipe_hash,
+            recipe_hash,
             replica,
             rank,
             ranks,
@@ -1182,8 +1267,13 @@ fn replica(
             if let Some(next_node) = s(&r["next"]["ranks"][0], "/node").map(String::from) {
                 kill_all(out, &keep);
                 let next_seq = n(&r["next"], "/startSeq").unwrap_or(start_seq);
+                let next_variant = s(&r["next"], "/variant").map(String::from);
                 put(&mut r, "startSeq", json!(next_seq));
                 put(&mut r, "placedAt", json!(ts(now)));
+                match next_variant {
+                    Some(v) => put(&mut r, "variant", json!(v)),
+                    None => del(&mut r, &["variant"]),
+                }
                 del(
                     &mut r,
                     &["next", "reason", "message", "endpoint", "catalogWait"],
@@ -1417,7 +1507,8 @@ fn advance_next(
     // Cancel an in-flight rollout once the serving pod already satisfies the desired state or move reason.
     let cancel = match reason.as_str() {
         "update" | "restart" => run.node(&cur_node_name).is_some_and(|node| {
-            let mut want_in = run.input(node, i, 0, 1, 0, 0, "");
+            let rhash = run.recipe_hash(Some(r));
+            let mut want_in = run.input(node, Some(r), &rhash, i, 0, 1, 0, 0, "");
             want_in.start_seq = start_seq;
             let want = mp::pod(&want_in);
             ann(cur_pod, mp::ANN_HASH) == ann(&want, mp::ANN_HASH)
@@ -1429,6 +1520,7 @@ fn advance_next(
                 .unwrap_or_default();
             node["spec"]["schedulable"] != false
                 && s(run.model, "/spec/placement/nodeClass").is_none_or(|want| want == node_cls)
+                && crate::placement::replica_variant_ok(run.cluster, run.model, node, r)
         }),
         _ => false,
     };
@@ -1482,14 +1574,15 @@ fn advance_next(
         put(&mut r["next"], "ranks", json!([]));
         put(&mut r["next"], "state", json!("pending"));
         put(&mut r["next"], "message", json!(msg));
-        del(&mut r["next"], &["catalogWait"]);
+        del(&mut r["next"], &["catalogWait", "variant"]);
     };
 
     let Some(next_node) = run.node(&next_node_name) else {
         fail_successor(r, out, format!("node {next_node_name} is not joined"));
         return None;
     };
-    let mut succ_in = run.input(next_node, i, 0, 1, 0, 0, "");
+    let next_rhash = run.recipe_hash(Some(&r["next"]));
+    let mut succ_in = run.input(next_node, Some(&r["next"]), &next_rhash, i, 0, 1, 0, 0, "");
     succ_in.start_seq = next_seq;
     let want_succ = mp::pod_named(&succ_in, Some(&next_pod_name));
 
@@ -1520,9 +1613,14 @@ fn advance_next(
         let sv = head_verdict(np, obs);
         if sv.state == "running" {
             let mut swapped = r.clone();
+            let next_variant = s(&r["next"], "/variant").map(String::from);
             put(&mut swapped, "startSeq", json!(next_seq));
             put(&mut swapped, "placedAt", json!(ts(run.now)));
             put(&mut swapped, "state", json!("running"));
+            match next_variant {
+                Some(v) => put(&mut swapped, "variant", json!(v)),
+                None => del(&mut swapped, &["variant"]),
+            }
             del(&mut swapped, &["next", "reason", "message", "catalogWait"]);
             match sv.endpoint {
                 Some(ep) => put(&mut swapped, "endpoint", json!(ep)),
@@ -1606,7 +1704,7 @@ fn advance_next(
             put(&mut r["next"]["ranks"][0], "state", json!("pending"));
             return None;
         }
-        let next_gaps = run.gaps(std::slice::from_ref(&next_node_name));
+        let next_gaps = run.gaps_for(std::slice::from_ref(&next_node_name), Some(&r["next"]));
         if !next_gaps.is_empty() {
             put(&mut r["next"], "state", json!("pending"));
             put(&mut r["next"], "message", json!(wait_message(&next_gaps)));
@@ -1681,10 +1779,11 @@ fn single(
             ..verdict("pending")
         };
     };
-    let mut want_in = run.input(node, i, 0, 1, 0, 0, "");
+    let rhash = run.recipe_hash(Some(r));
+    let mut want_in = run.input(node, Some(r), &rhash, i, 0, 1, 0, 0, "");
     want_in.start_seq = start_seq;
     let want = mp::pod(&want_in);
-    let gaps = run.gaps(assigned);
+    let gaps = run.gaps_for(assigned, Some(r));
     let cordoned = run.cordoned(assigned);
     let Some(p) = keep.first() else {
         if let Some(c) = cordoned {
@@ -1852,9 +1951,13 @@ fn multi(
     let nodes: Vec<&Value> = assigned.iter().filter_map(|a| run.node(a)).collect();
 
     // Pods are immutable: compare each against the pod it would be rendered as today.
+    let rep_variant = s(r, "/variant").map(|v| json!({"variant": v}));
+    let rhash = run.recipe_hash(rep_variant.as_ref());
     let render = |k: usize, attempt: u32| {
         mp::pod(&run.input(
             nodes[k],
+            rep_variant.as_ref(),
+            &rhash,
             i,
             k as u32,
             ranks as u32,
@@ -1877,7 +1980,7 @@ fn multi(
         .enumerate()
         .any(|(k, p)| p.is_some_and(|p| stale(k, p)));
     // A spec update restarts a healthy replica only once every rank's loader lists its weights.
-    let gaps = run.gaps(assigned);
+    let gaps = run.gaps_for(assigned, Some(r));
     let cordoned = run.cordoned(assigned);
     let window_allows = run.window_open() || r["updating"] == true;
     if seq_changed
@@ -2264,13 +2367,21 @@ pub async fn reconcile(
                     .filter(|p| label(p, mp::LABEL_MODEL) == Some(name(model)) && owned(p, model))
                     .cloned()
                     .collect();
+                let variant_pins = array(&model["spec"]["variants"])
+                    .iter()
+                    .filter_map(|v| {
+                        let vname = v["name"].as_str().filter(|s| !s.is_empty())?;
+                        let rep = json!({"variant": vname});
+                        Some((vname.to_string(), catalog::variant_pins(model, Some(&rep))))
+                    })
+                    .collect();
                 let run = Run {
                     ns: &ctx.ns,
                     cluster,
                     nodes,
                     model,
-                    recipe_hash: hash(&model["spec"]["recipe"]["toml"]),
                     pins: catalog::pins(model, recipe.pinned_repos.clone()),
+                    variant_pins,
                     now,
                     rollout_busy,
                 };
@@ -2389,8 +2500,8 @@ mod tests {
             cluster: c,
             nodes: ns,
             model: m,
-            recipe_hash: hash(&m["spec"]["recipe"]["toml"]),
             pins: vec![],
+            variant_pins: HashMap::new(),
             now,
             rollout_busy: false,
         }
@@ -2414,7 +2525,10 @@ mod tests {
         let head = r.node(nodes_of[0].as_str().unwrap()).unwrap()["status"]["address"]
             .as_str()
             .unwrap();
-        let mut p = mp::pod(&r.input(node, replica, rank, ranks, attempt, peer, head));
+        let rhash = r.recipe_hash(None);
+        let mut p = mp::pod(&r.input(
+            node, None, &rhash, replica, rank, ranks, attempt, peer, head,
+        ));
         p["metadata"]["creationTimestamp"] = json!(ts(r.now - age));
         p["status"] = json!({"phase": phase, "podIP": "10.1.1.1",
             "conditions": [{"type": "Ready", "status": if ok {"True"} else {"False"}}]});
@@ -3591,7 +3705,11 @@ mod tests {
         ok: bool,
     ) -> Value {
         let node = r.node(node_name).unwrap();
-        let mut p = mp::pod_named(&r.input(node, replica, 0, 1, 0, 0, ""), pod_name);
+        let rhash = r.recipe_hash(None);
+        let mut p = mp::pod_named(
+            &r.input(node, None, &rhash, replica, 0, 1, 0, 0, ""),
+            pod_name,
+        );
         p["metadata"]["creationTimestamp"] = json!(ts(r.now - 100));
         p["status"] = json!({"phase": phase, "podIP": ip,
             "conditions": [{"type": "Ready", "status": if ok {"True"} else {"False"}}]});
@@ -4129,14 +4247,15 @@ mod tests {
             "ranks": [{"rank": 0, "node": "a"}, {"rank": 1, "node": "b"}]
         }]});
         let r0 = run(&multi_auto, &c, &ns, NOW);
+        let rhash = r0.recipe_hash(None);
         let head = {
-            let mut p = mp::pod(&r0.input(&ns[0], 0, 0, 2, 0, 29500, "10.0.0.1"));
+            let mut p = mp::pod(&r0.input(&ns[0], None, &rhash, 0, 0, 2, 0, 29500, "10.0.0.1"));
             p["status"] = json!({"phase": "Running", "podIP": "10.1.1.1",
                 "conditions": [{"type": "Ready", "status": "True"}]});
             p
         };
         let follower = {
-            let mut p = mp::pod(&r0.input(&ns[1], 0, 1, 2, 0, 29500, "10.0.0.1"));
+            let mut p = mp::pod(&r0.input(&ns[1], None, &rhash, 0, 1, 2, 0, 29500, "10.0.0.1"));
             p["status"] = json!({"phase": "Running", "podIP": "10.1.1.2",
                 "conditions": [{"type": "Ready", "status": "True"}]});
             p
@@ -5041,5 +5160,230 @@ mod tests {
             (&r["next"]["ranks"], &r["failedNodes"]),
             (&json!([]), &json!(["b"]))
         );
+    }
+
+    #[test]
+    fn variants_reject_multi_rank_and_live_workload_with_invalid_recipe() {
+        let variants = json!([
+            {
+                "name": "clef-spark",
+                "recipe": {"toml": RECIPE},
+                "memoryBytes": 20_000_000_000u64,
+                "match": {"backend": "cuda"},
+            },
+            {
+                "name": "clef-strix",
+                "recipe": {"toml": RECIPE},
+                "memoryBytes": 25_000_000_000u64,
+                "match": {"backend": "rocm"},
+            }
+        ]);
+        let ok = model(json!({"variants": variants}));
+        assert_eq!(
+            validate(&ok, &cluster(), &nodes(), &Value::Null).err(),
+            None
+        );
+
+        let multi = model(json!({
+            "ranks": 2,
+            "placement": {"nodes": [["a", "b"]]},
+            "variants": variants,
+        }));
+        assert_eq!(
+            validate(&multi, &cluster(), &nodes(), &Value::Null).err(),
+            Some("invalid_recipe")
+        );
+
+        let live_recipe = format!(
+            "name = \"talk\"\n[weights]\nhf = \"org/llm@{}\"\n[weights.extra]\nasr = \"org/asr@{}\"\n[serve]\ntask = \"live\"\n",
+            "a".repeat(40),
+            "b".repeat(40)
+        );
+        let live_m = model(json!({
+            "workload": "live",
+            "realtime": true,
+            "image": "tessera:0.8.0",
+            "memoryBytes": 20_000_000_000u64,
+            "recipe": {"toml": live_recipe},
+            "variants": [{
+                "name": "talk-spark",
+                "recipe": {"toml": live_recipe},
+                "memoryBytes": 20_000_000_000u64,
+            }],
+        }));
+        assert_eq!(
+            validate(&live_m, &cluster(), &nodes(), &Value::Null).err(),
+            Some("invalid_recipe")
+        );
+    }
+
+    #[test]
+    fn editing_one_variant_restarts_only_replicas_running_that_variant() {
+        let c = cluster();
+        let ns = nodes();
+        let spark_toml = format!(
+            "name = \"clef\"\n[weights]\nhf = \"org/a@{}\"\n",
+            "a".repeat(40)
+        );
+        let strix_v1 = format!(
+            "name = \"clef\"\n[weights]\nhf = \"org/b@{}\"\n",
+            "b".repeat(40)
+        );
+        let strix_v2 = format!(
+            "name = \"clef\"\n[weights]\nhf = \"org/c@{}\"\n",
+            "c".repeat(40)
+        );
+
+        let mut m = json!({
+            "metadata": {"name": "clef", "namespace": "ns", "labels": {}},
+            "spec": {
+                "recipe": {"toml": spark_toml},
+                "memoryBytes": 20_000_000_000u64,
+                "replicas": 2,
+                "ranks": 1,
+                "startSeq": 1,
+                "placement": {"mode": "Auto"},
+                "variants": [
+                    {"name": "clef-spark", "recipe": {"toml": spark_toml}, "memoryBytes": 20_000_000_000u64},
+                    {"name": "clef-strix", "recipe": {"toml": strix_v1}, "memoryBytes": 25_000_000_000u64},
+                ]
+            },
+            "status": {
+                "replicas": [
+                    {"index": 0, "startSeq": 1, "state": "running", "variant": "clef-spark",
+                     "ranks": [{"rank": 0, "node": "a", "pod": "clef-0-0", "instanceId": "id0"}]},
+                    {"index": 1, "startSeq": 1, "state": "running", "variant": "clef-strix",
+                     "ranks": [{"rank": 0, "node": "b", "pod": "clef-1-0", "instanceId": "id1"}]},
+                ]
+            }
+        });
+        let r0 = run(&m, &c, &ns, NOW);
+        let mk_live = |r: &Run, idx: u32, node_i: usize, rep_status: &Value| {
+            let rhash = r.recipe_hash(Some(rep_status));
+            let mut p =
+                mp::pod(&r.input(&ns[node_i], Some(rep_status), &rhash, idx, 0, 1, 0, 0, ""));
+            p["metadata"]["creationTimestamp"] = json!(ts(NOW - 100));
+            p["status"] = json!({"phase": "Running", "podIP": format!("10.1.1.{}", idx + 1),
+                "conditions": [{"type": "Ready", "status": "True"}]});
+            p
+        };
+        let p_spark = mk_live(&r0, 0, 0, &m["status"]["replicas"][0]);
+        let p_strix = mk_live(&r0, 1, 1, &m["status"]["replicas"][1]);
+
+        // Edit only the Strix variant recipe -> Spark replica stays running, only Strix restarts.
+        m["spec"]["variants"][1]["recipe"]["toml"] = json!(strix_v2);
+        let out = adv(&run(&m, &c, &ns, NOW), &[p_spark, p_strix], &HashMap::new());
+        assert_eq!(out.delete, vec![("clef-1-0".to_string(), false)]);
+        assert_eq!(out.replicas[0]["state"], "running");
+        assert_eq!(out.replicas[0]["variant"], "clef-spark");
+    }
+
+    #[test]
+    fn ha_swap_preserves_successor_variant() {
+        let mut c = cluster();
+        c["spec"]["rollout"] = json!({"highAvailability": true});
+        let ns = nodes();
+        let spark_toml = format!(
+            "name = \"clef\"\n[weights]\nhf = \"org/a@{}\"\n",
+            "a".repeat(40)
+        );
+        let strix_toml = format!(
+            "name = \"clef\"\n[weights]\nhf = \"org/b@{}\"\n",
+            "b".repeat(40)
+        );
+        let mut m = json!({
+            "metadata": {"name": "clef", "namespace": "ns", "labels": {}},
+            "haEligible": true,
+            "spec": {
+                "recipe": {"toml": spark_toml},
+                "memoryBytes": 20_000_000_000u64,
+                "replicas": 1,
+                "ranks": 1,
+                "startSeq": 1,
+                "placement": {"mode": "Auto"},
+                "variants": [
+                    {"name": "clef-spark", "recipe": {"toml": spark_toml}, "memoryBytes": 20_000_000_000u64},
+                    {"name": "clef-strix", "recipe": {"toml": strix_toml}, "memoryBytes": 25_000_000_000u64},
+                ]
+            },
+            "status": {
+                "replicas": [{
+                    "index": 0, "startSeq": 1, "state": "running", "variant": "clef-spark",
+                    "ranks": [{"rank": 0, "node": "a", "pod": "clef-0-0", "instanceId": "id0"}],
+                    "next": {
+                        "reason": "move", "startSeq": 1, "state": "loading", "variant": "clef-strix",
+                        "ranks": [{"rank": 0, "node": "b", "pod": "clef-0-0-b"}]
+                    }
+                }]
+            }
+        });
+        let r0 = run(&m, &c, &ns, NOW);
+        let old_hash = r0.recipe_hash(Some(&m["status"]["replicas"][0]));
+        let mut old_pod = mp::pod(&r0.input(
+            &ns[0],
+            Some(&m["status"]["replicas"][0]),
+            &old_hash,
+            0,
+            0,
+            1,
+            0,
+            0,
+            "",
+        ));
+        old_pod["status"] = json!({"phase": "Running", "podIP": "10.1.1.1",
+            "conditions": [{"type": "Ready", "status": "True"}]});
+
+        let succ_hash = r0.recipe_hash(Some(&m["status"]["replicas"][0]["next"]));
+        let mut succ_pod = mp::pod_named(
+            &r0.input(
+                &ns[1],
+                Some(&m["status"]["replicas"][0]["next"]),
+                &succ_hash,
+                0,
+                0,
+                1,
+                0,
+                0,
+                "",
+            ),
+            Some("clef-0-0-b"),
+        );
+        succ_pod["status"] = json!({"phase": "Running", "podIP": "10.1.1.2",
+            "conditions": [{"type": "Ready", "status": "True"}]});
+
+        // Node a is cordoned so the move is not cancelled.
+        let mut ns_cordoned = ns.clone();
+        ns_cordoned[0]["spec"] = json!({"schedulable": false});
+        let out = adv(
+            &run(&m, &c, &ns_cordoned, NOW),
+            &[old_pod, succ_pod.clone()],
+            &HashMap::new(),
+        );
+        assert_eq!(out.replicas[0]["state"], "running");
+        assert_eq!(out.replicas[0]["variant"], "clef-strix");
+        assert_eq!(out.replicas[0]["ranks"][0]["node"], "b");
+        assert_eq!(out.replicas[0]["ranks"][0]["pod"], "clef-0-0-b");
+        assert!(out.replicas[0]["next"].is_null());
+        // Silence unused mut warning if any.
+        m["status"]["replicas"] = json!(out.replicas);
+        assert_eq!(m["status"]["replicas"][0]["variant"], "clef-strix");
+
+        // Removing the serving replica's variant keeps an HA move alive on a schedulable node.
+        let mut move_m = m.clone();
+        move_m["spec"]["variants"] = json!([
+            {"name": "clef-spark", "recipe": {"toml": spark_toml}, "memoryBytes": 20_000_000_000u64},
+        ]);
+        move_m["status"]["replicas"][0]["next"] = json!({
+            "reason": "move", "startSeq": 1, "state": "pending", "variant": "clef-spark",
+            "ranks": [{"rank": 0, "node": "a", "pod": "clef-0-0"}]
+        });
+        let out = adv(
+            &run(&move_m, &c, &ns, NOW + 10),
+            &[succ_pod],
+            &HashMap::new(),
+        );
+        assert_eq!(out.create.len(), 1);
+        assert_eq!(out.create[0]["metadata"]["name"], "clef-0-0");
+        assert_eq!(out.replicas[0]["next"]["variant"], "clef-spark");
     }
 }

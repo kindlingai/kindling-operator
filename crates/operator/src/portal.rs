@@ -750,6 +750,7 @@ fn sync_body(
         "hf_token_set": hf_token,
         "cache_control": true,
         "live_workload": true,
+        "float_control": true,
         "execution_control": {
             "allow_portal_compaction": cluster["spec"]["engine"]["allowPortalCompaction"] == true,
             "allow_reservation_only": cluster["spec"]["engine"]["allowReservationOnly"] == true,
@@ -961,6 +962,7 @@ fn replicas_report(
             }
             continue;
         }
+        let has_variants = !array(&m["spec"]["variants"]).is_empty();
         for r in array(&status["replicas"]) {
             if r["next"].is_object() {
                 let next = &r["next"];
@@ -1030,6 +1032,10 @@ fn replicas_report(
                     "reason": reason,
                     "ranks": ranks,
                 });
+                if has_variants && let Some(v) = next["variant"].as_str().filter(|s| !s.is_empty())
+                {
+                    rep["catalog_id"] = json!(v);
+                }
                 if next_state != "running" {
                     if let Some(msg) = next["message"].as_str().filter(|s| !s.is_empty()) {
                         rep["detail"] = json!(ha_detail(Some(msg)));
@@ -1088,6 +1094,9 @@ fn replicas_report(
                 "reason": r["reason"],
                 "ranks": ranks,
             });
+            if has_variants && let Some(v) = r["variant"].as_str().filter(|s| !s.is_empty()) {
+                rep["catalog_id"] = json!(v);
+            }
             if state != "running"
                 && let Some(detail) = r["message"].as_str().filter(|s| !s.is_empty())
             {
@@ -1272,6 +1281,98 @@ fn execution(d: &Value, spec: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
+fn render_knobs(k: &Value) -> Map<String, Value> {
+    let mut knobs = Map::new();
+    for (from, to) in [
+        ("max_model_len", "maxModelLen"),
+        ("slots", "slots"),
+        ("kv_cache_tokens", "kvCacheTokens"),
+    ] {
+        if let Some(v) = k[from].as_u64() {
+            knobs.insert(to.into(), json!(v));
+        }
+    }
+    if let Some(e) = k["default_reasoning_effort"]
+        .as_str()
+        .filter(|e| !e.is_empty())
+    {
+        knobs.insert("defaultReasoningEffort".into(), json!(e));
+    }
+    knobs
+}
+
+fn valid_variant_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn render_variants(d: &Value) -> Result<Option<Vec<Value>>, String> {
+    let raw = &d["variants"];
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(list) = raw.as_array() else {
+        return Err("variants must be a list".into());
+    };
+    if list.is_empty() {
+        return Ok(None);
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(list.len());
+    for (idx, v) in list.iter().enumerate() {
+        if !v.is_object() {
+            return Err(format!("variants[{idx}] must be an object"));
+        }
+        let cid = v["catalog_id"].as_str().filter(|s| !s.is_empty());
+        let recipe = v["recipe_toml"].as_str().filter(|r| !r.is_empty());
+        let budget = v["budget_bytes"].as_u64().filter(|b| *b > 0);
+        let (Some(cid), Some(recipe), Some(budget)) = (cid, recipe, budget) else {
+            return Err(format!(
+                "variants[{idx}] lacks catalog_id, recipe_toml or budget_bytes"
+            ));
+        };
+        if !valid_variant_name(cid) {
+            return Err(format!("variants[{idx}].catalog_id `{cid}` is malformed"));
+        }
+        if !seen.insert(cid) {
+            return Err(format!("variant `{cid}` is listed twice"));
+        }
+        let mut item = json!({
+            "name": cid,
+            "recipe": {"toml": recipe},
+            "memoryBytes": budget,
+        });
+        match &v["knobs"] {
+            Value::Null | Value::Object(_) => {
+                item["knobs"] = Value::Object(render_knobs(&v["knobs"]));
+            }
+            _ => return Err(format!("variants[{idx}].knobs must be an object")),
+        }
+        match &v["profile"] {
+            Value::Null => {}
+            Value::String(p) if p.is_empty() => {}
+            Value::String(p) => item["profile"] = json!(p),
+            _ => return Err(format!("variants[{idx}].profile must be a string")),
+        }
+        match &v["match"] {
+            Value::Null => {}
+            Value::Object(_) => item["match"] = without_nulls(&v["match"]),
+            _ => return Err(format!("variants[{idx}].match must be an object")),
+        }
+        match &v["min_tesserax"] {
+            Value::Null => {}
+            Value::String(mt) if mt.is_empty() => {}
+            Value::String(mt) => item["minTesserax"] = json!(mt),
+            _ => return Err(format!("variants[{idx}].min_tesserax must be a string")),
+        }
+        out.push(item);
+    }
+    Ok(Some(out))
+}
+
 /// The `KindlingModel` for one desired deployment.
 fn render(d: &Value) -> Result<Value, String> {
     let id = d["deployment_id"].as_str().filter(|i| !i.is_empty());
@@ -1291,25 +1392,12 @@ fn render(d: &Value) -> Result<Value, String> {
         "apiKeySecretRef": {"name": INTERNAL_KEY_SECRET, "key": INTERNAL_KEY_FIELD},
     });
     let k = &d["knobs"];
-    let mut knobs = Map::new();
-    for (from, to) in [
-        ("max_model_len", "maxModelLen"),
-        ("slots", "slots"),
-        ("kv_cache_tokens", "kvCacheTokens"),
-    ] {
-        if let Some(v) = k[from].as_u64() {
-            knobs.insert(to.into(), json!(v));
-        }
-    }
-    if let Some(e) = k["default_reasoning_effort"]
-        .as_str()
-        .filter(|e| !e.is_empty())
-    {
-        knobs.insert("defaultReasoningEffort".into(), json!(e));
-    }
-    spec["knobs"] = Value::Object(knobs);
+    spec["knobs"] = Value::Object(render_knobs(k));
     if let Some(p) = d["profile"].as_str().filter(|p| !p.is_empty()) {
         spec["profile"] = json!(p);
+    }
+    if let Some(variants) = render_variants(d)? {
+        spec["variants"] = Value::Array(variants);
     }
     match &d["ha"] {
         Value::Null => {}
@@ -1382,6 +1470,23 @@ fn execution_view(spec: &Value) -> Value {
     })
 }
 
+fn variants_view(spec: &Value) -> Vec<Value> {
+    array(&spec["variants"])
+        .iter()
+        .map(|v| {
+            json!({
+                "name": v["name"],
+                "recipe": v["recipe"],
+                "memoryBytes": v["memoryBytes"],
+                "profile": blank(&v["profile"]),
+                "knobs": without_nulls(&v["knobs"]),
+                "match": without_nulls(&v["match"]),
+                "minTesserax": blank(&v["minTesserax"]),
+            })
+        })
+        .collect()
+}
+
 /// Whether `live` (as the operator reads it, defaults filled in) departs from what `want` renders.
 fn differs(live: &Value, want: &Value) -> bool {
     let (ls, ws) = (&live["spec"], &want["spec"]);
@@ -1398,6 +1503,7 @@ fn differs(live: &Value, want: &Value) -> bool {
     ];
     spec_keys.iter().any(|k| blank(&ls[k]) != blank(&ws[k]))
         || without_nulls(&ls["knobs"]) != without_nulls(&ws["knobs"])
+        || variants_view(ls) != variants_view(ws)
         || ls["placement"]["mode"] != ws["placement"]["mode"]
         || ls
             .pointer("/rollout/highAvailability")
@@ -2611,5 +2717,148 @@ mod tests {
             detail1.contains("previous replica still serving"),
             "{detail1}"
         );
+    }
+
+    #[test]
+    fn render_maps_and_validates_variants_and_tracks_drift() {
+        let mut d = deployment("d1", "clef-2");
+        d["variants"] = json!([
+            {
+                "catalog_id": "clef-2-spark",
+                "revision": 4,
+                "recipe_toml": "name = \"clef-2\"\n",
+                "budget_bytes": 22_687_642_240u64,
+                "disk_bytes": 0,
+                "min_tesserax": "0.8.0",
+                "profile": null,
+                "knobs": {"max_model_len": 8192, "slots": null},
+                "match": {"backend": "cuda", "device_match": "GB10", "min_memory_bytes": null}
+            },
+            {
+                "catalog_id": "clef-2-strix-halo",
+                "revision": 2,
+                "recipe_toml": "name = \"clef-2\"\n[profile.fast]\n",
+                "budget_bytes": 25_802_822_272u64,
+                "disk_bytes": 0,
+                "min_tesserax": "0.8.0",
+                "profile": "fast",
+                "knobs": {"slots": 4, "default_reasoning_effort": "low"},
+                "match": {"backend": "rocm", "arch_match": "gfx1151"}
+            }
+        ]);
+        let want = render(&d).unwrap();
+        // Top-level fields stay as they are.
+        assert_eq!(want["spec"]["memoryBytes"], 1000);
+        assert_eq!(want["spec"]["recipe"]["toml"], "[model]\nname=\"x\"");
+        let vars = want["spec"]["variants"].as_array().unwrap();
+        assert_eq!(vars.len(), 2);
+        assert_eq!(vars[0]["name"], "clef-2-spark");
+        assert_eq!(vars[0]["memoryBytes"], 22_687_642_240u64);
+        assert_eq!(vars[0]["knobs"], json!({"maxModelLen": 8192}));
+        assert_eq!(
+            vars[0]["match"],
+            json!({"backend": "cuda", "device_match": "GB10"})
+        );
+        assert_eq!(vars[0]["minTesserax"], "0.8.0");
+        assert!(vars[0].get("profile").is_none());
+        assert_eq!(vars[1]["name"], "clef-2-strix-halo");
+        assert_eq!(vars[1]["profile"], "fast");
+        assert_eq!(
+            vars[1]["knobs"],
+            json!({"slots": 4, "defaultReasoningEffort": "low"})
+        );
+
+        // Round-tripping through ModelSpec (as main.rs does) causes no spurious drift.
+        let mut live = want.clone();
+        let typed: kindling_api::ModelSpec = serde_json::from_value(live["spec"].clone()).unwrap();
+        live["spec"] = serde_json::to_value(typed).unwrap();
+        assert!(!differs(&live, &want));
+
+        // Changing a variant's budget or dropping variants counts as drift.
+        let mut edited = live.clone();
+        edited["spec"]["variants"][1]["memoryBytes"] = json!(30_000_000_000u64);
+        assert!(differs(&edited, &want));
+        let plain = render(&deployment("d1", "clef-2")).unwrap();
+        assert!(plain["spec"].get("variants").is_none());
+        assert!(differs(&live, &plain) && differs(&plain, &live));
+
+        // Invalid variants are rejected.
+        for bad in [
+            json!("not-a-list"),
+            json!([{"catalog_id": "", "recipe_toml": "x", "budget_bytes": 1}]),
+            json!([{"catalog_id": "../bad", "recipe_toml": "x", "budget_bytes": 1}]),
+            json!([{"catalog_id": "a", "recipe_toml": "x", "budget_bytes": 0}]),
+            json!([
+                {"catalog_id": "dup", "recipe_toml": "x", "budget_bytes": 1},
+                {"catalog_id": "dup", "recipe_toml": "x", "budget_bytes": 1}
+            ]),
+            json!([{"catalog_id": "a", "recipe_toml": "x", "budget_bytes": 1, "match": "cuda"}]),
+        ] {
+            let mut bad_d = deployment("d1", "clef-2");
+            bad_d["variants"] = bad.clone();
+            assert!(render(&bad_d).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sync_announces_float_control_and_reports_replica_catalog_id() {
+        let c = cluster();
+        let mut d_float = deployment("d1", "clef");
+        d_float["variants"] = json!([
+            {"catalog_id": "clef-spark", "recipe_toml": "x", "budget_bytes": 1000, "match": {"backend": "cuda"}},
+            {"catalog_id": "clef-strix", "recipe_toml": "y", "budget_bytes": 2000, "match": {"backend": "rocm"}}
+        ]);
+        let d_pinned = deployment("d2", "qwen");
+        let desired = json!({"deployments": [d_float.clone(), d_pinned.clone()]});
+
+        let mut m_float = render(&d_float).unwrap();
+        m_float["metadata"]["ownerReferences"] = json!([{"controller": true, "uid": "c1"}]);
+        m_float["status"] = json!({
+            "replicas": [
+                {
+                    "index": 0, "startSeq": 2, "state": "running", "variant": "clef-spark",
+                    "ranks": [{"rank": 0, "node": "spark-1", "instanceId": "inst00000001", "state": "running"}]
+                },
+                {
+                    "index": 1, "startSeq": 2, "state": "running", "variant": "clef-spark",
+                    "ranks": [{"rank": 0, "node": "spark-2", "instanceId": "inst00000002", "state": "running"}],
+                    "next": {
+                        "reason": "move", "startSeq": 2, "state": "loading", "variant": "clef-strix",
+                        "ranks": [{"rank": 0, "node": "strix-1", "state": "loading"}]
+                    }
+                }
+            ]
+        });
+
+        let mut m_pinned = portal_model("d2", "qwen", "c1");
+        m_pinned["status"] = json!({
+            "replicas": [{
+                "index": 0, "startSeq": 2, "state": "running",
+                "ranks": [{"rank": 0, "node": "spark-1", "instanceId": "inst00000003", "state": "running"}]
+            }]
+        });
+
+        let now = Utc::now();
+        let maint = maintenance::resolve(&c["spec"], &desired, now);
+        let body = sync_body(
+            &c,
+            &[],
+            &[m_float, m_pinned],
+            &desired,
+            &HashMap::new(),
+            "v1.34.1",
+            1,
+            false,
+            json!([]),
+            &maint,
+            &PendingVersions::default(),
+            now,
+        );
+        assert_eq!(body["float_control"], true);
+        let reps = body["replicas"].as_array().unwrap();
+        assert_eq!(reps.len(), 3);
+        assert_eq!(reps[0]["catalog_id"], "clef-spark");
+        assert_eq!(reps[1]["catalog_id"], "clef-strix");
+        assert!(reps[2].get("catalog_id").is_none());
     }
 }

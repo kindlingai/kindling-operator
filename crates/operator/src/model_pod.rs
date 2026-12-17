@@ -45,9 +45,57 @@ pub fn recipe_name(model: &str) -> String {
     format!("{model}-recipe")
 }
 
+/// ConfigMap data key for one variant's recipe TOML.
+pub fn recipe_key(variant: &str) -> String {
+    format!("variant-{variant}.toml")
+}
+
+/// Effective recipe fields for one replica (falls back to the top-level spec fields when
+/// `spec.variants` is empty or the replica has no variant yet).
+pub struct EffectiveVariant<'a> {
+    pub name: Option<&'a str>,
+    pub recipe_toml: &'a Value,
+    pub profile: Option<&'a str>,
+    pub knobs: &'a Value,
+    pub memory_bytes: Option<u64>,
+}
+
+impl<'a> EffectiveVariant<'a> {
+    pub fn toml(&self) -> &'a str {
+        self.recipe_toml.as_str().unwrap_or_default()
+    }
+}
+
+pub fn variant_of<'a>(model: &'a Value, replica: Option<&Value>) -> EffectiveVariant<'a> {
+    if let Some(chosen) = replica
+        .and_then(|r| r["variant"].as_str())
+        .filter(|v| !v.is_empty())
+        && let Some(v) = crate::array(&model["spec"]["variants"])
+            .iter()
+            .find(|v| v["name"].as_str() == Some(chosen))
+    {
+        return EffectiveVariant {
+            name: v["name"].as_str(),
+            recipe_toml: &v["recipe"]["toml"],
+            profile: v["profile"].as_str().filter(|p| !p.is_empty()),
+            knobs: &v["knobs"],
+            memory_bytes: v["memoryBytes"].as_u64().filter(|b| *b > 0),
+        };
+    }
+    EffectiveVariant {
+        name: None,
+        recipe_toml: &model["spec"]["recipe"]["toml"],
+        profile: str_at(model, "/spec/profile"),
+        knobs: &model["spec"]["knobs"],
+        memory_bytes: u64_at(model, "/spec/memoryBytes"),
+    }
+}
+
 pub struct PodIn<'a> {
     pub ns: &'a str,
     pub model: &'a Value,
+    /// Replica (or `next`) status carrying `variant`; `None` uses top-level spec fields.
+    pub replica_status: Option<&'a Value>,
     pub cluster: &'a Value,
     pub class: &'a Value,
     /// The `KindlingNode` this rank is pinned to.
@@ -116,11 +164,24 @@ pub fn engine_version(image: &str) -> Option<semver::Version> {
 
 pub fn recipe_configmap(model: &Value, ns: &str) -> Value {
     let m = name(model);
+    let mut data = Map::new();
+    data.insert(
+        "recipe.toml".into(),
+        json!(str_at(model, "/spec/recipe/toml").unwrap_or_default()),
+    );
+    for v in crate::array(&model["spec"]["variants"]) {
+        if let Some(vname) = v["name"].as_str().filter(|s| !s.is_empty()) {
+            data.insert(
+                recipe_key(vname),
+                json!(v["recipe"]["toml"].as_str().unwrap_or_default()),
+            );
+        }
+    }
     json!({
         "apiVersion": "v1", "kind": "ConfigMap",
         "metadata": {"name": recipe_name(m), "namespace": ns,
                      "labels": {LABEL_MODEL: m, MANAGED_BY: MANAGED_BY_OPERATOR}},
-        "data": {"recipe.toml": str_at(model, "/spec/recipe/toml").unwrap_or_default()},
+        "data": Value::Object(data),
     })
 }
 
@@ -145,21 +206,20 @@ pub fn service(model: &Value, ns: &str) -> Value {
 }
 
 /// `tesserax` arguments of one rank.
-fn args(i: &PodIn, port: u16, multi: bool, key_args: &[&str]) -> Vec<String> {
+fn args(i: &PodIn, v: &EffectiveVariant, port: u16, multi: bool, key_args: &[&str]) -> Vec<String> {
     let mut a: Vec<String> = vec!["--recipe".into(), "/recipe".into()];
     // Like the daemon, the profile leads the verb.
-    if let Some(p) = str_at(i.model, "/spec/profile") {
+    if let Some(p) = v.profile {
         a.extend(["--profile".into(), p.into()]);
     }
     a.extend(["serve", "--host", "0.0.0.0", "--port"].map(String::from));
     a.push(port.to_string());
     a.extend(knob_args(&InstanceKnobs {
-        max_model_len: u64_at(i.model, "/spec/knobs/maxModelLen"),
-        slots: u64_at(i.model, "/spec/knobs/slots"),
-        kv_cache_tokens: u64_at(i.model, "/spec/knobs/kvCacheTokens"),
+        max_model_len: u64_at(v.knobs, "/maxModelLen"),
+        slots: u64_at(v.knobs, "/slots"),
+        kv_cache_tokens: u64_at(v.knobs, "/kvCacheTokens"),
         served_model_name: str_at(i.model, "/spec/servedModelName").map(String::from),
-        default_reasoning_effort: str_at(i.model, "/spec/knobs/defaultReasoningEffort")
-            .map(String::from),
+        default_reasoning_effort: str_at(v.knobs, "/defaultReasoningEffort").map(String::from),
     }));
     if flag_at(i.model, "/spec/guided") {
         a.push("--guided".into());
@@ -218,6 +278,8 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
     let store_path = str_at(i.class, "/storeHostPath").unwrap_or("/var/lib/model-loader");
     let image = image(i.model, i.cluster);
 
+    let v = variant_of(i.model, i.replica_status);
+
     let mut env = vec![
         json!({"name": "HOME", "value": "/cache"}),
         json!({"name": "TESSERA_RECIPES", "value": "/cache/recipes"}),
@@ -225,7 +287,8 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
         json!({"name": "MODEL_LOADER_STORE", "value": "/var/lib/model-loader"}),
     ];
     // A reservation is a placement budget only: no arena cap and no pod request derived from it.
-    let memory = u64_at(i.model, "/spec/memoryBytes")
+    let memory = v
+        .memory_bytes
         .filter(|_| str_at(i.model, "/spec/memoryPolicy") != Some("Reservation"));
     if let Some(m) = memory {
         env.push(json!({"name": "TESSERA_MEMORY", "value": m.to_string()}));
@@ -241,8 +304,20 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
     }
     env.extend(list_at(i.model, "/spec/env"));
 
+    let recipe_volume = match v.name {
+        Some(vname) if v.toml() != str_at(i.model, "/spec/recipe/toml").unwrap_or_default() => {
+            json!({
+                "name": "recipe",
+                "configMap": {
+                    "name": recipe_name(model),
+                    "items": [{"key": recipe_key(vname), "path": "recipe.toml"}],
+                }
+            })
+        }
+        _ => json!({"name": "recipe", "configMap": {"name": recipe_name(model)}}),
+    };
     let mut volumes = vec![
-        json!({"name": "recipe", "configMap": {"name": recipe_name(model)}}),
+        recipe_volume,
         json!({"name": "store", "hostPath": {"path": store_path, "type": "DirectoryOrCreate"}}),
         json!({"name": "cache", "hostPath": {"path": format!("{state_path}/cache"), "type": "DirectoryOrCreate"}}),
     ];
@@ -321,7 +396,7 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
     }
     let mut container = json!({
         "name": "tessera", "image": image,
-        "args": args(i, port, multi, key_args),
+        "args": args(i, &v, port, multi, key_args),
         "env": env, "volumeMounts": mounts,
         "resources": {"requests": requests, "limits": limits},
     });
@@ -460,6 +535,7 @@ mod tests {
         PodIn {
             ns: "ns",
             model,
+            replica_status: None,
             cluster,
             class,
             node,
@@ -917,6 +993,107 @@ mod tests {
         assert_eq!(
             pod(&input(&m_ha, &c_ha, &cl, &n, 0, 1))["metadata"]["annotations"][ANN_HASH],
             PINNED
+        );
+    }
+
+    #[test]
+    fn variant_of_selects_recipe_profile_knobs_and_budget_per_replica() {
+        let model = json!({
+            "metadata": {"name": "clef"},
+            "spec": {
+                "recipe": {"toml": "name = \"primary\"\n"},
+                "memoryBytes": 1000,
+                "profile": "base",
+                "knobs": {"slots": 2},
+                "variants": [
+                    {
+                        "name": "clef-spark",
+                        "recipe": {"toml": "name = \"spark\"\n"},
+                        "memoryBytes": 2000,
+                        "profile": "cuda-fast",
+                        "knobs": {"slots": 4, "maxModelLen": 8192},
+                    },
+                    {
+                        "name": "clef-strix",
+                        "recipe": {"toml": "name = \"strix\"\n"},
+                        "memoryBytes": 3000,
+                        "knobs": {"slots": 3},
+                    }
+                ]
+            }
+        });
+        let cm = recipe_configmap(&model, "ns");
+        assert_eq!(cm["data"]["recipe.toml"], "name = \"primary\"\n");
+        assert_eq!(cm["data"]["variant-clef-spark.toml"], "name = \"spark\"\n");
+        assert_eq!(cm["data"]["variant-clef-strix.toml"], "name = \"strix\"\n");
+
+        let (cl, c, n) = (class(json!({})), cluster(), node("n", true));
+        let rep_spark = json!({"variant": "clef-spark"});
+        let mut pin = input(&model, &c, &cl, &n, 0, 1);
+        pin.replica_status = Some(&rep_spark);
+        let p_spark = pod(&pin);
+        let a_spark = args_of(&p_spark);
+        assert_eq!(
+            &a_spark[..5],
+            ["--recipe", "/recipe", "--profile", "cuda-fast", "serve"]
+        );
+        assert!(a_spark.windows(2).any(|w| w == ["--slots", "4"]));
+        assert!(a_spark.windows(2).any(|w| w == ["--max-model-len", "8192"]));
+        assert_eq!(
+            p_spark["spec"]["containers"][0]["resources"]["requests"]["memory"],
+            "2000"
+        );
+        assert_eq!(
+            p_spark["spec"]["volumes"][0]["configMap"]["items"],
+            json!([{"key": "variant-clef-spark.toml", "path": "recipe.toml"}])
+        );
+
+        let rep_strix = json!({"variant": "clef-strix"});
+        pin.replica_status = Some(&rep_strix);
+        let p_strix = pod(&pin);
+        let a_strix = args_of(&p_strix);
+        assert_eq!(&a_strix[..3], ["--recipe", "/recipe", "serve"]);
+        assert!(a_strix.windows(2).any(|w| w == ["--slots", "3"]));
+        assert_eq!(
+            p_strix["spec"]["containers"][0]["resources"]["requests"]["memory"],
+            "3000"
+        );
+        assert_eq!(
+            p_strix["spec"]["volumes"][0]["configMap"]["items"],
+            json!([{"key": "variant-clef-strix.toml", "path": "recipe.toml"}])
+        );
+
+        // Without a replica variant, falls back to the top-level spec fields.
+        pin.replica_status = None;
+        let p_base = pod(&pin);
+        assert_eq!(
+            p_base["spec"]["containers"][0]["resources"]["requests"]["memory"],
+            "1000"
+        );
+        assert!(
+            p_base["spec"]["volumes"][0]["configMap"]
+                .get("items")
+                .is_none()
+        );
+
+        // Adopting a variant whose recipe, profile, knobs and budget match top-level keeps the
+        // exact same spec hash so an already-running pinned pod does not restart.
+        let mut same = model.clone();
+        same["spec"]["variants"] = json!([
+            {
+                "name": "clef-primary",
+                "recipe": {"toml": "name = \"primary\"\n"},
+                "memoryBytes": 1000,
+                "profile": "base",
+                "knobs": {"slots": 2},
+            }
+        ]);
+        let rep_primary = json!({"variant": "clef-primary"});
+        let mut pin_same = input(&same, &c, &cl, &n, 0, 1);
+        pin_same.replica_status = Some(&rep_primary);
+        assert_eq!(
+            pod(&pin_same)["metadata"]["annotations"][ANN_HASH],
+            p_base["metadata"]["annotations"][ANN_HASH]
         );
     }
 }

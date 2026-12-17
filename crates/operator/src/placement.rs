@@ -150,50 +150,196 @@ fn canonical_cpu_arch(arch: &str) -> &str {
     }
 }
 
+/// One hardware variant of a model.
+struct Variant {
+    /// `Some(name)` from `spec.variants`, `None` for the single-variant fallback.
+    name: Option<String>,
+    budget: u64,
+    matcher: Value,
+    min_tesserax: Option<semver::Version>,
+}
+
 /// What one model asks of a node, per rank.
 struct Req {
     model: String,
     ns: String,
-    budget: u64,
     ranks: usize,
     rdma: bool,
     /// Exact `KindlingNode` class; `None` accepts every class.
     node_class: Option<String>,
-    matcher: Value,
-    min_tesserax: Option<semver::Version>,
     engine: Option<semver::Version>,
+    /// Ordered variants; a model without `spec.variants` becomes a list of one unnamed variant.
+    variants: Vec<Variant>,
+}
+
+fn hardware_mismatch(
+    matcher: &Value,
+    min_tesserax: Option<&semver::Version>,
+    engine: Option<&semver::Version>,
+    rdma: bool,
+    n: &Node,
+) -> Option<String> {
+    let m = matcher;
+    let text = |k: &str| m[k].as_str().unwrap_or_default();
+    if !text("backend").is_empty() && !text("backend").eq_ignore_ascii_case(&n.backend) {
+        return Some(format!("backend {} (need {})", n.backend, text("backend")));
+    }
+    if !n.device.contains(&text("device_match").to_lowercase()) {
+        return Some(format!("device mismatch (need {})", text("device_match")));
+    }
+    if !text("arch_match").is_empty() {
+        let opts = glob::MatchOptions {
+            case_sensitive: false,
+            ..Default::default()
+        };
+        let want = text("arch_match");
+        let matches_device = glob::Pattern::new(want).is_ok_and(|p| p.matches_with(&n.arch, opts));
+        let matches_host = n.backend == "host"
+            && !n.host_arch.is_empty()
+            && glob::Pattern::new(canonical_cpu_arch(want))
+                .is_ok_and(|p| p.matches_with(canonical_cpu_arch(&n.host_arch), opts));
+        if !matches_device && !matches_host {
+            return Some(format!("arch mismatch (need {want})"));
+        }
+    }
+    let Some(total) = n.total else {
+        return Some("memory unknown".into());
+    };
+    if let Some(min) = m["min_memory_bytes"].as_u64()
+        && total < min
+    {
+        return Some(format!("{} total < {} min", fmt_gib(total), fmt_gib(min)));
+    }
+    if let Some(max) = m["max_memory_bytes"].as_u64()
+        && total > max
+    {
+        return Some(format!("{} total > {} max", fmt_gib(total), fmt_gib(max)));
+    }
+    // A positive minimum is not met by a node that reports no host memory.
+    if let Some(min) = m["min_host_memory_bytes"].as_u64()
+        && min > 0
+        && n.host.is_none_or(|host| host < min)
+    {
+        return Some(format!("host memory < {}", fmt_gib(min)));
+    }
+    if let (Some(min), Some(have)) = (min_tesserax, engine)
+        && have < min
+    {
+        return Some(format!("engine {have} < required {min}"));
+    }
+    if rdma && n.rdma_net.is_none() {
+        return Some("no RDMA".into());
+    }
+    None
+}
+
+/// Whether `node`'s hardware satisfies a variant's `match` and `min_tesserax` (used by prewarm).
+pub fn variant_matches_node(
+    cluster: &Value,
+    node: &Value,
+    matcher: &Value,
+    min_tesserax: Option<&str>,
+) -> bool {
+    let spec = &cluster["spec"];
+    let info = Node::new(spec, node, &[]);
+    let image = spec["engine"]["image"].as_str().unwrap_or_default();
+    let engine = image
+        .rsplit_once(':')
+        .filter(|(_, tag)| !tag.contains('/'))
+        .and_then(|(_, tag)| version(tag));
+    let min = min_tesserax.and_then(version);
+    hardware_mismatch(matcher, min.as_ref(), engine.as_ref(), false, &info).is_none()
+}
+
+/// Whether `replica`'s recorded variant is still valid for `model` on `node`.
+pub fn replica_variant_ok(cluster: &Value, model: &Value, node: &Value, replica: &Value) -> bool {
+    let spec = &cluster["spec"];
+    let Some(req) = Req::new(spec, model) else {
+        return true;
+    };
+    let info = Node::new(spec, node, &[]);
+    req.variant_ok(replica, &info)
+}
+
+fn normalized_knobs(v: &Value) -> BTreeMap<&str, &Value> {
+    v.as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, val)| !val.is_null() && val.as_str() != Some(""))
+        .map(|(k, val)| (k.as_str(), val))
+        .collect()
+}
+
+/// Whether `spec.variants` entry `v` equals the top-level recipe, profile, knobs and budget.
+fn variant_matches_top_level(model: &Value, v: &Value) -> bool {
+    let top_toml = model["spec"]["recipe"]["toml"].as_str().unwrap_or_default();
+    let v_toml = v["recipe"]["toml"].as_str().unwrap_or_default();
+    let top_profile = model["spec"]["profile"].as_str().filter(|p| !p.is_empty());
+    let v_profile = v["profile"].as_str().filter(|p| !p.is_empty());
+    v_toml == top_toml
+        && v_profile == top_profile
+        && v["memoryBytes"].as_u64() == model["spec"]["memoryBytes"].as_u64()
+        && normalized_knobs(&v["knobs"]) == normalized_knobs(&model["spec"]["knobs"])
 }
 
 impl Req {
     fn new(spec: &Value, model: &Value) -> Option<Self> {
-        let budget = model["spec"]["memoryBytes"].as_u64().filter(|b| *b > 0)?;
         let ann = |k: &str| model["metadata"]["annotations"][k].as_str();
         let image = Some(model["spec"]["image"].as_str().unwrap_or_default())
             .filter(|i| !i.is_empty())
             .or(spec["engine"]["image"].as_str())
             .unwrap_or_default();
+        let raw_variants = array(&model["spec"]["variants"]);
+        let variants = if raw_variants.is_empty() {
+            let budget = model["spec"]["memoryBytes"].as_u64().filter(|b| *b > 0)?;
+            vec![Variant {
+                name: None,
+                budget,
+                matcher: ann(MATCH)
+                    .and_then(|m| serde_json::from_str(m).ok())
+                    .unwrap_or(Value::Null),
+                min_tesserax: ann(MIN_TESSERAX).and_then(version),
+            }]
+        } else {
+            let mut list = Vec::with_capacity(raw_variants.len());
+            for v in raw_variants {
+                let vname = v["name"].as_str().filter(|s| !s.is_empty())?;
+                let budget = v["memoryBytes"].as_u64().filter(|b| *b > 0)?;
+                list.push(Variant {
+                    name: Some(vname.to_string()),
+                    budget,
+                    matcher: v["match"].clone(),
+                    min_tesserax: v["minTesserax"].as_str().and_then(version),
+                });
+            }
+            list
+        };
         Some(Self {
             model: name(model).to_string(),
             ns: model["metadata"]["namespace"]
                 .as_str()
                 .unwrap_or_default()
                 .to_string(),
-            budget,
             ranks: model["spec"]["ranks"].as_u64().unwrap_or(1).max(1) as usize,
             rdma: ann(REQUIRES_RDMA) == Some("true"),
             node_class: model["spec"]["placement"]["nodeClass"]
                 .as_str()
                 .filter(|c| !c.is_empty())
                 .map(String::from),
-            matcher: ann(MATCH)
-                .and_then(|m| serde_json::from_str(m).ok())
-                .unwrap_or(Value::Null),
-            min_tesserax: ann(MIN_TESSERAX).and_then(version),
             engine: image
                 .rsplit_once(':')
                 .filter(|(_, tag)| !tag.contains('/'))
                 .and_then(|(_, tag)| version(tag)),
+            variants,
         })
+    }
+
+    fn has_variants(&self) -> bool {
+        self.variants.first().is_some_and(|v| v.name.is_some())
+    }
+
+    fn sort_budget(&self) -> u64 {
+        self.variants.iter().map(|v| v.budget).max().unwrap_or(0)
     }
 
     fn pod_key(&self, replica: usize, rank: usize) -> String {
@@ -205,65 +351,29 @@ impl Req {
         self.node_class.as_deref().is_none_or(|c| c == class)
     }
 
-    /// Whether the node's hardware satisfies the portal's `match`, ignoring memory in use.
-    fn hardware_ok(&self, n: &Node) -> bool {
-        self.hardware_mismatch(n).is_none()
+    fn variant_hardware_mismatch(&self, v: &Variant, n: &Node) -> Option<String> {
+        hardware_mismatch(
+            &v.matcher,
+            v.min_tesserax.as_ref(),
+            self.engine.as_ref(),
+            self.rdma,
+            n,
+        )
     }
 
-    fn hardware_mismatch(&self, n: &Node) -> Option<String> {
-        let m = &self.matcher;
-        let text = |k: &str| m[k].as_str().unwrap_or_default();
-        if !text("backend").is_empty() && !text("backend").eq_ignore_ascii_case(&n.backend) {
-            return Some(format!("backend {} (need {})", n.backend, text("backend")));
+    /// Whether `holder` (a replica or `next` status) has a variant that is still valid on `n`.
+    fn variant_ok(&self, holder: &Value, n: &Node) -> bool {
+        let recorded = holder["variant"].as_str().filter(|v| !v.is_empty());
+        if !self.has_variants() {
+            return recorded.is_none();
         }
-        if !n.device.contains(&text("device_match").to_lowercase()) {
-            return Some(format!("device mismatch (need {})", text("device_match")));
-        }
-        if !text("arch_match").is_empty() {
-            let opts = glob::MatchOptions {
-                case_sensitive: false,
-                ..Default::default()
-            };
-            let want = text("arch_match");
-            let matches_device =
-                glob::Pattern::new(want).is_ok_and(|p| p.matches_with(&n.arch, opts));
-            let matches_host = n.backend == "host"
-                && !n.host_arch.is_empty()
-                && glob::Pattern::new(canonical_cpu_arch(want))
-                    .is_ok_and(|p| p.matches_with(canonical_cpu_arch(&n.host_arch), opts));
-            if !matches_device && !matches_host {
-                return Some(format!("arch mismatch (need {want})"));
-            }
-        }
-        let Some(total) = n.total else {
-            return Some("memory unknown".into());
+        let Some(vname) = recorded else {
+            return false;
         };
-        if let Some(min) = m["min_memory_bytes"].as_u64()
-            && total < min
-        {
-            return Some(format!("{} total < {} min", fmt_gib(total), fmt_gib(min)));
-        }
-        if let Some(max) = m["max_memory_bytes"].as_u64()
-            && total > max
-        {
-            return Some(format!("{} total > {} max", fmt_gib(total), fmt_gib(max)));
-        }
-        // A positive minimum is not met by a node that reports no host memory.
-        if let Some(min) = m["min_host_memory_bytes"].as_u64()
-            && min > 0
-            && n.host.is_none_or(|host| host < min)
-        {
-            return Some(format!("host memory < {}", fmt_gib(min)));
-        }
-        if let (Some(min), Some(have)) = (&self.min_tesserax, &self.engine)
-            && have < min
-        {
-            return Some(format!("engine {have} < required {min}"));
-        }
-        if self.rdma && n.rdma_net.is_none() {
-            return Some("no RDMA".into());
-        }
-        None
+        self.variants
+            .iter()
+            .find(|v| v.name.as_deref() == Some(vname))
+            .is_some_and(|v| self.variant_hardware_mismatch(v, n).is_none())
     }
 }
 
@@ -371,7 +481,7 @@ pub fn place(
                 .is_some_and(|&i| unschedulable[i] || !req.class_ok(&infos[i].class))
         };
         todo.extend(sync_replicas(
-            model, mi, req.ranks, ha, &hard_lost, &soft_move, now,
+            model, mi, &req, &infos, &idx, ha, &hard_lost, &soft_move, now,
         ));
         reqs.insert(mi, req);
     }
@@ -380,12 +490,9 @@ pub fn place(
     let mut hosts: Hosts = HashMap::new();
     for (mi, model) in models.iter().enumerate() {
         let ns = model["metadata"]["namespace"].as_str().unwrap_or_default();
-        for (replica, _rank, node, resident, pod_name) in assignments(model) {
+        for (replica, _rank, node, resident, pod_name, budget) in assignments(model) {
             let Some(&i) = idx.get(&node) else { continue };
-            infos[i].alloc += model["spec"]["memoryBytes"]
-                .as_u64()
-                .filter(|b| *b > 0)
-                .unwrap_or(resident);
+            infos[i].alloc += budget.unwrap_or(resident);
             infos[i].pods.insert(format!("{ns}/{pod_name}"));
             add_host(&mut hosts, mi, i, replica);
         }
@@ -393,8 +500,8 @@ pub fn place(
 
     todo.sort_by(|a, b| {
         let (ra, rb) = (&reqs[&a.model], &reqs[&b.model]);
-        rb.budget
-            .cmp(&ra.budget)
+        rb.sort_budget()
+            .cmp(&ra.sort_budget())
             .then_with(|| ra.model.cmp(&rb.model))
             .then(a.index.cmp(&b.index))
     });
@@ -411,22 +518,30 @@ pub fn place(
                 .and_then(|n| idx.get(n).copied());
             let allow_current = entry["next"]["reason"].as_str() != Some("move");
             let own = allow_current.then_some(t.index);
-            let eligible: Vec<usize> = (0..infos.len())
-                .filter(|&i| {
-                    !failed.contains(&infos[i].name)
-                        && !hosts_other(&hosts, t.model, i, own)
-                        && (allow_current || cur_node != Some(i))
-                        && fits(req, &infos[i], t.index, true)
+            let eligible_map: HashMap<usize, usize> = (0..infos.len())
+                .filter_map(|i| {
+                    if failed.contains(&infos[i].name)
+                        || hosts_other(&hosts, t.model, i, own)
+                        || (!allow_current && cur_node == Some(i))
+                    {
+                        return None;
+                    }
+                    fits(req, &infos[i], t.index, true).map(|vi| (i, vi))
                 })
                 .collect();
-            let chosen = if allow_current && cur_node.is_some_and(|c| eligible.contains(&c)) {
+            let eligible: Vec<usize> = (0..infos.len())
+                .filter(|i| eligible_map.contains_key(i))
+                .collect();
+            let chosen = if allow_current && cur_node.is_some_and(|c| eligible_map.contains_key(&c))
+            {
                 cur_node.map(|c| vec![c])
             } else {
                 choose(req, &infos, eligible.clone())
             };
             match chosen {
                 Some(chosen) => {
-                    assign_successor(entry, req, &t, chosen[0], &mut infos, &mut hosts);
+                    let variant = &req.variants[eligible_map[&chosen[0]]];
+                    assign_successor(entry, req, variant, &t, chosen[0], &mut infos, &mut hosts);
                 }
                 None => {
                     // No rebalancing on behalf of a successor: keep serving the old pod.
@@ -434,6 +549,7 @@ pub fn place(
                         req, t.model, t.index, true, own, &failed, &eligible, &infos, &hosts,
                     );
                     let next = object(&mut entry["next"]);
+                    next.remove("variant");
                     next.insert("state".into(), "pending".into());
                     next.insert("ranks".into(), json!([]));
                     next.insert("message".into(), msg.into());
@@ -441,16 +557,23 @@ pub fn place(
             }
             continue;
         }
-        let eligible: Vec<usize> = (0..infos.len())
-            .filter(|&i| {
-                !failed.contains(&infos[i].name)
-                    && !hosts_other(&hosts, t.model, i, None)
-                    && fits(req, &infos[i], t.index, false)
+        let eligible_map: HashMap<usize, usize> = (0..infos.len())
+            .filter_map(|i| {
+                if failed.contains(&infos[i].name) || hosts_other(&hosts, t.model, i, None) {
+                    return None;
+                }
+                fits(req, &infos[i], t.index, false).map(|vi| (i, vi))
             })
+            .collect();
+        let eligible: Vec<usize> = (0..infos.len())
+            .filter(|i| eligible_map.contains_key(i))
             .collect();
         match choose(req, &infos, eligible.clone()) {
             Some(chosen) => {
-                assign_replica(entry, req, &t, &chosen, &mut infos, &mut hosts, now);
+                let variant = &req.variants[eligible_map[&chosen[0]]];
+                assign_replica(
+                    entry, req, variant, &t, &chosen, &mut infos, &mut hosts, now,
+                );
             }
             None => {
                 if let Some(outcome) = try_rebalance(
@@ -460,7 +583,18 @@ pub fn place(
                     let entry = &mut models[t.model]["status"]["replicas"][t.pos];
                     match outcome {
                         RebalanceOutcome::Placed(chosen) => {
-                            assign_replica(entry, req, &t, &chosen, &mut infos, &mut hosts, now);
+                            let vi = fits(req, &infos[chosen[0]], t.index, false)
+                                .expect("placed target fits");
+                            assign_replica(
+                                entry,
+                                req,
+                                &req.variants[vi],
+                                &t,
+                                &chosen,
+                                &mut infos,
+                                &mut hosts,
+                                now,
+                            );
                         }
                         RebalanceOutcome::Waiting(msg) => {
                             unplaced_with(entry, "rebalancing", Some(msg));
@@ -482,9 +616,11 @@ pub fn place(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assign_replica(
     entry: &mut Value,
     req: &Req,
+    variant: &Variant,
     t: &Todo,
     chosen: &[usize],
     infos: &mut [Node],
@@ -493,8 +629,8 @@ fn assign_replica(
 ) {
     let mut ranks = vec![];
     for (rank, &i) in chosen.iter().enumerate() {
-        infos[i].alloc += req.budget;
-        infos[i].fresh += req.budget;
+        infos[i].alloc += variant.budget;
+        infos[i].fresh += variant.budget;
         infos[i].pods.insert(req.pod_key(t.index, rank));
         add_host(hosts, t.model, i, t.index);
         let mut r = json!({"rank": rank, "node": infos[i].name});
@@ -515,6 +651,14 @@ fn assign_replica(
     ] {
         o.remove(k);
     }
+    match &variant.name {
+        Some(v) => {
+            o.insert("variant".into(), v.clone().into());
+        }
+        None => {
+            o.remove("variant");
+        }
+    }
     o.insert("attempts".into(), 0.into());
     o.insert("state".into(), "pending".into());
     o.insert("placedAt".into(), rfc3339(now).into());
@@ -524,6 +668,7 @@ fn assign_replica(
 fn assign_successor(
     entry: &mut Value,
     req: &Req,
+    variant: &Variant,
     t: &Todo,
     node_i: usize,
     infos: &mut [Node],
@@ -531,14 +676,22 @@ fn assign_successor(
 ) {
     let cur_pod = entry["ranks"][0]["pod"].as_str();
     let succ_pod = crate::model_pod::alternate_pod_name(&req.model, t.index as u32, 0, cur_pod);
-    infos[node_i].alloc += req.budget;
-    infos[node_i].fresh += req.budget;
+    infos[node_i].alloc += variant.budget;
+    infos[node_i].fresh += variant.budget;
     infos[node_i]
         .pods
         .insert(format!("{}/{}", req.ns, succ_pod));
     add_host(hosts, t.model, node_i, t.index);
     let next = object(&mut entry["next"]);
     next.remove("message");
+    match &variant.name {
+        Some(v) => {
+            next.insert("variant".into(), v.clone().into());
+        }
+        None => {
+            next.remove("variant");
+        }
+    }
     next.insert("state".into(), "pending".into());
     next.insert(
         "ranks".into(),
@@ -555,12 +708,20 @@ fn assign_successor(
 fn sync_replicas(
     model: &mut Value,
     mi: usize,
-    want_ranks: usize,
+    req: &Req,
+    infos: &[Node],
+    idx: &HashMap<String, usize>,
     ha: bool,
     hard_lost: &dyn Fn(&str) -> bool,
     soft_move: &dyn Fn(&str) -> bool,
     now: i64,
 ) -> Vec<Todo> {
+    let want_ranks = req.ranks;
+    let has_variants = req.has_variants();
+    let variant_ok = |holder: &Value, n: &str| {
+        idx.get(n)
+            .is_some_and(|&i| req.variant_ok(holder, &infos[i]))
+    };
     let replicas = model["spec"]["replicas"].as_u64().unwrap_or(1) as usize;
     let start_seq = model["spec"]["startSeq"].as_u64().unwrap_or(1);
     let old = array(&model["status"]["replicas"]).to_vec();
@@ -588,10 +749,34 @@ fn sync_replicas(
             && ranks
                 .iter()
                 .any(|r| r["node"].as_str().is_none_or(hard_lost));
-        let any_soft_move = !ranks.is_empty()
-            && ranks
+        // A pinned replica whose model just gained `variants` adopts the first matching variant in
+        // place only when its recipe, profile and knobs equal the top-level ones already running.
+        if has_variants
+            && !ranks.is_empty()
+            && !rank_count_changed
+            && !crashed
+            && !any_hard_lost
+            && e["variant"].as_str().is_none_or(str::is_empty)
+            && let Some(info) = ranks[0]["node"]
+                .as_str()
+                .and_then(|n| idx.get(n))
+                .map(|&i| &infos[i])
+            && let Some((vi, v)) = req
+                .variants
                 .iter()
-                .any(|r| r["node"].as_str().is_some_and(soft_move));
+                .enumerate()
+                .find(|(_, v)| req.variant_hardware_mismatch(v, info).is_none())
+            && variant_matches_top_level(model, &array(&model["spec"]["variants"])[vi])
+            && let Some(vname) = &v.name
+        {
+            object(&mut e).insert("variant".into(), vname.clone().into());
+        }
+        let any_soft_move = !ranks.is_empty()
+            && ranks.iter().any(|r| {
+                r["node"]
+                    .as_str()
+                    .is_some_and(|n| soft_move(n) || !variant_ok(&e, n))
+            });
         let ha_serving = ha && want_ranks == 1 && e["state"] == "running" && ranks.len() == 1;
 
         // If the old node died past failover while a healthy successor is already placed, adopt it.
@@ -603,7 +788,7 @@ fn sync_replicas(
             && e["next"].is_object()
             && e["next"]["ranks"][0]["node"]
                 .as_str()
-                .is_some_and(|n| !hard_lost(n) && !soft_move(n))
+                .is_some_and(|n| !hard_lost(n) && !soft_move(n) && variant_ok(&e["next"], n))
         {
             let prev_id = ranks[0]["instanceId"].as_str().map(String::from);
             let mut promoted = e["next"]["ranks"][0].clone();
@@ -612,6 +797,7 @@ fn sync_replicas(
             }
             let next_seq = e["next"]["startSeq"].as_u64().unwrap_or(start_seq);
             let next_state = e["next"]["state"].as_str().unwrap_or("pending").to_string();
+            let next_variant = e["next"]["variant"].as_str().map(String::from);
             let o = object(&mut e);
             for k in [
                 "reason",
@@ -623,6 +809,14 @@ fn sync_replicas(
                 "next",
             ] {
                 o.remove(k);
+            }
+            match next_variant {
+                Some(v) if has_variants => {
+                    o.insert("variant".into(), v.into());
+                }
+                _ => {
+                    o.remove("variant");
+                }
             }
             o.insert("startSeq".into(), next_seq.into());
             o.insert("state".into(), next_state.into());
@@ -674,11 +868,14 @@ fn sync_replicas(
         // A cordoned successor node is left to `advance_next`, which knows whether its pod is Ready.
         if ha && e["next"].is_object() {
             let next_ranks = array(&e["next"]["ranks"]).to_vec();
+            let next_node = next_ranks.first().and_then(|r| r["node"].as_str());
+            let node_bad = next_node.is_none_or(hard_lost);
+            let variant_bad = next_node.is_some_and(|n| !variant_ok(&e["next"], n));
             if !next_ranks.is_empty()
                 && e["next"]["state"] != "running"
-                && next_ranks[0]["node"].as_str().is_none_or(hard_lost)
+                && (node_bad || variant_bad)
             {
-                if let Some(node) = next_ranks[0]["node"].as_str().filter(|s| !s.is_empty()) {
+                if node_bad && let Some(node) = next_node.filter(|s| !s.is_empty()) {
                     let mut failed: Vec<String> = array(&e["failedNodes"])
                         .iter()
                         .filter_map(|v| v.as_str().map(String::from))
@@ -692,6 +889,7 @@ fn sync_replicas(
                 next.insert("ranks".into(), json!([]));
                 next.insert("state".into(), "pending".into());
                 next.remove("message");
+                next.remove("variant");
             }
             if array(&e["next"]["ranks"]).is_empty() {
                 todo.push(Todo {
@@ -736,16 +934,17 @@ fn unplaced_with(e: &mut Value, reason: &str, message: Option<String>) {
         "retryAt",
         "healthySince",
         "placedAt",
+        "variant",
     ] {
         o.remove(k);
     }
     o.insert("ranks".into(), json!([]));
 }
 
-/// `(replica, rank, node, residentBytes, podName)` for every rank of a not failed or stopped
-/// replica, including in-flight HA successors. Without a status entry (or ranks), `Manual`
-/// replicas count their `spec.placement.nodes`.
-fn assignments(model: &Value) -> Vec<(usize, usize, String, u64, String)> {
+/// `(replica, rank, node, residentBytes, podName, variantBudget)` for every rank of a not failed
+/// or stopped replica, including in-flight HA successors. Without a status entry (or ranks),
+/// `Manual` replicas count their `spec.placement.nodes`.
+fn assignments(model: &Value) -> Vec<(usize, usize, String, u64, String, Option<u64>)> {
     let model_name = name(model);
     let replicas = model["spec"]["replicas"].as_u64().unwrap_or(1) as usize;
     let auto = model["spec"]["placement"]["mode"].as_str() == Some("Auto");
@@ -759,6 +958,7 @@ fn assignments(model: &Value) -> Vec<(usize, usize, String, u64, String)> {
         }
         let ranks = entry.map_or(&[][..], |e| array(&e["ranks"]));
         if ranks.iter().any(|r| r["node"].is_string()) || auto {
+            let budget = crate::model_pod::variant_of(model, entry).memory_bytes;
             for r in ranks {
                 if let Some(node) = r["node"].as_str() {
                     let rank = r["rank"].as_u64().unwrap_or(0) as usize;
@@ -775,12 +975,15 @@ fn assignments(model: &Value) -> Vec<(usize, usize, String, u64, String)> {
                         node.to_string(),
                         r["residentBytes"].as_u64().unwrap_or(0),
                         pod,
+                        budget,
                     ));
                 }
             }
             if let Some(e) = entry
                 && e["next"].is_object()
             {
+                let next_budget =
+                    crate::model_pod::variant_of(model, Some(&e["next"])).memory_bytes;
                 let cur_pod = ranks.first().and_then(|r| r["pod"].as_str());
                 for r in array(&e["next"]["ranks"]) {
                     if let Some(node) = r["node"].as_str() {
@@ -803,11 +1006,13 @@ fn assignments(model: &Value) -> Vec<(usize, usize, String, u64, String)> {
                             node.to_string(),
                             r["residentBytes"].as_u64().unwrap_or(0),
                             pod,
+                            next_budget,
                         ));
                     }
                 }
             }
         } else {
+            let budget = crate::model_pod::variant_of(model, None).memory_bytes;
             for (rank, node) in array(&model["spec"]["placement"]["nodes"][replica])
                 .iter()
                 .enumerate()
@@ -819,6 +1024,7 @@ fn assignments(model: &Value) -> Vec<(usize, usize, String, u64, String)> {
                         node.to_string(),
                         0,
                         crate::model_pod::pod_name(model_name, replica as u32, rank as u32),
+                        budget,
                     ));
                 }
             }
@@ -827,26 +1033,27 @@ fn assignments(model: &Value) -> Vec<(usize, usize, String, u64, String)> {
     out
 }
 
-/// Whether the node can take one rank of `req` right now (not counting hardware already known).
+/// Returns the index of the first variant of `req` that fits on `n` right now, or `None`.
 /// For an HA successor (`successor == true`), its slot is never treated as already held.
-fn fits(req: &Req, n: &Node, replica: usize, successor: bool) -> bool {
+fn fits(req: &Req, n: &Node, replica: usize, successor: bool) -> Option<usize> {
     let (Some(total), Some(free)) = (n.total, n.free_now()) else {
-        return false;
+        return None;
     };
-    let need = req.budget.saturating_add(n.headroom);
-    if !n.usable
-        || !req.class_ok(&n.class)
-        || !req.hardware_ok(n)
-        || n.alloc.saturating_add(need) > total
-        || need > free
-    {
-        return false;
+    if !n.usable || !req.class_ok(&n.class) {
+        return None;
     }
-    if n.resource.is_empty() {
-        return true;
+    if !n.resource.is_empty() {
+        let held = !successor && (0..req.ranks).any(|r| n.pods.contains(&req.pod_key(replica, r)));
+        if n.base_used + n.pods.len() as i64 + i64::from(!held) > n.slots {
+            return None;
+        }
     }
-    let held = !successor && (0..req.ranks).any(|r| n.pods.contains(&req.pod_key(replica, r)));
-    n.base_used + n.pods.len() as i64 + i64::from(!held) <= n.slots
+    req.variants.iter().position(|v| {
+        let need = v.budget.saturating_add(n.headroom);
+        req.variant_hardware_mismatch(v, n).is_none()
+            && n.alloc.saturating_add(need) <= total
+            && need <= free
+    })
 }
 
 /// Picks the nodes of one replica from the eligible ones: the freest node for a single box,
@@ -914,7 +1121,6 @@ enum RebalanceOutcome {
 fn collect_victims(
     cluster: &Value,
     target_model: usize,
-    target_budget: u64,
     reqs: &HashMap<usize, Req>,
     models: &[Value],
     idx: &HashMap<String, usize>,
@@ -922,11 +1128,11 @@ fn collect_victims(
 ) -> Vec<Victim> {
     let mut victims = vec![];
     for (&mi, vreq) in reqs {
-        // Strictly smaller single-rank Auto models only: guarantees rebalancing can never cycle.
+        // Single-rank Auto models only (strictly smaller than the target on the contested node is
+        // enforced per candidate node): guarantees rebalancing can never cycle.
         // HA-eligible models are never evicted by rebalancing.
         if mi == target_model
             || vreq.ranks != 1
-            || vreq.budget >= target_budget
             || crate::maintenance::ha_eligible(cluster, &models[mi])
         {
             continue;
@@ -960,12 +1166,15 @@ fn collect_victims(
                 .filter(|s| !s.is_empty())
                 .map(|p| format!("{}/{p}", vreq.ns))
                 .unwrap_or_else(|| vreq.pod_key(index, 0));
+            let budget = crate::model_pod::variant_of(&models[mi], Some(r))
+                .memory_bytes
+                .unwrap_or(vreq.variants[0].budget);
             victims.push(Victim {
                 model: mi,
                 pos,
                 index,
                 node: node_i,
-                budget: vreq.budget,
+                budget,
                 failed,
                 pod_key,
             });
@@ -980,16 +1189,23 @@ fn collect_victims(
     victims
 }
 
-fn fits_projected(req: &Req, n: &Node, replica: usize, freed_bytes: u64, freed_slots: i64) -> bool {
+fn variant_fits_projected(
+    req: &Req,
+    v: &Variant,
+    n: &Node,
+    replica: usize,
+    freed_bytes: u64,
+    freed_slots: i64,
+) -> bool {
     let (Some(total), Some(free)) = (n.total, n.free_now()) else {
         return false;
     };
-    let need = req.budget.saturating_add(n.headroom);
+    let need = v.budget.saturating_add(n.headroom);
     let alloc_after = n.alloc.saturating_sub(freed_bytes);
     let free_after = free.saturating_add(freed_bytes).min(total);
     if !n.usable
         || !req.class_ok(&n.class)
-        || !req.hardware_ok(n)
+        || req.variant_hardware_mismatch(v, n).is_some()
         || alloc_after.saturating_add(need) > total
         || need > free_after
     {
@@ -1021,13 +1237,13 @@ fn try_rebalance(
         .enumerate()
         .map(|(i, n)| (n.name.clone(), i))
         .collect();
-    let victims = collect_victims(cluster, t.model, req.budget, reqs, models, &idx, now);
+    let victims = collect_victims(cluster, t.model, reqs, models, &idx, now);
     if victims.is_empty() {
         return None;
     }
 
-    // Group candidate nodes (already eligible OR physically capable of hosting `req`) by
-    // `(class, rdma_net)` for multi-rank models, or individually for single-rank models.
+    // Group candidate nodes (already eligible OR physically capable of hosting a variant of `req`)
+    // by `(class, rdma_net)` for multi-rank models, or individually for single-rank models.
     let mut candidates: Vec<usize> = (0..infos.len())
         .filter(|&i| {
             let n = &infos[i];
@@ -1035,18 +1251,20 @@ fn try_rebalance(
                 && !failed.contains(&n.name)
                 && !hosts_other(hosts, t.model, i, None)
                 && req.class_ok(&n.class)
-                && req.hardware_ok(n)
-                && n.total
-                    .is_some_and(|tot| req.budget.saturating_add(n.headroom) <= tot)
                 && n.free_now().is_some()
+                && req.variants.iter().any(|v| {
+                    req.variant_hardware_mismatch(v, n).is_none()
+                        && n.total
+                            .is_some_and(|tot| v.budget.saturating_add(n.headroom) <= tot)
+                })
         })
         .collect();
     if candidates.len() < req.ranks {
         return None;
     }
 
-    // For each candidate node, determine the minimal victim indices on that node needed for `req`
-    // to fit once those victims leave.
+    // For each candidate node, determine the minimal victim indices on that node needed for a
+    // matching variant of `req` to fit once those victims leave.
     let eligible_set: HashSet<usize> = eligible.iter().copied().collect();
     let mut needed_on: HashMap<usize, Vec<usize>> = HashMap::new();
     for &i in &candidates {
@@ -1054,18 +1272,28 @@ fn try_rebalance(
             needed_on.insert(i, vec![]);
             continue;
         }
-        let mut picked = vec![];
-        let mut freed_bytes = 0u64;
-        let mut freed_slots = 0i64;
-        for (vi, v) in victims.iter().enumerate() {
-            if v.node != i {
-                continue;
+        let n = &infos[i];
+        for tv in req.variants.iter().filter(|tv| {
+            req.variant_hardware_mismatch(tv, n).is_none()
+                && n.total
+                    .is_some_and(|tot| tv.budget.saturating_add(n.headroom) <= tot)
+        }) {
+            let mut picked = vec![];
+            let mut freed_bytes = 0u64;
+            let mut freed_slots = 0i64;
+            for (vi, v) in victims.iter().enumerate() {
+                if v.node != i || v.budget >= tv.budget {
+                    continue;
+                }
+                picked.push(vi);
+                freed_bytes = freed_bytes.saturating_add(v.budget);
+                freed_slots += 1;
+                if variant_fits_projected(req, tv, n, t.index, freed_bytes, freed_slots) {
+                    needed_on.insert(i, picked);
+                    break;
+                }
             }
-            picked.push(vi);
-            freed_bytes = freed_bytes.saturating_add(v.budget);
-            freed_slots += 1;
-            if fits_projected(req, &infos[i], t.index, freed_bytes, freed_slots) {
-                needed_on.insert(i, picked);
+            if needed_on.contains_key(&i) {
                 break;
             }
         }
@@ -1118,7 +1346,8 @@ fn try_rebalance(
 
     struct RebalancePlan {
         targets: Vec<usize>,
-        relocations: Vec<(usize, usize)>,
+        /// `(victim_idx, dest_node_idx, dest_variant_idx)`
+        relocations: Vec<(usize, usize, usize)>,
     }
 
     // Try each candidate target set and verify every evicted victim can be re-homed right now
@@ -1131,43 +1360,47 @@ fn try_rebalance(
         let target_set: HashSet<usize> = targets.iter().copied().collect();
         let mut sim_infos = infos.to_vec();
         let mut sim_hosts = hosts.clone();
-        let mut relocations: Vec<(usize, usize)> = vec![];
+        let mut relocations: Vec<(usize, usize, usize)> = vec![];
         let mut ok = true;
         for &src in &targets {
             for &vi in &needed_on[&src] {
                 let v = &victims[vi];
                 let vreq = &reqs[&v.model];
-                let mut dests: Vec<usize> = (0..sim_infos.len())
-                    .filter(|&j| {
-                        !target_set.contains(&j)
-                            && j != src
-                            && !v.failed.contains(&sim_infos[j].name)
-                            && !hosts_other(&sim_hosts, v.model, j, None)
-                            && fits(vreq, &sim_infos[j], v.index, false)
+                let mut dests: Vec<(usize, usize)> = (0..sim_infos.len())
+                    .filter_map(|j| {
+                        if target_set.contains(&j)
+                            || j == src
+                            || v.failed.contains(&sim_infos[j].name)
+                            || hosts_other(&sim_hosts, v.model, j, None)
+                        {
+                            return None;
+                        }
+                        fits(vreq, &sim_infos[j], v.index, false).map(|dvi| (j, dvi))
                     })
                     .collect();
                 // Prefer smaller-total fitting nodes first (packs small models onto smaller GPUs),
                 // then most free memory.
-                dests.sort_by(|&a, &b| {
+                dests.sort_by(|&(a, _), &(b, _)| {
                     sim_infos[a]
                         .total
                         .cmp(&sim_infos[b].total)
                         .then_with(|| sim_infos[b].free_now().cmp(&sim_infos[a].free_now()))
                         .then_with(|| sim_infos[a].name.cmp(&sim_infos[b].name))
                 });
-                let Some(&dest) = dests.first() else {
+                let Some(&(dest, dest_vi)) = dests.first() else {
                     ok = false;
                     break;
                 };
+                let dest_budget = vreq.variants[dest_vi].budget;
                 sim_infos[src].alloc = sim_infos[src].alloc.saturating_sub(v.budget);
                 sim_infos[src].pods.remove(&v.pod_key);
                 remove_host(&mut sim_hosts, v.model, src, v.index);
 
-                sim_infos[dest].alloc += v.budget;
-                sim_infos[dest].fresh += v.budget;
+                sim_infos[dest].alloc += dest_budget;
+                sim_infos[dest].fresh += dest_budget;
                 sim_infos[dest].pods.insert(vreq.pod_key(v.index, 0));
                 add_host(&mut sim_hosts, v.model, dest, v.index);
-                relocations.push((vi, dest));
+                relocations.push((vi, dest, dest_vi));
             }
             if !ok {
                 break;
@@ -1188,9 +1421,10 @@ fn try_rebalance(
     } = plan?;
     // Apply victim relocations to models, infos, and hosts.
     let mut notes = vec![];
-    for (vi, dest) in relocations {
+    for (vi, dest, dest_vi) in relocations {
         let v = &victims[vi];
         let vreq = &reqs[&v.model];
+        let dest_var = &vreq.variants[dest_vi];
         let src = v.node;
         let src_name = infos[src].name.clone();
         let dest_name = infos[dest].name.clone();
@@ -1211,6 +1445,14 @@ fn try_rebalance(
         ] {
             o.remove(k);
         }
+        match &dest_var.name {
+            Some(vname) => {
+                o.insert("variant".into(), vname.clone().into());
+            }
+            None => {
+                o.remove("variant");
+            }
+        }
         o.insert("attempts".into(), 0.into());
         o.insert("state".into(), "pending".into());
         o.insert("placedAt".into(), rfc3339(now).into());
@@ -1220,8 +1462,8 @@ fn try_rebalance(
         infos[src].pods.remove(&v.pod_key);
         remove_host(hosts, v.model, src, v.index);
 
-        infos[dest].alloc += v.budget;
-        infos[dest].fresh += v.budget;
+        infos[dest].alloc += dest_var.budget;
+        infos[dest].fresh += dest_var.budget;
         infos[dest].pods.insert(vreq.pod_key(v.index, 0));
         add_host(hosts, v.model, dest, v.index);
 
@@ -1244,7 +1486,7 @@ fn try_rebalance(
     // place the replica now; otherwise wait for evicted pods to exit and release live VRAM.
     if targets
         .iter()
-        .all(|&i| fits(req, &infos[i], t.index, false))
+        .all(|&i| fits(req, &infos[i], t.index, false).is_some())
     {
         Some(RebalanceOutcome::Placed(targets))
     } else {
@@ -1284,10 +1526,21 @@ fn explain_no_fit(
         if !req.class_ok(&n.class) {
             continue;
         }
-        if let Some(hw) = req.hardware_mismatch(n) {
-            hw_reasons.push(format!("{}: {hw}", n.name));
+        let matching_variant = req
+            .variants
+            .iter()
+            .filter(|v| req.variant_hardware_mismatch(v, n).is_none())
+            .min_by_key(|v| v.budget);
+        let Some(v) = matching_variant else {
+            if let Some(hw) = req
+                .variants
+                .first()
+                .and_then(|v| req.variant_hardware_mismatch(v, n))
+            {
+                hw_reasons.push(format!("{}: {hw}", n.name));
+            }
             continue;
-        }
+        };
         if eligible.contains(&i) {
             continue;
         }
@@ -1307,7 +1560,7 @@ fn explain_no_fit(
             matched.push((0, format!("{}: waiting for memory report", n.name)));
             continue;
         };
-        let need = req.budget.saturating_add(n.headroom);
+        let need = v.budget.saturating_add(n.headroom);
         let unalloc = total.saturating_sub(n.alloc);
         let avail = free.min(unalloc);
         if avail < need {
@@ -2567,5 +2820,505 @@ mod tests {
             "{:?}",
             models[0]["status"]["replicas"][0]["next"]["message"]
         );
+    }
+
+    fn spark_node(n: &str, free_gib: u64, addr: &str) -> Value {
+        json!({
+            "metadata": {"name": n},
+            "spec": {"schedulable": true},
+            "status": {
+                "nodeClass": "c", "address": addr,
+                "inventory": {"deviceMemoryBytes": 128 * GIB, "sharesHostMemory": true,
+                              "backend": "cuda", "device": "NVIDIA GB10", "deviceArch": "sm_121"},
+                "live": {"deviceFreeBytes": free_gib * GIB, "hostAvailableBytes": free_gib * GIB},
+                "conditions": [{"type": "Ready", "status": "True",
+                                "lastTransitionTime": rfc3339(NOW - 10_000)}],
+            }
+        })
+    }
+
+    fn strix_node(n: &str, free_gib: u64, addr: &str) -> Value {
+        json!({
+            "metadata": {"name": n},
+            "spec": {"schedulable": true},
+            "status": {
+                "nodeClass": "c", "address": addr,
+                "inventory": {"deviceMemoryBytes": 128 * GIB, "sharesHostMemory": true,
+                              "backend": "rocm", "device": "AMD Radeon 8060S", "deviceArch": "gfx1151"},
+                "live": {"deviceFreeBytes": free_gib * GIB, "hostAvailableBytes": free_gib * GIB},
+                "conditions": [{"type": "Ready", "status": "True",
+                                "lastTransitionTime": rfc3339(NOW - 10_000)}],
+            }
+        })
+    }
+
+    fn float_model(n: &str, replicas: u64, variants: Value) -> Value {
+        let primary_budget = variants[0]["memoryBytes"].as_u64().unwrap();
+        json!({
+            "metadata": {"name": n, "namespace": "ns"},
+            "spec": {
+                "memoryBytes": primary_budget,
+                "replicas": replicas,
+                "ranks": 1,
+                "startSeq": 1,
+                "placement": {"mode": "Auto"},
+                "variants": variants,
+            },
+        })
+    }
+
+    fn clef_variants() -> Value {
+        json!([
+            {
+                "name": "clef-2-spark",
+                "recipe": {"toml": "name = \"clef-2\"\n"},
+                "memoryBytes": 23 * GIB,
+                "match": {"backend": "cuda", "device_match": "GB10"},
+                "minTesserax": "0.7.0",
+            },
+            {
+                "name": "clef-2-strix",
+                "recipe": {"toml": "name = \"clef-2\"\n"},
+                "memoryBytes": 26 * GIB,
+                "match": {"backend": "rocm", "arch_match": "gfx1151"},
+                "minTesserax": "0.7.0",
+            }
+        ])
+    }
+
+    #[test]
+    fn float_first_matching_variant_wins_and_charges_per_variant_budget() {
+        // Two CUDA variants where both match GB10: the first in list order wins when it fits,
+        // and the second wins when the first exceeds available memory.
+        let variants = json!([
+            {
+                "name": "clef-2-spark-big",
+                "recipe": {"toml": "x"},
+                "memoryBytes": 50 * GIB,
+                "match": {"backend": "cuda", "device_match": "GB10"},
+            },
+            {
+                "name": "clef-2-cuda-small",
+                "recipe": {"toml": "x"},
+                "memoryBytes": 20 * GIB,
+                "match": {"backend": "cuda"},
+            },
+            {
+                "name": "clef-2-strix",
+                "recipe": {"toml": "x"},
+                "memoryBytes": 26 * GIB,
+                "match": {"backend": "rocm", "arch_match": "gfx1151"},
+            }
+        ]);
+        let mut nodes = vec![
+            spark_node("spark-1", 100, "10.0.0.1"),
+            spark_node("spark-2", 30, "10.0.0.2"),
+            strix_node("strix-1", 90, "10.0.0.3"),
+        ];
+        let mut models = vec![float_model("clef", 3, variants)];
+        run(&mut nodes, &mut models, &[], &[]);
+
+        // Freest is spark-1 (100 GiB) -> first matching variant (50 GiB).
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("spark-1"));
+        assert_eq!(
+            models[0]["status"]["replicas"][0]["variant"],
+            "clef-2-spark-big"
+        );
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 50 * GIB);
+
+        // Next freest is strix-1 (90 GiB) -> ROCm variant (26 GiB).
+        assert_eq!(node_of(&models[0], 1, 0).as_deref(), Some("strix-1"));
+        assert_eq!(
+            models[0]["status"]["replicas"][1]["variant"],
+            "clef-2-strix"
+        );
+        assert_eq!(nodes[2]["status"]["allocatedBytes"], 26 * GIB);
+
+        // Last is spark-2 (30 GiB) -> 50 GiB variant does not fit, so second CUDA variant (20 GiB) wins.
+        assert_eq!(node_of(&models[0], 2, 0).as_deref(), Some("spark-2"));
+        assert_eq!(
+            models[0]["status"]["replicas"][2]["variant"],
+            "clef-2-cuda-small"
+        );
+        assert_eq!(nodes[1]["status"]["allocatedBytes"], 20 * GIB);
+
+        // A second pass charges each replica's chosen variant budget, not top-level memoryBytes.
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 50 * GIB);
+        assert_eq!(nodes[1]["status"]["allocatedBytes"], 20 * GIB);
+        assert_eq!(nodes[2]["status"]["allocatedBytes"], 26 * GIB);
+    }
+
+    #[test]
+    fn float_cordon_moves_replica_from_cuda_to_rocm_and_updates_variant_and_budget() {
+        let mut nodes = vec![
+            spark_node("spark-1", 100, "10.0.0.1"),
+            strix_node("strix-1", 80, "10.0.0.2"),
+        ];
+        let mut models = vec![float_model("clef", 1, clef_variants())];
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("spark-1"));
+        assert_eq!(
+            models[0]["status"]["replicas"][0]["variant"],
+            "clef-2-spark"
+        );
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 23 * GIB);
+        assert_eq!(nodes[1]["status"]["allocatedBytes"], 0);
+
+        // Cordon spark-1 -> replica moves to strix-1 with the ROCm variant and 26 GiB budget.
+        nodes[0]["spec"]["schedulable"] = json!(false);
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("strix-1"));
+        assert_eq!(
+            models[0]["status"]["replicas"][0]["variant"],
+            "clef-2-strix"
+        );
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 0);
+        assert_eq!(nodes[1]["status"]["allocatedBytes"], 26 * GIB);
+
+        // Uncordoning spark-1 never moves the healthy Strix replica back.
+        nodes[0]["spec"]["schedulable"] = json!(true);
+        models[0]["status"]["replicas"][0]["state"] = json!("running");
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("strix-1"));
+        assert_eq!(
+            models[0]["status"]["replicas"][0]["variant"],
+            "clef-2-strix"
+        );
+    }
+
+    #[test]
+    fn float_ha_cordon_opens_cross_arch_successor_and_charges_both_budgets() {
+        let mut c = cluster();
+        c["spec"]["rollout"] = json!({"highAvailability": true});
+        let mut nodes = vec![
+            spark_node("spark-1", 100, "10.0.0.1"),
+            strix_node("strix-1", 80, "10.0.0.2"),
+        ];
+        let mut m = float_model("clef", 1, clef_variants());
+        m["haEligible"] = json!(true);
+        let mut models = vec![m];
+        place(&c, &mut nodes, &mut models, &[], &[], NOW);
+        models[0]["status"]["replicas"][0]["state"] = json!("running");
+        models[0]["status"]["replicas"][0]["ranks"][0]["pod"] = json!("clef-0-0");
+        models[0]["status"]["replicas"][0]["ranks"][0]["instanceId"] = json!("inst00000001");
+
+        // Cordon spark-1 -> HA opens next on strix-1 with ROCm variant; both nodes are charged.
+        nodes[0]["spec"]["schedulable"] = json!(false);
+        place(&c, &mut nodes, &mut models, &[], &[], NOW + 10);
+        let r = &models[0]["status"]["replicas"][0];
+        assert_eq!(r["variant"], "clef-2-spark");
+        assert_eq!(r["ranks"][0]["node"], "spark-1");
+        assert_eq!(r["next"]["variant"], "clef-2-strix");
+        assert_eq!(r["next"]["ranks"][0]["node"], "strix-1");
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 23 * GIB);
+        assert_eq!(nodes[1]["status"]["allocatedBytes"], 26 * GIB);
+
+        // If spark-1 then dies past failover, sync_replicas promotes next along with its variant.
+        not_ready(&mut nodes[0], 200);
+        place(&c, &mut nodes, &mut models, &[], &[], NOW + 20);
+        let r = &models[0]["status"]["replicas"][0];
+        assert_eq!(r["ranks"][0]["node"], "strix-1");
+        assert_eq!(r["variant"], "clef-2-strix");
+        assert!(r["next"].is_null());
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 0);
+        assert_eq!(nodes[1]["status"]["allocatedBytes"], 26 * GIB);
+    }
+
+    #[test]
+    fn pinned_model_displaces_float_model_from_spark_to_strix_via_rebalancing() {
+        let mut nodes = vec![
+            spark_node("spark-1", 100, "10.0.0.1"),
+            strix_node("strix-1", 80, "10.0.0.2"),
+        ];
+        // Float model starts on spark-1 (freest node) with 23 GiB Spark variant, past cooldown.
+        let mut float_m = float_model("clef", 1, clef_variants());
+        float_m["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running",
+            "variant": "clef-2-spark",
+            "placedAt": rfc3339(NOW - 300),
+            "ranks": [{"rank": 0, "node": "spark-1", "instanceId": "inst00000001"}]
+        }]});
+        // Live free on spark-1 reflects clef already using 23 GiB (so 105 GiB free, 23 alloc).
+        nodes[0]["status"]["live"]["deviceFreeBytes"] = json!(105 * GIB);
+        nodes[0]["status"]["live"]["hostAvailableBytes"] = json!(105 * GIB);
+
+        // Pinned CUDA-only model needs 110 GiB on spark-1: does not fit while clef (23 GiB) is there,
+        // so rebalancing displaces clef to strix-1 (ROCm variant, 26 GiB).
+        let mut pinned = model("qwen-spark", 110, 1);
+        pinned["metadata"]["annotations"] =
+            json!({MATCH: r#"{"backend":"cuda","device_match":"GB10"}"#});
+
+        let mut models = vec![float_m, pinned];
+        run(&mut nodes, &mut models, &[], &[]);
+
+        // Float replica moved to strix-1 with the ROCm variant and instanceId preserved.
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("strix-1"));
+        assert_eq!(
+            models[0]["status"]["replicas"][0]["variant"],
+            "clef-2-strix"
+        );
+        assert_eq!(
+            models[0]["status"]["replicas"][0]["ranks"][0]["instanceId"],
+            "inst00000001"
+        );
+        assert_eq!(nodes[1]["status"]["allocatedBytes"], 26 * GIB);
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 0);
+        assert_eq!(models[1]["status"]["replicas"][0]["reason"], "rebalancing");
+
+        // Once clef's old pod exits on spark-1 and live free returns to 128 GiB, pinned places there.
+        nodes[0]["status"]["live"]["deviceFreeBytes"] = json!(128 * GIB);
+        nodes[0]["status"]["live"]["hostAvailableBytes"] = json!(128 * GIB);
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(node_of(&models[1], 0, 0).as_deref(), Some("spark-1"));
+        assert!(models[1]["status"]["replicas"][0].get("variant").is_none());
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 110 * GIB);
+        assert_eq!(nodes[1]["status"]["allocatedBytes"], 26 * GIB);
+    }
+
+    #[test]
+    fn model_without_variants_places_identically_and_omits_variant_field() {
+        let mut nodes = vec![
+            spark_node("spark-1", 100, "10.0.0.1"),
+            strix_node("strix-1", 120, "10.0.0.2"),
+        ];
+        let mut pinned = model("qwen", 40, 1);
+        pinned["metadata"]["annotations"] =
+            json!({MATCH: r#"{"backend":"cuda","device_match":"GB10"}"#});
+        let mut models = vec![pinned];
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("spark-1"));
+        assert!(models[0]["status"]["replicas"][0].get("variant").is_none());
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 40 * GIB);
+        assert_eq!(nodes[1]["status"]["allocatedBytes"], 0);
+    }
+
+    #[test]
+    fn float_invalidated_variant_moves_or_opens_ha_successor() {
+        // Non-HA: replica placed on strix-1 (freest) with clef-2-strix.
+        let mut nodes = vec![
+            spark_node("spark-1", 80, "10.0.0.1"),
+            strix_node("strix-1", 100, "10.0.0.2"),
+        ];
+        let mut m = float_model("clef", 1, clef_variants());
+        m["metadata"]["annotations"] =
+            json!({MATCH: r#"{"backend":"cuda","device_match":"GB10"}"#});
+        let mut models = vec![m];
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("strix-1"));
+        assert_eq!(
+            models[0]["status"]["replicas"][0]["variant"],
+            "clef-2-strix"
+        );
+
+        // Removing clef-2-strix from spec.variants re-places the replica onto spark-1.
+        models[0]["spec"]["variants"] = json!([clef_variants()[0].clone()]);
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("spark-1"));
+        assert_eq!(
+            models[0]["status"]["replicas"][0]["variant"],
+            "clef-2-spark"
+        );
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 23 * GIB);
+        assert_eq!(nodes[1]["status"]["allocatedBytes"], 0);
+
+        // Tightening the recorded variant's hardware match so spark-1 fails moves it to strix-1.
+        let mut tighter = clef_variants();
+        tighter[0]["match"]["device_match"] = json!("H100");
+        models[0]["spec"]["variants"] = tighter;
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("strix-1"));
+        assert_eq!(
+            models[0]["status"]["replicas"][0]["variant"],
+            "clef-2-strix"
+        );
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 0);
+        assert_eq!(nodes[1]["status"]["allocatedBytes"], 26 * GIB);
+
+        // Clearing spec.variants entirely while the replica still records a variant moves it off
+        // strix-1 onto spark-1 (top-level CUDA match) and clears variant.
+        models[0]["spec"]
+            .as_object_mut()
+            .unwrap()
+            .remove("variants");
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("spark-1"));
+        assert!(models[0]["status"]["replicas"][0].get("variant").is_none());
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 23 * GIB);
+        assert_eq!(nodes[1]["status"]["allocatedBytes"], 0);
+
+        // HA: removing the serving replica's variant opens a move successor without dropping
+        // the serving replica.
+        let mut c = cluster();
+        c["spec"]["rollout"] = json!({"highAvailability": true});
+        let mut nodes = vec![
+            spark_node("spark-1", 80, "10.0.0.1"),
+            strix_node("strix-1", 100, "10.0.0.2"),
+        ];
+        let mut hm = float_model("clef", 1, clef_variants());
+        hm["metadata"]["annotations"] =
+            json!({MATCH: r#"{"backend":"cuda","device_match":"GB10"}"#});
+        hm["haEligible"] = json!(true);
+        let mut models = vec![hm];
+        place(&c, &mut nodes, &mut models, &[], &[], NOW);
+        models[0]["status"]["replicas"][0]["state"] = json!("running");
+        models[0]["status"]["replicas"][0]["ranks"][0]["pod"] = json!("clef-0-0");
+
+        models[0]["spec"]["variants"] = json!([clef_variants()[0].clone()]);
+        place(&c, &mut nodes, &mut models, &[], &[], NOW + 10);
+        let r = &models[0]["status"]["replicas"][0];
+        assert_eq!(r["ranks"][0]["node"], "strix-1");
+        assert_eq!(r["variant"], "clef-2-strix");
+        assert_eq!(r["next"]["reason"], "move");
+        assert_eq!(r["next"]["ranks"][0]["node"], "spark-1");
+        assert_eq!(r["next"]["variant"], "clef-2-spark");
+
+        // Clearing spec.variants entirely on a serving HA replica with a recorded variant also
+        // opens a move successor (with no variant) and keeps it across subsequent passes.
+        models[0]["status"]["replicas"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("next");
+        models[0]["spec"]
+            .as_object_mut()
+            .unwrap()
+            .remove("variants");
+        place(&c, &mut nodes, &mut models, &[], &[], NOW + 20);
+        place(&c, &mut nodes, &mut models, &[], &[], NOW + 30);
+        let r = &models[0]["status"]["replicas"][0];
+        assert_eq!(r["ranks"][0]["node"], "strix-1");
+        assert_eq!(r["variant"], "clef-2-strix");
+        assert_eq!(r["next"]["reason"], "move");
+        assert_eq!(r["next"]["ranks"][0]["node"], "spark-1");
+        assert!(r["next"].get("variant").is_none());
+    }
+
+    #[test]
+    fn pinned_replica_gaining_variants_adopts_matching_primary_or_moves() {
+        let mut nodes = vec![
+            spark_node("spark-1", 100, "10.0.0.1"),
+            strix_node("strix-1", 80, "10.0.0.2"),
+        ];
+        let mut pinned = model("clef", 23, 1);
+        pinned["metadata"]["annotations"] =
+            json!({MATCH: r#"{"backend":"cuda","device_match":"GB10"}"#});
+        pinned["spec"]["recipe"] = json!({"toml": "name = \"clef-2\"\n"});
+        pinned["spec"]["profile"] = json!("fast");
+        pinned["spec"]["knobs"] = json!({"slots": 4});
+        let placed_at = rfc3339(NOW - 300);
+        pinned["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "placedAt": placed_at,
+            "ranks": [{"rank": 0, "node": "spark-1", "pod": "clef-0-0", "instanceId": "id0"}]
+        }]});
+
+        // Case b1: first matching variant equals top-level recipe/profile/knobs -> adopts in place.
+        let mut vars = clef_variants();
+        vars[0]["profile"] = json!("fast");
+        vars[0]["knobs"] = json!({"slots": 4});
+        let mut models = vec![pinned.clone()];
+        models[0]["spec"]["variants"] = vars.clone();
+        run(&mut nodes, &mut models, &[], &[]);
+        let r = &models[0]["status"]["replicas"][0];
+        assert_eq!(r["ranks"][0]["node"], "spark-1");
+        assert_eq!(r["state"], "running");
+        assert_eq!(r["variant"], "clef-2-spark");
+        assert_eq!(r["placedAt"], placed_at);
+        assert!(r.get("next").is_none());
+
+        // Case b2: first matching variant has different recipe/profile/knobs -> treated as a move
+        // (HA opens a move successor, non-HA re-places).
+        let mut diff_vars = vars.clone();
+        diff_vars[0]["knobs"] = json!({"slots": 8});
+        let mut non_ha = pinned.clone();
+        non_ha["spec"]["variants"] = diff_vars.clone();
+        let mut models = vec![non_ha];
+        run(&mut nodes, &mut models, &[], &[]);
+        let r = &models[0]["status"]["replicas"][0];
+        assert_eq!(r["state"], "pending");
+        assert_eq!(r["variant"], "clef-2-spark");
+        assert_eq!(r["placedAt"], rfc3339(NOW));
+
+        let mut c = cluster();
+        c["spec"]["rollout"] = json!({"highAvailability": true});
+        let mut ha_m = pinned.clone();
+        ha_m["haEligible"] = json!(true);
+        ha_m["spec"]["variants"] = diff_vars;
+        let mut models = vec![ha_m];
+        place(&c, &mut nodes, &mut models, &[], &[], NOW);
+        let r = &models[0]["status"]["replicas"][0];
+        assert_eq!(r["ranks"][0]["node"], "spark-1");
+        assert!(r.get("variant").is_none());
+        assert_eq!(r["next"]["reason"], "move");
+        assert_eq!(r["next"]["ranks"][0]["node"], "strix-1");
+        assert_eq!(r["next"]["variant"], "clef-2-strix");
+
+        // Case b3: no variant matches the current node -> moves off strix-1 to spark-1.
+        let mut on_strix = pinned;
+        on_strix["status"]["replicas"][0]["ranks"][0]["node"] = json!("strix-1");
+        on_strix["spec"]["variants"] = json!([vars[0].clone()]);
+        let mut models = vec![on_strix];
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("spark-1"));
+        assert_eq!(
+            models[0]["status"]["replicas"][0]["variant"],
+            "clef-2-spark"
+        );
+    }
+
+    #[test]
+    fn ha_successor_whose_variant_disappears_is_dropped_and_replaced() {
+        let mut c = cluster();
+        c["spec"]["rollout"] = json!({"highAvailability": true});
+        let mut nodes = vec![
+            spark_node("spark-1", 100, "10.0.0.1"),
+            strix_node("strix-1", 90, "10.0.0.2"),
+            spark_node("spark-2", 80, "10.0.0.3"),
+        ];
+        nodes[0]["spec"]["schedulable"] = json!(false);
+        let mut m = float_model("clef", 1, clef_variants());
+        m["haEligible"] = json!(true);
+        m["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "variant": "clef-2-spark",
+            "ranks": [{"rank": 0, "node": "spark-1", "pod": "clef-0-0", "instanceId": "id0"}],
+            "next": {
+                "reason": "move", "startSeq": 1, "state": "loading", "variant": "clef-2-strix",
+                "ranks": [{"rank": 0, "node": "strix-1", "pod": "clef-0-0-b"}]
+            }
+        }]});
+
+        // Removing clef-2-strix drops next off strix-1 and re-places it onto spark-2.
+        let mut models = vec![m.clone()];
+        models[0]["spec"]["variants"] = json!([clef_variants()[0].clone()]);
+        place(&c, &mut nodes, &mut models, &[], &[], NOW);
+        let r = &models[0]["status"]["replicas"][0];
+        assert_eq!(r["ranks"][0]["node"], "spark-1");
+        assert_eq!(r["variant"], "clef-2-spark");
+        assert_eq!(r["next"]["ranks"][0]["node"], "spark-2");
+        assert_eq!(r["next"]["variant"], "clef-2-spark");
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 23 * GIB);
+        assert_eq!(nodes[1]["status"]["allocatedBytes"], 0);
+        assert_eq!(nodes[2]["status"]["allocatedBytes"], 23 * GIB);
+
+        // When no other node fits, next stays pending with empty ranks and no variant.
+        let mut two_nodes = vec![nodes[0].clone(), nodes[1].clone()];
+        let mut models = vec![m.clone()];
+        models[0]["spec"]["variants"] = json!([clef_variants()[0].clone()]);
+        place(&c, &mut two_nodes, &mut models, &[], &[], NOW);
+        let r = &models[0]["status"]["replicas"][0];
+        assert_eq!(r["next"]["ranks"], json!([]));
+        assert_eq!(r["next"]["state"], "pending");
+        assert!(r["next"].get("variant").is_none());
+        assert!(r["next"]["message"].as_str().is_some());
+        assert_eq!(two_nodes[1]["status"]["allocatedBytes"], 0);
+
+        // If spark-1 is hard-lost while next holds a removed variant, next is not promoted.
+        not_ready(&mut nodes[0], 200);
+        let mut models = vec![m];
+        models[0]["spec"]["variants"] = json!([clef_variants()[0].clone()]);
+        place(&c, &mut nodes, &mut models, &[], &[], NOW);
+        let r = &models[0]["status"]["replicas"][0];
+        assert_eq!(r["ranks"][0]["node"], "spark-2");
+        assert_eq!(r["variant"], "clef-2-spark");
+        assert!(r.get("next").is_none());
     }
 }
