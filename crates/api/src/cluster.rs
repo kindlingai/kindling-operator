@@ -268,6 +268,36 @@ pub struct ModelStoreSpec {
     /// Optional shared store (NAS). Absent: every node pulls from the origin itself.
     #[serde(default)]
     pub seed: Option<SeedSpec>,
+    /// Peer-to-peer distribution settings for `model-loader`.
+    #[serde(default)]
+    pub p2p: Option<P2pSpec>,
+}
+
+/// Peer-to-peer distribution settings for `model-loader`.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct P2pSpec {
+    /// Enable peer-to-peer downloads (enabled by default).
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    /// Opt in to seeding verified peer-to-peer weights back to the public peer-to-peer network.
+    #[serde(default)]
+    pub seed: bool,
+    /// Cap on peer-to-peer download rate in bytes/sec (e.g. `50M`); absent or `0` disables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_rate: Option<String>,
+    /// Cap on peer-to-peer upload/seeding rate in bytes/sec (e.g. `10M`); absent or `0` disables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_rate: Option<String>,
+    /// Peer-to-peer TCP listen port (`0` or absent lets `model-loader` choose an available port).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+impl Default for P2pSpec {
+    fn default() -> Self {
+        serde_json::from_str("{}").expect("all fields default")
+    }
 }
 
 impl Default for ModelStoreSpec {

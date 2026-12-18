@@ -220,7 +220,7 @@ fn live(model: &Value, cluster: &Value, recipe: &ValidatedRecipe) -> Result<(), 
             Some(t) if !t.is_empty() => t.keys().map(|k| Some(k.as_str())).collect(),
             _ => vec![None],
         };
-        let speech = |p| resolve_weights(&table, p).1.contains_key("tts");
+        let speech = |p| resolve_weights(&table, p).extra.contains_key("tts");
         if picks.iter().any(|p| speech(*p) != speech(picks[0])) {
             return Err(invalid(
                 "profiles disagree on `[weights.extra].tts`; set `profile`",

@@ -31,6 +31,7 @@ The operator reconciles only the object named `default`; any other gets conditio
 | `modelStore.mentatPreferTags` | `[]` | With `Mentat` discovery. |
 | `modelStore.hostNetwork` | `false` | Forced on with `Mentat` discovery. |
 | `modelStore.extraArgs` | `[]` | Extra `model-loader serve` flags on node loaders. |
+| `modelStore.p2p` | enabled, no seeding | Peer-to-peer distribution settings: `enabled` (default `true`; `false` passes `--no-p2p`), `seed` (default `false`; `true` passes `--p2p-seed`), `downloadRate` (`--p2p-rate`), `seedRate` (`--p2p-seed-rate`), `port` (`--p2p-port` and container port `p2p`). See [model-store.md](model-store.md#peer-to-peer-distribution). |
 | `modelStore.seed` | none | `claimName` or `size` with optional `storageClassName` or `volumeName`, `subPath`, `mirror` (`OnDemand` or `All`), `rootAffinity`, `rootExtraArgs`, `rootResources`. See [model-store.md](model-store.md). |
 | `storage.modelData` | disabled | Per-deployment application files. See [persistent model data](#persistent-model-data). |
 | `mentat.enabled` | `true` | |
@@ -84,7 +85,7 @@ The status is written by two field managers. The node agent writes `inventory` (
 
 ## KindlingWeights
 
-See [model-store.md](model-store.md). Spec: `source` (exactly one of `huggingFace.repo` or `http.url`), `revision` (required, pinned), `name`, `include`, `exclude`, `segmentSizes`, `nodes` (`names` or `selector`). Status: `path`, `nodes[]` (`name`, `state`, `bytesDone`, `bytesTotal`, `error`), conditions `Ready`, `Conflict`, `InvalidSource`.
+See [model-store.md](model-store.md). Spec: `source` (`huggingFace.repo` alone, `p2p.magnet` alone, `huggingFace.repo` + `p2p.magnet` together, or `http.url` alone), `revision` (required, pinned), `name`, `include`, `exclude`, `segmentSizes`, `nodes` (`names` or `selector`). Status: `path`, `nodes[]` (`name`, `state`, `bytesDone`, `bytesTotal`, `error`), conditions `Ready`, `Conflict`, `InvalidSource`.
 
 ## KindlingModel
 

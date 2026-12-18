@@ -6,9 +6,10 @@ use sha2::{Digest, Sha256};
 use crate::Condition;
 
 /// Hash that stands for one model-loader catalog entry in `status.catalog.pins`, so the report
-/// carries no repository names or source URLs. The node agent hashes what the loader's local
-/// `GET /catalog` lists; the operator hashes the entry it wrote. `kind` is the source type
-/// (`huggingface` or `http`) and `locator` its repo or URL. 16 hex characters.
+/// carries no repository names, magnet URIs, or source URLs. The node agent hashes what the
+/// loader's local `GET /catalog` lists; the operator hashes the entry it wrote. `kind` is the
+/// source type (`huggingface`, `http`, or `p2p`) and `locator` its repo, URL, or magnet URI.
+/// 16 hex characters.
 pub fn catalog_pin_hash(name: &str, revision: &str, kind: &str, locator: &str) -> String {
     let mut h = Sha256::new();
     for part in [name, revision, kind, locator] {
@@ -16,6 +17,48 @@ pub fn catalog_pin_hash(name: &str, revision: &str, kind: &str, locator: &str) -
         h.update([0]);
     }
     hex::encode(&h.finalize()[..8])
+}
+
+/// Hash for a catalog entry's origin locators, matching `catalog_pin_hash` identically for
+/// single-source `huggingface`, `http`, and `p2p` entries, and deterministically covering
+/// dual-source (`repo` + `magnet`) entries across operator and node-agent.
+pub fn catalog_source_pin_hash(
+    name: &str,
+    revision: &str,
+    repo: Option<&str>,
+    url: Option<&str>,
+    magnet: Option<&str>,
+) -> String {
+    let repo = repo.filter(|s| !s.is_empty());
+    let url = url.filter(|s| !s.is_empty());
+    let magnet = magnet.filter(|s| !s.is_empty());
+    match (repo, url, magnet) {
+        (Some(r), None, None) => catalog_pin_hash(name, revision, "huggingface", r),
+        (None, Some(u), None) => catalog_pin_hash(name, revision, "http", u),
+        (None, None, Some(m)) => catalog_pin_hash(name, revision, "p2p", m),
+        (Some(r), None, Some(m)) => {
+            let mut h = Sha256::new();
+            for part in [name, revision, "huggingface", r, "p2p", m] {
+                h.update(part.as_bytes());
+                h.update([0]);
+            }
+            hex::encode(&h.finalize()[..8])
+        }
+        _ => {
+            let mut h = Sha256::new();
+            for part in [
+                name,
+                revision,
+                repo.unwrap_or_default(),
+                url.unwrap_or_default(),
+                magnet.unwrap_or_default(),
+            ] {
+                h.update(part.as_bytes());
+                h.update([0]);
+            }
+            hex::encode(&h.finalize()[..8])
+        }
+    }
 }
 
 /// One per joined Node, same name, created by the operator.
@@ -292,4 +335,42 @@ pub struct MentatState {
 
 fn d_true() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_source_pin_hash_matches_legacy_and_handles_p2p() {
+        let m = format!("magnet:?xt=urn:btmh:1220{}", "a".repeat(64));
+        // Single-source huggingface and http stay 100% identical to catalog_pin_hash.
+        assert_eq!(
+            catalog_source_pin_hash("a--b", "rev1", Some("a/b"), None, None),
+            catalog_pin_hash("a--b", "rev1", "huggingface", "a/b")
+        );
+        assert_eq!(
+            catalog_source_pin_hash("w", "rev2", None, Some("https://files.example/w"), None),
+            catalog_pin_hash("w", "rev2", "http", "https://files.example/w")
+        );
+        assert_eq!(
+            catalog_source_pin_hash("p", "rev3", None, None, Some(&m)),
+            catalog_pin_hash("p", "rev3", "p2p", &m)
+        );
+        // Dual-source (repo + magnet) is deterministic and distinct from either alone.
+        let dual = catalog_source_pin_hash("a--b", "rev1", Some("a/b"), None, Some(&m));
+        assert_eq!(dual.len(), 16);
+        assert_eq!(
+            dual,
+            catalog_source_pin_hash("a--b", "rev1", Some("a/b"), None, Some(&m))
+        );
+        assert_ne!(
+            dual,
+            catalog_source_pin_hash("a--b", "rev1", Some("a/b"), None, None)
+        );
+        assert_ne!(
+            dual,
+            catalog_source_pin_hash("a--b", "rev1", None, None, Some(&m))
+        );
+    }
 }

@@ -41,7 +41,9 @@ spec:
                 type: array
               name:
                 default: ''
-                description: Catalog name; default is the repo with `/` replaced by `--`.
+                description: |-
+                  Catalog name; defaults to the Hugging Face repo with `/` replaced by `--`, or the object
+                  name for `http` and `p2p`-only sources.
                 type: string
               nodes:
                 default:
@@ -105,7 +107,9 @@ spec:
                   type: object
                 type: array
               source:
-                description: Exactly one of `huggingFace` or `http`.
+                description: |-
+                  Valid combinations: `huggingFace` alone, `p2p` alone, `huggingFace` and `p2p` together,
+                  or `http` alone.
                 properties:
                   http:
                     nullable: true
@@ -123,6 +127,16 @@ spec:
                         type: string
                     required:
                     - repo
+                    type: object
+                  p2p:
+                    description: Peer-to-peer source. May be used alone or alongside `huggingFace`.
+                    nullable: true
+                    properties:
+                      magnet:
+                        description: Peer-to-peer magnet URI (`magnet:?xt=urn:btmh:1220...` or `magnet:?xt=urn:btih:...`).
+                        type: string
+                    required:
+                    - magnet
                     type: object
                 type: object
             required:

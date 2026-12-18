@@ -389,7 +389,45 @@ fn node_agent(spec: &Value, class: &Value, ns: &str) -> Value {
     )
 }
 
-/// Flags shared by node loaders and the root: catalog and discovery.
+fn p2p_enabled(spec: &Value) -> bool {
+    spec.pointer("/modelStore/p2p/enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+fn p2p_port(spec: &Value) -> Option<u16> {
+    spec.pointer("/modelStore/p2p/port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+}
+
+fn loader_p2p_args(spec: &Value) -> Vec<String> {
+    if !p2p_enabled(spec) {
+        return vec!["--no-p2p".into()];
+    }
+    let mut a = Vec::new();
+    if spec
+        .pointer("/modelStore/p2p/seed")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        a.push("--p2p-seed".into());
+    }
+    if let Some(rate) = str_at(spec, "/modelStore/p2p/downloadRate") {
+        a.push(format!("--p2p-rate={rate}"));
+    }
+    if let Some(rate) = str_at(spec, "/modelStore/p2p/seedRate") {
+        a.push(format!("--p2p-seed-rate={rate}"));
+    }
+    if let Some(port) = p2p_port(spec) {
+        a.push(format!("--p2p-port={port}"));
+    }
+    // Never pass `--p2p-port-map` in Kubernetes.
+    a
+}
+
+/// Flags shared by node loaders and the root: catalog, discovery, and peer-to-peer settings.
 fn loader_common_args(spec: &Value, ns: &str) -> Vec<String> {
     let mut a = vec!["--catalog=/etc/kindling/catalog/catalog.toml".to_string()];
     if discovery_is_mentat(spec) {
@@ -404,6 +442,7 @@ fn loader_common_args(spec: &Value, ns: &str) -> Vec<String> {
         a.push("--discovery=k8s".into());
         a.push(format!("--k8s-service={LOADER_NAME}.{ns}.svc.{domain}"));
     }
+    a.extend(loader_p2p_args(spec));
     a
 }
 
@@ -481,13 +520,19 @@ fn loader_container(
     resources: Value,
     mounts: Vec<Value>,
 ) -> Value {
+    let mut ports = vec![json!({"name": "http", "containerPort": LOADER_PORT})];
+    if p2p_enabled(spec)
+        && let Some(port) = p2p_port(spec)
+    {
+        ports.push(json!({"name": "p2p", "containerPort": port, "protocol": "TCP"}));
+    }
     json!({
         "name": "model-loader",
         "image": str_at(spec, "/modelStore/image").unwrap_or(kindling_api::DEFAULT_LOADER_IMAGE),
         "args": args,
         "env": env,
         "securityContext": {"runAsUser": 0, "runAsGroup": 1000},
-        "ports": [{"name": "http", "containerPort": LOADER_PORT}],
+        "ports": ports,
         "readinessProbe": {"httpGet": {"path": "/status", "port": "http"}},
         "livenessProbe": {"httpGet": {"path": "/status", "port": "http"}},
         "resources": resources,
@@ -1332,5 +1377,102 @@ mod tests {
             mesh["spec"]["template"]["spec"]["containers"][0]["command"][0],
             "/bin/sh"
         );
+    }
+
+    #[test]
+    fn p2p_flags_and_port_render_on_peer_and_root() {
+        let base = |p2p: Value| {
+            json!({
+                "nodeClasses": [{"name": "gpu"}],
+                "modelStore": {
+                    "seed": {"claimName": "nas"},
+                    "p2p": p2p,
+                },
+            })
+        };
+        let ports = |o: &Value| {
+            o["spec"]["template"]["spec"]["containers"][0]["ports"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+
+        // Default (enabled: true, seed: false, no rates/port): no p2p flags or extra ports.
+        let objs = render(&base(json!({})), "ns", &[], &[], &Default::default());
+        for obj in [
+            daemon(&objs, LOADER_NAME, "gpu"),
+            find(&objs, "Deployment", ROOT_NAME),
+        ] {
+            let a = args(obj);
+            assert!(!a.iter().any(|x| x.contains("p2p")), "{a:?}");
+            assert_eq!(
+                ports(obj),
+                vec![json!({"name": "http", "containerPort": 7762})]
+            );
+        }
+
+        // Disabled: --no-p2p only, no other p2p flags and no p2p container port.
+        let disabled = base(json!({
+            "enabled": false,
+            "seed": true,
+            "downloadRate": "50M",
+            "seedRate": "10M",
+            "port": 6881,
+        }));
+        let objs = render(&disabled, "ns", &[], &[], &Default::default());
+        for obj in [
+            daemon(&objs, LOADER_NAME, "gpu"),
+            find(&objs, "Deployment", ROOT_NAME),
+        ] {
+            let a = args(obj);
+            assert!(a.contains(&"--no-p2p"), "{a:?}");
+            assert!(!a.contains(&"--p2p-seed"));
+            assert!(!a.iter().any(|x| x.starts_with("--p2p-rate")));
+            assert!(!a.iter().any(|x| x.starts_with("--p2p-seed-rate")));
+            assert!(!a.iter().any(|x| x.starts_with("--p2p-port")));
+            assert_eq!(ports(obj).len(), 1);
+        }
+
+        // Enabled with seeding, rate limits, and explicit port: passed to both peer and root,
+        // never passes --p2p-port-map, and exposes container port `p2p`.
+        let enabled = base(json!({
+            "enabled": true,
+            "seed": true,
+            "downloadRate": "50M",
+            "seedRate": "10M",
+            "port": 6881,
+        }));
+        let objs = render(&enabled, "ns", &[], &[], &Default::default());
+        for obj in [
+            daemon(&objs, LOADER_NAME, "gpu"),
+            find(&objs, "Deployment", ROOT_NAME),
+        ] {
+            let a = args(obj);
+            assert!(!a.contains(&"--no-p2p"));
+            assert!(a.contains(&"--p2p-seed"));
+            assert!(a.contains(&"--p2p-rate=50M"));
+            assert!(a.contains(&"--p2p-seed-rate=10M"));
+            assert!(a.contains(&"--p2p-port=6881"));
+            assert!(!a.contains(&"--p2p-port-map"));
+            assert_eq!(
+                ports(obj),
+                vec![
+                    json!({"name": "http", "containerPort": 7762}),
+                    json!({"name": "p2p", "containerPort": 6881, "protocol": "TCP"}),
+                ]
+            );
+        }
+
+        // Port 0 means OS-assigned: do not pass --p2p-port or expose containerPort 0.
+        let objs = render(
+            &base(json!({"port": 0})),
+            "ns",
+            &[],
+            &[],
+            &Default::default(),
+        );
+        let peer = daemon(&objs, LOADER_NAME, "gpu");
+        assert!(!args(peer).iter().any(|x| x.starts_with("--p2p-port")));
+        assert_eq!(ports(peer).len(), 1);
     }
 }

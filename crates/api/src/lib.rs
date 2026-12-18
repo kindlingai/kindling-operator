@@ -68,6 +68,13 @@ mod tests {
         let m: ModelSpec = serde_json::from_str(r#"{"recipe":{"toml":"x"}}"#).unwrap();
         assert_eq!((m.replicas, m.ranks, m.start_seq), (1, 1, 1));
         assert_eq!(m.placement.mode, PlacementMode::Manual);
+        assert!(c.model_store.p2p.is_none());
+        let p2p: P2pSpec = serde_json::from_str("{}").unwrap();
+        assert!(p2p.enabled);
+        assert!(!p2p.seed);
+        assert!(p2p.download_rate.is_none());
+        assert!(p2p.seed_rate.is_none());
+        assert!(p2p.port.is_none());
     }
 
     #[test]
