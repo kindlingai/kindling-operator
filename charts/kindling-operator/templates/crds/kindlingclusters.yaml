@@ -412,6 +412,7 @@ spec:
                   hostNetwork: false
                   image: ghcr.io/kindlingai/model-loader:0.3.2
                   mentatPreferTags: []
+                  p2p: null
                   seed: null
                 properties:
                   discovery:
@@ -450,6 +451,34 @@ spec:
                     items:
                       type: string
                     type: array
+                  p2p:
+                    description: Peer-to-peer distribution settings for `model-loader`.
+                    nullable: true
+                    properties:
+                      downloadRate:
+                        description: Cap on peer-to-peer download rate in bytes/sec (e.g. `50M`); absent or `0` disables.
+                        nullable: true
+                        type: string
+                      enabled:
+                        default: true
+                        description: Enable peer-to-peer downloads (enabled by default).
+                        type: boolean
+                      port:
+                        description: Peer-to-peer TCP listen port (`0` or absent lets `model-loader` choose an available port).
+                        format: uint16
+                        maximum: 65535.0
+                        minimum: 0.0
+                        nullable: true
+                        type: integer
+                      seed:
+                        default: false
+                        description: Opt in to seeding verified peer-to-peer weights back to the public peer-to-peer network.
+                        type: boolean
+                      seedRate:
+                        description: Cap on peer-to-peer upload/seeding rate in bytes/sec (e.g. `10M`); absent or `0` disables.
+                        nullable: true
+                        type: string
+                    type: object
                   seed:
                     description: 'Optional shared store (NAS). Absent: every node pulls from the origin itself.'
                     nullable: true

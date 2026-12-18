@@ -2,7 +2,7 @@
 
 model-loader keeps verified model segments on every node (`storeHostPath`) and serves them to Tessera over a unix socket in that directory and to other nodes over HTTP on port 7762. The operator runs it as the DaemonSet `kindling-model-loader-<class>` and gives it two ConfigMaps in the release namespace:
 
-- `kindling-model-catalog` (`catalog.toml`): every known (name, revision) and where it comes from. Built from every `KindlingWeights` and every `KindlingModel` recipe (`[weights] hf` and extra repos pinned as `owner/name@<commit>`). A model with `spec.profile` adds only the weights that profile resolves to; without one, the weights of every `[profile.*]` are added.
+- `kindling-model-catalog` (`catalog.toml`): every known (name, revision) and where it comes from. Built from every `KindlingWeights` and every `KindlingModel` recipe (`[weights] hf`, optional `[weights] magnet`, and extra repos pinned as `owner/name@<commit>`). A model with `spec.profile` adds only the weights that profile resolves to; without one, the weights of every `[profile.*]` are added.
 - `kindling-model-selection` (`<node>.toml`, one key per joined node): what each node must hold. Built from the `nodes` of each `KindlingWeights`.
 
 Loaders re-read both files every pass, so adding or editing a model never restarts a loader pod. When a loader's `/status` reports `download_control: true`, its selection may also carry `[[remove]]` entries (`id`, `model`, `revision`) that purge an exact revision the portal asked to remove (see [portal-protocol.md](portal-protocol.md#downloads)); the loader answers in `removals` and lists everything it holds in `held`. Older loaders never get the field.
@@ -24,7 +24,7 @@ status:
     pins: ["0f3a9c2b7d41e865", ...]   # one hash per catalog entry, sorted
 ```
 
-A hash covers name, revision and source, so the status carries no repository names or URLs. When the loader does not answer, `pins` is replaced by `error: loader_unreachable`.
+A hash covers name, revision and source, so the status carries no repository names, magnet URIs, or URLs. When the loader does not answer, `pins` is replaced by `error: loader_unreachable`.
 
 While a replica waits, it has `state: pending`, `reason: waiting_for_catalog`, and `catalogWait`, a list with `node`, `phase`, `reason`, `message` and, for a missing pin, `repo` and `revision`. The model gets the condition `CatalogReady` with the first reason and the message. Reasons by `phase`:
 
@@ -48,15 +48,34 @@ apiVersion: kindlingai.dev/v1alpha1
 kind: KindlingWeights
 metadata: {name: qwen3-vl-30b, namespace: kindling-system}
 spec:
-  source: {huggingFace: {repo: Qwen/Qwen3-VL-30B-A3B-Instruct-FP8}}   # or {http: {url: ...}}
-  revision: d9748a51ae66354c4dad665aab2c71f26cf2c8cd                   # pinned, required
-  include: ["*.safetensors", "*.json"]                                  # globs; both empty = everything
-  nodes: {names: [spark-5]}                                            # or {selector: {...}}; empty = catalog only
+  source:
+    huggingFace: {repo: Qwen/Qwen3-VL-30B-A3B-Instruct-FP8}              # optional with p2p
+    p2p: {magnet: "magnet:?xt=urn:btmh:1220..."}                         # optional; or {http: {url: ...}} alone
+  revision: d9748a51ae66354c4dad665aab2c71f26cf2c8cd                     # pinned, required
+  include: ["*.safetensors", "*.json"]                                   # globs; both empty = everything
+  nodes: {names: [spark-5]}                                              # or {selector: {...}}; empty = catalog only
 ```
 
-`status.nodes` mirrors the loader state per node (`bytesDone`, `bytesTotal`, `error`); the object is `Ready` when every targeted node is ready or partial. The files live at `<storeHostPath>/models/<name>/<revision>` (`status.path`). `name` defaults to the repo with `/` replaced by `--`. `segmentSizes` (`[{path, size}]`) overrides the transfer segment of a file; sizes are multiples of 4096 between 4096 and 64 MiB, otherwise the object is `InvalidSource`.
+`status.nodes` mirrors the loader state per node (`bytesDone`, `bytesTotal`, `error`); the object is `Ready` when every targeted node is ready or partial. The files live at `<storeHostPath>/models/<name>/<revision>` (`status.path`). `name` defaults to the Hugging Face repo with `/` replaced by `--`, or `metadata.name` for `http` and `p2p`-only sources. `source` accepts `huggingFace` alone, `p2p` alone, `huggingFace` and `p2p` together, or `http` alone (`http` cannot combine with `huggingFace` or `p2p`, and `p2p.magnet` must be a `magnet:?` URI with a valid `urn:btmh:1220...` or `urn:btih:...` info-hash). `segmentSizes` (`[{path, size}]`) overrides the transfer segment of a file; sizes are multiples of 4096 between 4096 and 64 MiB, otherwise the object is `InvalidSource`.
 
 Gated Hugging Face repos need `cluster.modelStore.hfTokenSecretRef`. Mount-time extras go in `cluster.modelStore.extraArgs` (for example `["--dedup=copy"]`).
+
+## Peer-to-peer distribution
+
+Peer-to-peer downloads are enabled by default in `model-loader` for catalog entries with a `p2p.magnet` URI (or `[weights].magnet` in a `KindlingModel` recipe), and seeding is off by default. Configure cluster-wide peer-to-peer behavior under `cluster.modelStore.p2p`:
+
+```yaml
+cluster:
+  modelStore:
+    p2p:
+      enabled: true                  # false passes --no-p2p to root and node loaders
+      seed: false                    # true passes --p2p-seed (opt in to public seeding)
+      downloadRate: "50M"            # --p2p-rate (optional bytes/sec cap)
+      seedRate: "10M"                # --p2p-seed-rate (optional upload cap)
+      port: 6881                     # --p2p-port and container port `p2p` (optional)
+```
+
+When `p2p.enabled` is `false`, `model-loader` receives `--no-p2p`: dual-source (`huggingFace` + `p2p`) entries fall back to Hugging Face, and `p2p`-only `KindlingWeights` objects receive condition `Ready=False` (`InvalidSource`) reporting that peer-to-peer downloads are disabled on the cluster. NAT-PMP port mapping (`--p2p-port-map`) is never enabled in Kubernetes. When `networkPolicy.enabled` is `true`, egress is already open for outbound peer-to-peer downloads; setting a non-zero `p2p.port` also exposes container port `p2p` and opens TCP ingress on that port in the `kindling-model-loader` NetworkPolicy.
 
 ## Shared NAS seed store
 

@@ -277,7 +277,7 @@ fn realtime_card(m: &KindlingModel) -> Option<serde_json::Value> {
         .profile
         .as_deref()
         .or_else(|| recipe.get("default_profile")?.as_str());
-    let (_, extra) = resolve_weights(&recipe, profile);
+    let extra = resolve_weights(&recipe, profile).extra;
     let mut card = serde_json::json!({"object": "model", "owned_by": "kindling", "realtime": true});
     if workload == kindling_api::Workload::LIVE {
         card["conversation"] = true.into();

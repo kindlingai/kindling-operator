@@ -112,6 +112,13 @@ cluster:
     discovery: K8s                    # K8s | Mentat
     # hfTokenSecretRef: {name: model-loader-hf-token, key: token}
     # extraArgs: ["--dedup=copy"]
+    # Peer-to-peer distribution (enabled by default in model-loader; seeding is off by default).
+    # p2p:
+    #   enabled: true
+    #   seed: false
+    #   downloadRate: "50M"
+    #   seedRate: "10M"
+    #   port: 6881
     # Shared read-only store (NAS) every node reads; the root mirrors origin -> NAS.
     # seed:
     #   size: 2Ti                      # retained RWX claim; use claimName instead to reuse one

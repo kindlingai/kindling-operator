@@ -1,7 +1,8 @@
 //! Reads the model-loader catalog over the loader's local socket (`GET /catalog`) and reduces it
-//! to `kindling_api::catalog_pin_hash` values, so `KindlingNode.status.catalog` names no repos or URLs.
+//! to `kindling_api::catalog_source_pin_hash` values, so `KindlingNode.status.catalog` names no
+//! repos, magnet URIs, or URLs.
 
-use kindling_api::catalog_pin_hash;
+use kindling_api::{catalog_pin_hash, catalog_source_pin_hash};
 use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
@@ -33,8 +34,8 @@ pub async fn pins(client: &reqwest::Client) -> Option<Vec<String>> {
 }
 
 fn hashes(body: &Value) -> Vec<String> {
-    fn text(v: &Value) -> &str {
-        v.as_str().unwrap_or_default()
+    fn opt_str(v: &Value) -> Option<&str> {
+        v.as_str().filter(|s| !s.is_empty())
     }
     let mut out: Vec<String> = body["models"]
         .as_array()
@@ -42,17 +43,16 @@ fn hashes(body: &Value) -> Vec<String> {
         .flatten()
         .map(|m| {
             let s = &m["source"];
-            let locator = if s["type"] == "http" {
-                &s["url"]
+            let name = m["name"].as_str().unwrap_or_default();
+            let rev = m["revision"].as_str().unwrap_or_default();
+            let repo = opt_str(&s["repo"]);
+            let url = opt_str(&s["url"]);
+            let magnet = opt_str(&s["magnet"]);
+            if repo.is_none() && url.is_none() && magnet.is_none() {
+                catalog_pin_hash(name, rev, s["type"].as_str().unwrap_or_default(), "")
             } else {
-                &s["repo"]
-            };
-            catalog_pin_hash(
-                text(&m["name"]),
-                text(&m["revision"]),
-                text(&s["type"]),
-                text(locator),
-            )
+                catalog_source_pin_hash(name, rev, repo, url, magnet)
+            }
         })
         .collect();
     out.sort_unstable();
@@ -67,13 +67,16 @@ mod tests {
 
     #[test]
     fn hashes_are_sorted_stable_and_hide_the_source() {
+        let m = format!("magnet:?xt=urn:btmh:1220{}", "a".repeat(64));
         let body = json!({"models": [
             {"name": "b", "revision": "2", "source": {"type": "http", "url": "https://files.example/x"}},
             {"name": "a--b", "revision": "1", "source": {"type": "huggingface", "repo": "a/b"}},
             {"name": "a--b", "revision": "1", "source": {"type": "huggingface", "repo": "a/b"}},
+            {"name": "p2p-only", "revision": "3", "source": {"type": "p2p", "magnet": m}},
+            {"name": "dual--m", "revision": "4", "source": {"type": "huggingface", "repo": "dual/m", "magnet": m}},
         ]});
         let h = hashes(&body);
-        assert_eq!(h.len(), 2);
+        assert_eq!(h.len(), 4);
         assert!(h.windows(2).all(|w| w[0] < w[1]));
         assert!(h.contains(&catalog_pin_hash("a--b", "1", "huggingface", "a/b")));
         assert!(h.contains(&catalog_pin_hash(
@@ -82,7 +85,18 @@ mod tests {
             "http",
             "https://files.example/x"
         )));
-        assert!(h.iter().all(|x| x.len() == 16 && !x.contains("example")));
+        assert!(h.contains(&catalog_pin_hash("p2p-only", "3", "p2p", &m)));
+        assert!(h.contains(&catalog_source_pin_hash(
+            "dual--m",
+            "4",
+            Some("dual/m"),
+            None,
+            Some(&m)
+        )));
+        assert!(
+            h.iter()
+                .all(|x| x.len() == 16 && !x.contains("example") && !x.contains("magnet"))
+        );
         assert!(hashes(&json!({})).is_empty());
     }
 }

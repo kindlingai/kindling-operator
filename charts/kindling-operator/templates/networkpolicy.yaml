@@ -54,6 +54,12 @@ spec:
         {{- end }}
       ports:
         - {protocol: TCP, port: 7762}
+    {{- with .Values.cluster.modelStore.p2p }}
+    {{- if and .port (or (not (hasKey . "enabled")) .enabled) }}
+    - ports:
+        - {protocol: TCP, port: {{ .port }}}
+    {{- end }}
+    {{- end }}
 ---
 # Tessera model pods (single-box; hostNetwork rank pods are not covered).
 apiVersion: networking.k8s.io/v1

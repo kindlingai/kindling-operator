@@ -236,6 +236,7 @@ fn current(live: &Value, want: &Value) -> bool {
     let (l, w) = (&live["spec"], &want["spec"]);
     l["source"]["huggingFace"]["repo"] == w["source"]["huggingFace"]["repo"]
         && l["source"]["http"].is_null()
+        && l["source"]["p2p"].is_null()
         && l["revision"] == w["revision"]
         && l["name"].as_str().is_none_or(str::is_empty)
         && sorted(&l["include"]) == sorted(&w["include"])
@@ -394,6 +395,7 @@ fn importable(w: &Value) -> bool {
     valid_repo(&repo)
         && valid_revision(&revision)
         && s["source"]["http"].is_null()
+        && s["source"]["p2p"].is_null()
         && s["name"]
             .as_str()
             .is_none_or(|n| n.is_empty() || n == model_name(&repo))
