@@ -149,6 +149,18 @@ High-availability rollouts: when HA is enabled for a single-rank `Auto` model (w
 
 Pinning a replica to named nodes from the portal is not part of this protocol. `KindlingModel.spec.placement.nodes` already carries such a list for hand-written models; a later optional `nodes` field on a desired deployment would map onto it unchanged.
 
+## Lending
+
+This operator version does not send or act on the lending fields yet.
+
+The optional sync request field `lend` contains `enabled` and `sessions`. Consent comes from `KindlingCluster.spec.lend.enabled` (Helm `cluster.lend.enabled`, default `false`). Each session reports `{id, state, reason, host_key, node}` until the portal drops it. The node is `null` until placement.
+
+The portal sends `desired.lend` only with consent and complete portal configuration. It contains `relay_url`, `relay_public_key`, `nodes` and `sessions`. Each session specifies `{id, label, class, image, memory_bytes, expires_at, token, evict}`. The node list limits new placements only. The portal uses `reclaim` to end existing sessions. If `desired.lend` or a session disappears, the operator deletes the affected Pods immediately.
+
+The operator picks the first eligible node by name from `nodes`. Its `status.nodeClass` must match the requested class. The node must be Ready and schedulable with an empty `status.reservedFor`. It must have no model Pod or Pod requesting the GPU. The class must provide GPU access by resource or runtime class without privilege. The operator reserves the node with `status.reservedFor = "lend/<session id>"` until the session ends. If none fits, it reports `failed` with reason `no_idle_node` and never retries.
+
+Each session gets one Pod named `kindling-lend-<16 hex of the session id>` in the release namespace. Only images starting with `ghcr.io/kindlingai/lend:` are allowed. The Pod never restarts. A non-null `memory_bytes` sets both the memory request and limit. Its `/work` is ephemeral. A read-only ConfigMap at `/run/kindling` supplies session and eviction files. The operator reports `running` once the Pod is Running and it has read the SSH host key from the Pod log. It records the final state in the ConfigMap until the portal drops the session.
+
 ## Usage
 
 Gateways only route and count. Each gateway pod serves `GET :9090/internal/usage` (reachable by the operator only, see [security.md](security.md)) with its boot id and sealed 5-minute buckets. The operator sums request counters across gateway boot ids, joins them with token counts it scrapes from each running model's `/metrics` (`tessera:prompt_tokens_total`, `tessera:generation_tokens_total` and `tessera:prompt_tokens_cached_total`, using the internal key), and sends the result as `buckets`, resending a bucket only when it changed and acknowledging the token store after a successful sync. Cached prompt tokens are a subset of prompt tokens. An engine that omits the cached counter reports 0.
