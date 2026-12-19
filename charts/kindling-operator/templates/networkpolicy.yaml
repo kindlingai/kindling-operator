@@ -47,8 +47,10 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
-        # every pod of this namespace: peers, the operator, hand-written Tessera pods
-        - podSelector: {}
+        # Namespace peers, the operator and hand-written Tessera pods, excluding lending sessions.
+        - podSelector:
+            matchExpressions:
+              - {key: kindlingai.dev/lend-session, operator: DoesNotExist}
         {{- with .Values.networkPolicy.modelLoader.extraFrom }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
