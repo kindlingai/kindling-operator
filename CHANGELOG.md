@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.30](https://github.com/kindlingai/kindling-operator/compare/v0.3.29...v0.3.30) (2026-12-19)
+
+
+### Features
+
+* **operator:** take routes and recipe keys from the cluster's engine ([#86](https://github.com/kindlingai/kindling-operator/issues/86)) ([0fb33ab](https://github.com/kindlingai/kindling-operator/commit/0fb33abfcbdbd77a99483f71e1a2d231efc68be3))
+
 ## [0.3.29](https://github.com/kindlingai/kindling-operator/compare/v0.3.28...v0.3.29) (2026-12-18)
 
 
