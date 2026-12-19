@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.32](https://github.com/kindlingai/kindling-operator/compare/v0.3.31...v0.3.32) (2026-12-19)
+
+
+### Features
+
+* **operator:** tunnel SSH to GPU lending sessions ([#94](https://github.com/kindlingai/kindling-operator/issues/94)) ([2cf1f73](https://github.com/kindlingai/kindling-operator/commit/2cf1f73538c204ef8d71106768dce99c140936eb))
+
 ## [0.3.31](https://github.com/kindlingai/kindling-operator/compare/v0.3.30...v0.3.31) (2026-12-19)
 
 

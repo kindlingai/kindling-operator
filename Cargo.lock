@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-api"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "hex",
  "k8s-openapi",
@@ -1593,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-fake-engine"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "serde_json",
  "tokio",
@@ -1602,7 +1602,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-gateway"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-node-agent"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-operator"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
