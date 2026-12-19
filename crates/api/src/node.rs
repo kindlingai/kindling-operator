@@ -168,6 +168,12 @@ pub struct Inventory {
     pub disk: Option<StoreDisk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tesserax_version: Option<String>,
+    /// `schema`, `routes` and `recipe` of `tesserax --cli-json`, asked of the cluster's engine
+    /// image on this node. The operator and the gateway take the engine's routes and the recipe
+    /// keys a shared recipe may set from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
+    pub engine_surface: Option<serde_json::Value>,
 }
 
 /// Static facts of the filesystem under the node agent's `STORE_PATH`; free space is

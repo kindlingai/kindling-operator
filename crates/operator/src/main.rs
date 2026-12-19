@@ -70,7 +70,16 @@ async fn infrastructure(
         keep.insert(name(obj));
         ctx.apply(cluster, obj.clone()).await?;
     }
-    let moving = handoff::reconcile(ctx, cluster, &rendered, nodes, kube_nodes, pods).await?;
+    let moving = handoff::reconcile(
+        ctx,
+        cluster,
+        &rendered,
+        nodes,
+        kube_nodes,
+        pods,
+        &handoff::GROUPS,
+    )
+    .await?;
     for kind in ["Deployment", "ConfigMap"] {
         for obj in ctx.list(kind).await? {
             let id = name(&obj);
@@ -161,6 +170,43 @@ async fn reconcile(
     window.apply_to_spec(&mut spec);
     let (engine_condition, pending) = updates.resolve(ctx, cluster, &mut spec).await?;
     let mut nodes = nodes::join(ctx, &spec, &kube_nodes).await?;
+    // Before anything validates a recipe: the engine says which recipe keys are allowed.
+    let surface = gateway::engine_surface(&nodes);
+    gateway::adopt_engine_surface(surface.as_deref());
+    if surface.is_none() && !nodes.is_empty() {
+        // No agent has reported the engine's recipe keys yet (first pass after an upgrade, or a
+        // new cluster), so every recipe that sets a serve key would look invalid. Roll the node
+        // agents, which ask the engine, and leave models and weights alone until one reports.
+        let agents: Vec<Value> = infra::render(&spec, &ctx.ns, &[], &nodes, &Default::default())
+            .into_iter()
+            .filter(|o| o["kind"] == "DaemonSet" && name(o).starts_with(infra::AGENT_NAME))
+            .collect();
+        for agent in &agents {
+            ctx.apply(cluster, agent.clone()).await?;
+        }
+        // Labels the nodes for their agent DaemonSet; the other groups stay as they are.
+        cluster["spec"] = spec;
+        handoff::reconcile(
+            ctx,
+            cluster,
+            &agents,
+            &mut nodes,
+            &kube_nodes,
+            &pods,
+            &handoff::GROUPS[..1],
+        )
+        .await?;
+        warn!(
+            "waiting for a node agent to report the engine surface (needs tesserax 0.8.3 or later)"
+        );
+        let status = &cluster["status"];
+        ctx.status(
+            cluster,
+            json!({"conditions":[condition(status,"Ready",false,"EngineSurfaceUnknown")]}),
+        )
+        .await?;
+        return Ok(());
+    }
     infra::prefer_seed(&mut spec, &nodes);
     cluster["spec"] = spec;
     reports
@@ -197,11 +243,12 @@ async fn reconcile(
         desired,
         &reports.loaders,
         reports.root.as_ref(),
-        portal.purge_allowed(),
+        // Without the engine's recipe keys a recipe's weights cannot be told from unused ones.
+        portal.purge_allowed() && surface.is_some(),
     )
     .await?;
     infrastructure(ctx, cluster, &mut nodes, &kube_nodes, &pods, desired, &root).await?;
-    gateway::reconcile(ctx, cluster, desired).await?;
+    gateway::reconcile(ctx, cluster, desired, surface.as_deref()).await?;
     encoder::reconcile(ctx, cluster, &mut nodes, &models, &pods, portal).await?;
     models.sort_by_key(|m| {
         models::validate(m, cluster, &nodes, desired).is_err() || m["catalogConflict"] == true

@@ -62,6 +62,14 @@ async fn fence(ctx: &Context, ds: &Value, key: &str) -> Result<bool> {
     Ok(ds["metadata"]["generation"] == ds["status"]["observedGeneration"])
 }
 
+/// Every DaemonSet group: `(app, node label)`.
+pub const GROUPS: [(&str, &str); 3] = [
+    (infra::AGENT_NAME, infra::AGENT_GROUP),
+    (infra::LOADER_NAME, infra::LOADER_GROUP),
+    (infra::MENTAT_NAME, infra::MENTAT_GROUP),
+];
+
+/// Moves nodes between the DaemonSets of `groups`; `rendered` must hold every DaemonSet of them.
 pub async fn reconcile(
     ctx: &Context,
     cluster: &Value,
@@ -69,14 +77,11 @@ pub async fn reconcile(
     nodes: &mut [Value],
     kube_nodes: &[Value],
     pods: &[Value],
+    groups: &[(&str, &str)],
 ) -> Result<bool> {
     let sets = ctx.list("DaemonSet").await?;
     let mut mesh_moving = false;
-    for (app, key) in [
-        (infra::AGENT_NAME, infra::AGENT_GROUP),
-        (infra::LOADER_NAME, infra::LOADER_GROUP),
-        (infra::MENTAT_NAME, infra::MENTAT_GROUP),
-    ] {
+    for &(app, key) in groups {
         let mut legacy = vec![];
         let mut busy = false;
         for ds in sets

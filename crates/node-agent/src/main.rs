@@ -77,6 +77,14 @@ async fn main() -> Result<()> {
     let store = PathBuf::from(std::env::var("STORE_PATH").unwrap_or_else(|_| STORE_DEFAULT.into()));
     let loader = catalog::client(&store)?;
     let version = tesserax_version().await;
+    // Written by the `engine-surface` init container, which runs the cluster's engine image.
+    let surface = std::env::var("ENGINE_CLI_JSON")
+        .ok()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| status::engine_surface(&bytes));
+    if surface.is_none() {
+        tracing::warn!("no engine surface: the operator will reject recipes that set serve keys");
+    }
     let mut sent = Sent::default();
     let mut inventory: Option<Value> = None;
     let mut tick = tokio::time::interval(INTERVAL);
@@ -108,6 +116,7 @@ async fn main() -> Result<()> {
                     &version,
                     detect_backend_native(),
                     hw::disk(&store),
+                    surface.as_ref(),
                 ));
                 Some(Live {
                     host_available_bytes: host_available_bytes(),
