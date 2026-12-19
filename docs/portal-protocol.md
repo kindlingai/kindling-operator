@@ -151,7 +151,8 @@ Pinning a replica to named nodes from the portal is not part of this protocol. `
 
 ## Lending
 
-This operator version does not send or act on the lending fields yet.
+The operator reports lending sessions and reconciles them against `desired.lend`.
+For each running session, the operator opens an outbound tunnel to the relay and forwards SSH connections to port 22 on the Pod, keeping the tunnel open during eviction until the session ends.
 
 The optional sync request field `lend` contains `enabled` and `sessions`. Consent comes from `KindlingCluster.spec.lend.enabled` (Helm `cluster.lend.enabled`, default `false`). Each session reports `{id, state, reason, host_key, node}` until the portal drops it. The node is `null` until placement.
 

@@ -1464,8 +1464,8 @@ dependencies = [
 
 [[package]]
 name = "kindling"
-version = "0.7.5"
-source = "git+https://github.com/kindlingai/cli?tag=v0.7.5#4a67936440757e5f81f6c3e12c864e75c976a268"
+version = "0.7.6"
+source = "git+https://github.com/kindlingai/cli?tag=v0.7.6#f29dc7c09fe04c061d45f6316ad483862feb9ad0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1475,19 +1475,18 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "futures-util",
- "hmac",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
- "junction",
+ "kindling-components",
+ "kindling-core",
+ "kindling-daemon",
+ "kindling-runtime",
  "libc",
- "ml-dsa",
- "multer",
  "nix",
  "rand 0.9.5",
  "reqwest",
- "rustls",
  "semver",
  "serde",
  "serde_json",
@@ -1514,6 +1513,82 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "toml",
+]
+
+[[package]]
+name = "kindling-components"
+version = "0.7.6"
+source = "git+https://github.com/kindlingai/cli?tag=v0.7.6#f29dc7c09fe04c061d45f6316ad483862feb9ad0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "flate2",
+ "futures-util",
+ "hmac",
+ "http",
+ "kindling-core",
+ "ml-dsa",
+ "nix",
+ "rand 0.9.5",
+ "reqwest",
+ "rustls",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "sysinfo",
+ "tar",
+ "tokio",
+ "tokio-tungstenite",
+ "toml",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "kindling-core"
+version = "0.7.6"
+source = "git+https://github.com/kindlingai/cli?tag=v0.7.6#f29dc7c09fe04c061d45f6316ad483862feb9ad0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "junction",
+ "nix",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "kindling-daemon"
+version = "0.7.6"
+source = "git+https://github.com/kindlingai/cli?tag=v0.7.6#f29dc7c09fe04c061d45f6316ad483862feb9ad0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "kindling-components",
+ "kindling-core",
+ "kindling-runtime",
+ "multer",
+ "nix",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "sysinfo",
+ "tokio",
 ]
 
 [[package]]
@@ -1590,6 +1665,26 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "kindling-runtime"
+version = "0.7.6"
+source = "git+https://github.com/kindlingai/cli?tag=v0.7.6#f29dc7c09fe04c061d45f6316ad483862feb9ad0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures-util",
+ "http",
+ "kindling-components",
+ "kindling-core",
+ "rand 0.9.5",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

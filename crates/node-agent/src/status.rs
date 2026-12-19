@@ -186,6 +186,8 @@ mod tests {
 
     fn machine(backend: &str, shares: bool, device_mem: u64) -> MachineProbe {
         MachineProbe {
+            class: String::new(),
+            ram_step: 0,
             inventory: MachineInventory {
                 hostname: "h".into(),
                 os: "linux".into(),

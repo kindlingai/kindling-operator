@@ -188,13 +188,13 @@ pub async fn records(ctx: &Context, cluster: &Value) -> Result<BTreeMap<String, 
         .collect())
 }
 
-fn phase<'a>(cm: &Value, pods: &'a [Value]) -> Option<&'a Value> {
+fn pod_status<'a>(cm: &Value, pods: &'a [Value]) -> Option<&'a Value> {
     pods.iter()
         .find(|p| {
             name(p) == name(cm)
                 && p["metadata"]["labels"][SESSION] == cm["metadata"]["annotations"][SESSION]
         })
-        .map(|p| &p["status"]["phase"])
+        .map(|p| &p["status"])
 }
 
 fn gone(phase: Option<&Value>) -> bool {
@@ -208,7 +208,7 @@ pub fn report(records: &BTreeMap<String, Value>, pods: &[Value]) -> Result<Vec<V
             continue;
         }
         let key = &cm["data"]["host_key"];
-        let phase = phase(cm, pods);
+        let phase = pod_status(cm, pods).map(|status| &status["phase"]);
         let state = if let Some(end) = cm["data"]["ended"].as_str() {
             serde_json::from_str(end)?
         } else if gone(phase) {
@@ -254,12 +254,40 @@ fn reservation(current: &str, session: Option<&str>, pods: &[Value]) -> Option<S
     session.map(|id| format!("lend/{id}"))
 }
 
+pub type Tunnels = BTreeMap<String, (String, tokio::task::JoinHandle<()>)>;
+
+fn tunnel_targets<'a>(
+    sessions: &'a [Value],
+    records: &BTreeMap<String, Value>,
+    pods: &[Value],
+) -> BTreeMap<&'a str, (String, &'a str, &'a str)> {
+    sessions
+        .iter()
+        .filter_map(|s| {
+            let id = s["id"].as_str()?;
+            suffix(id)?;
+            let cm = records.get(id)?;
+            let status = pod_status(cm, pods)?;
+            if status["phase"] != "Running"
+                || !cm["data"]["host_key"].is_string()
+                || !cm["data"]["ended"].is_null()
+            {
+                return None;
+            }
+            let ip = status["podIP"].as_str()?.parse().ok()?;
+            let target = std::net::SocketAddr::new(ip, 22).to_string();
+            Some((id, (target, s["label"].as_str()?, s["token"].as_str()?)))
+        })
+        .collect()
+}
+
 pub async fn reconcile(
     ctx: &Context,
     cluster: &Value,
     nodes: &mut [Value],
     pods: &[Value],
     desired: &Value,
+    tunnels: &mut Tunnels,
 ) -> Result<()> {
     let spec = &cluster["spec"];
     let lend = if spec["lend"]["enabled"] == true {
@@ -268,7 +296,7 @@ pub async fn reconcile(
         &Value::Null
     };
     let sessions = array(&lend["sessions"]);
-    let records = records(ctx, cluster).await?;
+    let mut records = records(ctx, cluster).await?;
     let now = chrono::Utc::now().timestamp();
     let wanted = |id: &str| {
         suffix(id)?;
@@ -296,7 +324,7 @@ pub async fn reconcile(
         ..Default::default()
     };
     let api: Api<k8s_openapi::api::core::v1::Pod> = Api::namespaced(ctx.client.clone(), &ctx.ns);
-    for (id, cm) in &records {
+    for (id, cm) in &mut records {
         let Some(s) = wanted(id) else {
             ctx.delete("ConfigMap", name(cm), false).await?;
             continue;
@@ -304,7 +332,7 @@ pub async fn reconcile(
         if !cm["data"]["ended"].is_null() {
             continue;
         }
-        let phase = phase(cm, pods);
+        let phase = pod_status(cm, pods).map(|status| &status["phase"]);
         if gone(phase) {
             ctx.patch(
                 "ConfigMap",
@@ -357,10 +385,11 @@ pub async fn reconcile(
                 Err(kube::Error::Api(e)) if e.code == 404 => (),
                 Err(e) => return Err(e.into()),
             }
+            cm["data"]["ended"] = json!(end.to_string());
             ctx.patch(
                 "ConfigMap",
                 name(cm),
-                json!({"data":{"ended":end.to_string()}}),
+                json!({"data":{"ended":cm["data"]["ended"]}}),
             )
             .await?;
             continue;
@@ -376,6 +405,34 @@ pub async fn reconcile(
         {
             ctx.patch("ConfigMap", name(cm), json!({"data":{"host_key":key}}))
                 .await?;
+            cm["data"]["host_key"] = json!(key);
+        }
+    }
+    let relay = lend["relay_url"].as_str();
+    let targets = tunnel_targets(sessions, &records, pods);
+    tunnels.retain(|id, (target, task)| {
+        let keep = relay.is_some()
+            && !task.is_finished()
+            && targets
+                .get(id.as_str())
+                .is_some_and(|(addr, _, _)| addr == target);
+        if !keep {
+            task.abort();
+        }
+        keep
+    });
+    if let Some(url) = relay {
+        for (id, (target, label, token)) in targets {
+            tunnels.entry(id.to_owned()).or_insert_with(|| {
+                let task = tokio::spawn(kindling::lend_tunnel::run_tunnel(
+                    url.to_owned(),
+                    id.to_owned(),
+                    label.to_owned(),
+                    token.to_owned(),
+                    target.clone(),
+                ));
+                (target, task)
+            });
         }
     }
     let mut seen: BTreeSet<_> = records.keys().map(String::as_str).collect();
@@ -614,6 +671,38 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn session_tunnels() {
+        let mut s = session();
+        s["token"] = json!("token");
+        let id = s["id"].as_str().unwrap();
+        let cm = record(suffix(id).unwrap(), &Value::Null, &s, Ok("a"));
+        let mut pods = [pod("ns", &cm, &s, &gpu_class())];
+        let mut records = BTreeMap::from([(id.to_owned(), cm)]);
+        let sessions = std::slice::from_ref(&s);
+        pods[0]["status"] = json!({"phase":"Running","podIP":"10.0.0.7"});
+        assert!(tunnel_targets(sessions, &records, &pods).is_empty());
+        records.get_mut(id).unwrap()["data"]["host_key"] = json!("ssh-ed25519 AAAA");
+        assert_eq!(
+            tunnel_targets(sessions, &records, &pods)[id].0,
+            "10.0.0.7:22"
+        );
+        assert!(tunnel_targets(&[], &records, &pods).is_empty());
+        assert!(tunnel_targets(sessions, &records, &[]).is_empty());
+        pods[0]["status"]["phase"] = json!("Pending");
+        assert!(tunnel_targets(sessions, &records, &pods).is_empty());
+        pods[0]["status"] = json!({"phase":"Running"});
+        assert!(tunnel_targets(sessions, &records, &pods).is_empty());
+        pods[0]["status"]["podIP"] = json!("10.0.0.8");
+        records.get_mut(id).unwrap()["data"]["eviction.json"] = json!("{}");
+        assert_eq!(
+            tunnel_targets(sessions, &records, &pods)[id].0,
+            "10.0.0.8:22"
+        );
+        records.get_mut(id).unwrap()["data"]["ended"] = json!("{}");
+        assert!(tunnel_targets(sessions, &records, &pods).is_empty());
     }
 
     #[test]

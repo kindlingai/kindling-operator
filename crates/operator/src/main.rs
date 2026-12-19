@@ -106,6 +106,7 @@ async fn reconcile(
     reports: &mut nodes::Reports,
     portal: &mut portal::Portal,
     updates: &mut engine::Updates,
+    tunnels: &mut lend::Tunnels,
 ) -> Result<()> {
     let mut clusters = ctx.list("KindlingCluster").await?;
     for obj in clusters.iter().filter(|o| name(o) != "default") {
@@ -116,6 +117,9 @@ async fn reconcile(
         .await?;
     }
     let Some(cluster) = clusters.iter_mut().find(|o| name(o) == "default") else {
+        for (_, task) in std::mem::take(tunnels).into_values() {
+            task.abort();
+        }
         return Ok(());
     };
     // Nothing else may write this cluster's status before the default is recorded and
@@ -251,7 +255,7 @@ async fn reconcile(
     infrastructure(ctx, cluster, &mut nodes, &kube_nodes, &pods, desired, &root).await?;
     gateway::reconcile(ctx, cluster, desired, surface.as_deref()).await?;
     encoder::reconcile(ctx, cluster, &mut nodes, &models, &pods, portal).await?;
-    lend::reconcile(ctx, cluster, &mut nodes, &pods, desired).await?;
+    lend::reconcile(ctx, cluster, &mut nodes, &pods, desired, tunnels).await?;
     models.sort_by_key(|m| {
         models::validate(m, cluster, &nodes, desired).is_err() || m["catalogConflict"] == true
     });
@@ -395,9 +399,11 @@ async fn main() -> Result<()> {
     let mut reports = nodes::Reports::default();
     let mut portal = portal::Portal::default();
     let mut updates = engine::Updates::default();
+    let mut tunnels = lend::Tunnels::new();
     info!(namespace = ctx.ns, "starting reconciliation");
     loop {
-        if let Err(e) = reconcile(&ctx, &mut reports, &mut portal, &mut updates).await {
+        if let Err(e) = reconcile(&ctx, &mut reports, &mut portal, &mut updates, &mut tunnels).await
+        {
             warn!("reconcile: {e:#}");
         }
         tokio::select! {_=rx.recv()=>tokio::time::sleep(Duration::from_secs(1)).await,_=tokio::time::sleep(Duration::from_secs(5))=>()}
