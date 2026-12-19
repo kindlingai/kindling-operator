@@ -70,7 +70,16 @@ async fn infrastructure(
         keep.insert(name(obj));
         ctx.apply(cluster, obj.clone()).await?;
     }
-    let moving = handoff::reconcile(ctx, cluster, &rendered, nodes, kube_nodes, pods).await?;
+    let moving = handoff::reconcile(
+        ctx,
+        cluster,
+        &rendered,
+        nodes,
+        kube_nodes,
+        pods,
+        &handoff::GROUPS,
+    )
+    .await?;
     for kind in ["Deployment", "ConfigMap"] {
         for obj in ctx.list(kind).await? {
             let id = name(&obj);
@@ -168,12 +177,25 @@ async fn reconcile(
         // No agent has reported the engine's recipe keys yet (first pass after an upgrade, or a
         // new cluster), so every recipe that sets a serve key would look invalid. Roll the node
         // agents, which ask the engine, and leave models and weights alone until one reports.
-        let agents = infra::render(&spec, &ctx.ns, &[], &nodes, &Default::default())
+        let agents: Vec<Value> = infra::render(&spec, &ctx.ns, &[], &nodes, &Default::default())
             .into_iter()
-            .filter(|o| o["kind"] == "DaemonSet" && name(o).starts_with(infra::AGENT_NAME));
-        for agent in agents {
-            ctx.apply(cluster, agent).await?;
+            .filter(|o| o["kind"] == "DaemonSet" && name(o).starts_with(infra::AGENT_NAME))
+            .collect();
+        for agent in &agents {
+            ctx.apply(cluster, agent.clone()).await?;
         }
+        // Labels the nodes for their agent DaemonSet; the other groups stay as they are.
+        cluster["spec"] = spec;
+        handoff::reconcile(
+            ctx,
+            cluster,
+            &agents,
+            &mut nodes,
+            &kube_nodes,
+            &pods,
+            &handoff::GROUPS[..1],
+        )
+        .await?;
         warn!(
             "waiting for a node agent to report the engine surface (needs tesserax 0.8.3 or later)"
         );
