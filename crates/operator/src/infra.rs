@@ -339,7 +339,9 @@ fn node_agent(spec: &Value, class: &Value, ns: &str) -> Value {
         env_from_node("NODE_NAME", "spec.nodeName"),
         json!({"name": "STATE_PATH", "value": "/var/lib/kindling"}),
         json!({"name": "STORE_PATH", "value": "/store"}),
+        json!({"name": "ENGINE_CLI_JSON", "value": "/engine/cli.json"}),
     ];
+    let engine = str_at(spec, "/engine/image").unwrap_or(kindling_api::DEFAULT_ENGINE_IMAGE);
     if !no_gpu {
         env.push(json!({"name": "NVIDIA_VISIBLE_DEVICES", "value": "all"}));
         env.push(json!({"name": "NVIDIA_DRIVER_CAPABILITIES", "value": "compute,utility"}));
@@ -350,6 +352,18 @@ fn node_agent(spec: &Value, class: &Value, ns: &str) -> Value {
         ("hostNetwork".into(), json!(true)),
         ("hostPID".into(), json!(true)),
         ("dnsPolicy".into(), json!("ClusterFirstWithHostNet")),
+        // The engine the models run says which routes it serves and which recipe keys a shared
+        // recipe may set; the agent reports that. A new engine image rolls the DaemonSet.
+        (
+            "initContainers".into(),
+            json!([{
+                "name": "engine-surface",
+                "image": engine,
+                "command": ["sh", "-c", "tesserax --cli-json > /engine/cli.json || rm -f /engine/cli.json"],
+                "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}},
+                "volumeMounts": [{"name": "engine", "mountPath": "/engine"}],
+            }]),
+        ),
         // No memory limit: `tesserax machine` must see host memory, not a cgroup cap.
         (
             "containers".into(),
@@ -364,6 +378,7 @@ fn node_agent(spec: &Value, class: &Value, ns: &str) -> Value {
                     {"name": "store", "mountPath": "/store", "readOnly": true},
                     {"name": "sys", "mountPath": "/sys", "readOnly": true},
                     {"name": "dev", "mountPath": "/dev"},
+                    {"name": "engine", "mountPath": "/engine", "readOnly": true},
                 ],
             }]),
         ),
@@ -374,6 +389,7 @@ fn node_agent(spec: &Value, class: &Value, ns: &str) -> Value {
                 {"name": "store", "hostPath": {"path": store, "type": "DirectoryOrCreate"}},
                 {"name": "sys", "hostPath": {"path": "/sys"}},
                 {"name": "dev", "hostPath": {"path": "/dev"}},
+                {"name": "engine", "emptyDir": {}},
             ]),
         ),
     ]);
@@ -1228,6 +1244,35 @@ mod tests {
         assert_ne!(
             ds["spec"]["template"]["metadata"]["annotations"][TEMPLATE_HASH],
             h0
+        );
+    }
+
+    #[test]
+    fn node_agent_asks_the_cluster_engine_image_for_its_surface() {
+        let spec =
+            json!({"engine": {"image": "reg/tessera:9.9.9"}, "nodeClasses": [{"name": "gpu"}]});
+        let objs = render(&spec, "ns", &[], &[], &Default::default());
+        let pod = &daemon(&objs, AGENT_NAME, "gpu")["spec"]["template"]["spec"];
+        let init = &pod["initContainers"][0];
+        assert_eq!(init["image"], "reg/tessera:9.9.9");
+        assert!(
+            init["command"][2]
+                .as_str()
+                .unwrap()
+                .contains("tesserax --cli-json > /engine/cli.json")
+        );
+        let env = pod["containers"][0]["env"].as_array().unwrap();
+        assert!(
+            env.iter()
+                .any(|e| e["name"] == "ENGINE_CLI_JSON" && e["value"] == "/engine/cli.json")
+        );
+
+        let spec = json!({"nodeClasses": [{"name": "gpu"}]});
+        let objs = render(&spec, "ns", &[], &[], &Default::default());
+        let pod = &daemon(&objs, AGENT_NAME, "gpu")["spec"]["template"]["spec"];
+        assert_eq!(
+            pod["initContainers"][0]["image"],
+            kindling_api::DEFAULT_ENGINE_IMAGE
         );
     }
 

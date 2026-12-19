@@ -48,6 +48,7 @@ fn main() {
     match args.get(i).map(String::as_str) {
         Some("machine") => machine(),
         Some("--version") => println!("tesserax 0.7.2"),
+        Some("--cli-json") => println!("{}", cli_json()),
         // The compactMemory init container runs this; nothing to compact here.
         Some("compact-memory") => {}
         Some("serve") => tokio::runtime::Runtime::new()
@@ -61,6 +62,16 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+/// What this fake serves, in the shape of `tesserax --cli-json`: the node agent reports it and
+/// the gateway routes by it.
+fn cli_json() -> Value {
+    json!({
+        "schema": 1,
+        "routes": [{"method": "POST", "path": "/v1/chat/completions", "workload": "llm", "generation": true}],
+        "recipe": {"remote_allow": ["served_model_name"], "remote_checked": [], "remote_extra": []},
+    })
 }
 
 fn machine() {

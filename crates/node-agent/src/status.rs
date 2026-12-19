@@ -48,6 +48,7 @@ pub fn inventory(
     tesserax_version: &str,
     detected_backend: &str,
     disk: Option<Value>,
+    engine_surface: Option<&Value>,
 ) -> Value {
     let i = &probe.inventory;
     let mut v = json!({
@@ -69,7 +70,22 @@ pub fn inventory(
     if let Some(d) = disk {
         v["disk"] = d;
     }
+    if let Some(s) = engine_surface {
+        v["engineSurface"] = s.clone();
+    }
     v
+}
+
+/// The parts of `tesserax --cli-json` the operator and the gateway read; `None` when the output
+/// is not a JSON object.
+pub fn engine_surface(cli_json: &[u8]) -> Option<Value> {
+    let doc: Value = serde_json::from_slice(cli_json).ok()?;
+    let doc = doc.as_object()?;
+    let kept = ["schema", "routes", "recipe"]
+        .into_iter()
+        .filter_map(|k| Some((k.to_owned(), doc.get(k)?.clone())))
+        .collect();
+    Some(Value::Object(kept))
 }
 
 /// `sys` and `dev` are `/sys` and `/dev`.
@@ -191,25 +207,31 @@ mod tests {
     #[test]
     fn inventory_names_topology_runtime_and_disk() {
         let disk = json!({"path": "/store", "totalBytes": 9, "fsType": "xfs"});
-        let v = inventory(&machine("cuda", true, 8), "1", "cuda", Some(disk.clone()));
+        let v = inventory(
+            &machine("cuda", true, 8),
+            "1",
+            "cuda",
+            Some(disk.clone()),
+            None,
+        );
         assert_eq!(v["memoryTopology"], "unified");
         assert_eq!(v["backendSupported"], true);
         assert_eq!(v["backendDetected"], "cuda");
         assert_eq!(v["hostname"], "h");
         assert_eq!(v["disk"], disk);
-        let v = inventory(&machine("rocm", false, 8), "1", "host", None);
+        let v = inventory(&machine("rocm", false, 8), "1", "host", None, None);
         assert_eq!(v["memoryTopology"], "discrete");
         assert_eq!(v["backendDetected"], "host");
         assert!(v.get("disk").is_none());
         // Metal is unified even if the probe forgot the flag; no GPU memory is `none`.
         assert_eq!(
-            inventory(&machine("metal", false, 8), "1", "metal", None)["memoryTopology"],
+            inventory(&machine("metal", false, 8), "1", "metal", None, None)["memoryTopology"],
             "unified"
         );
-        let v = inventory(&machine("host", false, 0), "1", "host", None);
+        let v = inventory(&machine("host", false, 0), "1", "host", None, None);
         assert_eq!(v["memoryTopology"], "none");
         assert_eq!(v["backendSupported"], true);
-        let v = inventory(&machine("unknown", false, 0), "1", "unknown", None);
+        let v = inventory(&machine("unknown", false, 0), "1", "unknown", None, None);
         assert_eq!(v["memoryTopology"], "none");
         assert_eq!(v["backendSupported"], false);
     }
@@ -295,5 +317,25 @@ mod tests {
         let mut gone = snap(0);
         gone.live = None;
         assert!(sent.due(&gone, t));
+    }
+
+    #[test]
+    fn engine_surface_keeps_only_what_the_operator_reads() {
+        let cli = br#"{"schema":1,"commands":["serve"],"routes":[{"path":"/v1/x"}],"recipe":{"remote_allow":["a"]}}"#;
+        let surface = engine_surface(cli).unwrap();
+        assert_eq!(
+            surface,
+            json!({"schema": 1, "routes": [{"path": "/v1/x"}], "recipe": {"remote_allow": ["a"]}})
+        );
+        let v = inventory(
+            &machine("host", false, 0),
+            "1",
+            "host",
+            None,
+            Some(&surface),
+        );
+        assert_eq!(v["engineSurface"], surface);
+        assert_eq!(engine_surface(b"not json"), None);
+        assert_eq!(engine_surface(b"[]"), None);
     }
 }

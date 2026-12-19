@@ -1,0 +1,5 @@
+# Tests have no engine to ask, so they read the latest Tessera release's cli.json:
+#   curl -fsSL -o target/tessera-cli.json https://github.com/kindlingai/tessera/releases/latest/download/cli.json
+# It is never committed. In a cluster the node agent reports the engine's own answer.
+[env]
+KINDLING_TESSERA_CLI_JSON = { value = "target/tessera-cli.json", relative = true }

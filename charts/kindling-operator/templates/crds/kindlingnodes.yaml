@@ -236,6 +236,12 @@ spec:
                   driver:
                     nullable: true
                     type: string
+                  engineSurface:
+                    description: |-
+                      `schema`, `routes` and `recipe` of `tesserax --cli-json`, asked of the cluster's engine
+                      image on this node. The operator and the gateway take the engine's routes and the recipe
+                      keys a shared recipe may set from here.
+                    x-kubernetes-preserve-unknown-fields: true
                   hostMemoryBytes:
                     format: uint64
                     minimum: 0.0

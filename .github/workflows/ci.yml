@@ -36,6 +36,13 @@ jobs:
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      # Tests have no engine to ask; .cargo/config.toml points them at this file.
+      - name: Fetch the latest Tessera cli.json
+        run: |
+          mkdir -p target
+          curl -fsSL --retry 3 --retry-all-errors -o target/tessera-cli.json \
+            https://github.com/kindlingai/tessera/releases/latest/download/cli.json
+
       - name: test
         run: cargo test --locked
 
