@@ -63,6 +63,7 @@ mod tests {
         assert_eq!(c.failover_after_seconds, 120);
         assert_eq!(c.gateway.replicas, 2);
         assert_eq!(c.mentat.announce_port, 6382);
+        assert!(!c.lend.enabled);
         let class: NodeClass = serde_json::from_str(r#"{"name":"gpu"}"#).unwrap();
         assert_eq!(class.disk_budget, "70%");
         let m: ModelSpec = serde_json::from_str(r#"{"recipe":{"toml":"x"}}"#).unwrap();

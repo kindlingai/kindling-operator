@@ -140,6 +140,8 @@ cluster:
     # execution.memory_policy: reservation. Portal requests are ignored while false.
     allowPortalCompaction: false
     allowReservationOnly: false
+  lend:
+    enabled: false
   # Portal mode only. Renders Deployment and Service `kindling-gateway` (:8080).
   # gateway:
   #   image: ""                       # empty: ghcr.io/kindlingai/kindling-gateway:<chart appVersion>

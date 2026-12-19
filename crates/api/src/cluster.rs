@@ -51,6 +51,8 @@ pub struct ClusterSpec {
     #[serde(default)]
     pub engine: EngineSpec,
     #[serde(default)]
+    pub lend: LendSpec,
+    #[serde(default)]
     pub node_agent: ImageSpec,
     /// Portal mode only.
     #[serde(default)]
@@ -386,6 +388,13 @@ pub struct EngineSpec {
     /// digest, and a model without its own `image`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<EngineChannel>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+pub struct LendSpec {
+    /// Allow GPU lending in this cluster.
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// Cluster-wide release channel for automatic component updates.

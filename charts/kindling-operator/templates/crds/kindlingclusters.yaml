@@ -325,6 +325,15 @@ spec:
                   - name
                   type: object
                 type: array
+              lend:
+                default:
+                  enabled: false
+                properties:
+                  enabled:
+                    default: false
+                    description: Allow GPU lending in this cluster.
+                    type: boolean
+                type: object
               maintenance:
                 description: |-
                   Maintenance window schedule for update-driven restarts. Absent means always open

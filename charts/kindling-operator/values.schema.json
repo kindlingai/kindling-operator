@@ -218,6 +218,12 @@
             "channel": {"enum": ["stable", "canary"]}
           }
         },
+        "lend": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"}
+          }
+        },
         "gateway": {
           "type": "object",
           "additionalProperties": false,
