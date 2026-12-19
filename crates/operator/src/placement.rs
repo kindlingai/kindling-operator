@@ -1678,7 +1678,7 @@ fn quantity(v: &Value) -> i64 {
 }
 
 /// Extended-resource request of a pod: the larger of the containers' sum and any init container.
-fn requested(pod: &Value, resource: &str) -> i64 {
+pub(crate) fn requested(pod: &Value, resource: &str) -> i64 {
     let one = |c: &Value| {
         let r = &c["resources"];
         quantity(if r["limits"][resource].is_null() {
