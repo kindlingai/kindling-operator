@@ -13,4 +13,5 @@ if [[ -z "$crate" || "$crate" != "$chart" || "$crate" != "$app" ]]; then
   exit 1
 fi
 [ -z "${1:-}" ] || [ "$1" = "$crate" ] || { echo "::error::expected version $1, found $crate"; exit 1; }
-awk -v want="\"$crate\"" '/^name = "kindling-/ { n = $3; getline; if ($3 != want) { print "::error::Cargo.lock " n " is " $3; bad = 1 } } END { exit bad }' Cargo.lock
+# A package with a source line is a dependency, not a workspace member.
+awk -v want="\"$crate\"" '/^name = "kindling-/ { n = $3; getline; v = $3; getline; if ($1 != "source" && v != want) { print "::error::Cargo.lock " n " is " v; bad = 1 } } END { exit bad }' Cargo.lock
