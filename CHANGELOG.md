@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.31](https://github.com/kindlingai/kindling-operator/compare/v0.3.30...v0.3.31) (2026-12-19)
+
+
+### Features
+
+* **operator:** add the cluster consent setting for GPU lending ([#90](https://github.com/kindlingai/kindling-operator/issues/90)) ([80cbff0](https://github.com/kindlingai/kindling-operator/commit/80cbff02c6b3745a702474b5176bc91f18ad8470))
+* **operator:** evict GPU lending sessions on reclaim, expiry and low memory ([#92](https://github.com/kindlingai/kindling-operator/issues/92)) ([2dd3f99](https://github.com/kindlingai/kindling-operator/commit/2dd3f99c5d71b67df44299d089b07f5b97259920))
+* **operator:** run GPU lending sessions as Pods on idle nodes ([#91](https://github.com/kindlingai/kindling-operator/issues/91)) ([33c2a34](https://github.com/kindlingai/kindling-operator/commit/33c2a34af55247d2943f082f7122a4219d7e15aa))
+
+
+### Bug Fixes
+
+* **operator:** report cached prompt tokens in usage buckets ([#88](https://github.com/kindlingai/kindling-operator/issues/88)) ([59133d4](https://github.com/kindlingai/kindling-operator/commit/59133d47a229abbb0538ac22bc9604dc6e2f3649))
+
 ## [0.3.30](https://github.com/kindlingai/kindling-operator/compare/v0.3.29...v0.3.30) (2026-12-19)
 
 
