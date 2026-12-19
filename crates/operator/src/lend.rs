@@ -1,0 +1,436 @@
+//! One ConfigMap per lending session, retained through failure until the portal drops it.
+use crate::{Context, array, class, hash, name, owned, placement, ready};
+use anyhow::Result;
+use kindling_api::LABEL_MODEL;
+use kube::Api;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+const SESSION: &str = "kindlingai.dev/lend-session";
+const NODE: &str = "kindlingai.dev/node";
+
+fn suffix(id: &str) -> Option<&str> {
+    id.strip_prefix("ls_")
+        .filter(|s| s.len() == 16 && s.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')))
+}
+
+fn plan(
+    spec: &Value,
+    nodes: &[Value],
+    pods: &[Value],
+    lend: &Value,
+    session: &Value,
+) -> Result<usize, &'static str> {
+    let label = session["label"].as_str().unwrap_or_default();
+    if session["id"].as_str().and_then(suffix).is_none()
+        || !session["image"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("ghcr.io/kindlingai/lend:"))
+        || !(1..=27).contains(&label.len())
+        || label.starts_with('-')
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("invalid");
+    }
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            let status = &n["status"];
+            let gpu = &class(spec, n)["gpu"];
+            let resource = match gpu["access"].as_str().unwrap_or("Resource") {
+                "Resource" if gpu["resourceName"].as_str().is_some_and(|r| !r.is_empty()) => {
+                    gpu["resourceName"].as_str()
+                }
+                "Runtime"
+                    if gpu["runtimeClassName"]
+                        .as_str()
+                        .is_some_and(|r| !r.is_empty()) =>
+                {
+                    None
+                }
+                _ => return false,
+            };
+            array(&lend["nodes"]).contains(&n["metadata"]["name"])
+                && status["nodeClass"] == session["class"]
+                && ready(n)
+                && n["spec"]["schedulable"].as_bool().unwrap_or(true)
+                && status["reservedFor"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .is_empty()
+                && !pods.iter().any(|p| {
+                    p["spec"]["nodeName"] == name(n)
+                        && !matches!(p["status"]["phase"].as_str(), Some("Succeeded" | "Failed"))
+                        && (p["metadata"]["labels"][LABEL_MODEL].is_string()
+                            || p["metadata"]["labels"][SESSION].is_string()
+                            || resource.is_some_and(|r| placement::requested(p, r) > 0))
+                })
+        })
+        .min_by_key(|(_, n)| name(n))
+        .map(|(i, _)| i)
+        .ok_or("no_idle_node")
+}
+
+fn pod(ns: &str, cm: &Value, session: &Value, cls: &Value) -> Value {
+    let gpu = &cls["gpu"];
+    let mut resources = json!({"requests":{},"limits":{}});
+    if gpu["access"].as_str().unwrap_or("Resource") == "Resource"
+        && let Some(r) = gpu["resourceName"].as_str()
+    {
+        resources["limits"][r] = json!(1);
+    }
+    if let Some(bytes) = session["memory_bytes"].as_u64() {
+        resources["requests"]["memory"] = json!(bytes.to_string());
+        resources["limits"]["memory"] = json!(bytes.to_string());
+    }
+    let mut p = json!({
+        "apiVersion":"v1","kind":"Pod",
+        "metadata":{"namespace":ns,"name":name(cm),"labels":{SESSION:session["id"]}},
+        "spec":{
+            "hostname":session["label"],"restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,
+            "affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{
+                "nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In",
+                    "values":[cm["metadata"]["annotations"][NODE]]}]}]}}},
+            "containers":[{"name":"lend","image":session["image"],"resources":resources,
+                "securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"],
+                    "add":["CHOWN","DAC_OVERRIDE","FOWNER","SETUID","SETGID","SYS_CHROOT","KILL","AUDIT_WRITE","NET_BIND_SERVICE"]}},
+                "volumeMounts":[{"name":"work","mountPath":"/work"},{"name":"session","mountPath":"/run/kindling","readOnly":true}]}],
+            "volumes":[{"name":"work","emptyDir":{}},{"name":"session","configMap":{"name":name(cm),
+                "items":[{"key":"authorized_keys","path":"authorized_keys"},{"key":"session.json","path":"session.json"}]}}]
+        }
+    });
+    if !array(&cls["tolerations"]).is_empty() {
+        p["spec"]["tolerations"] = cls["tolerations"].clone();
+    }
+    if let Some(rc) = gpu["runtimeClassName"].as_str().filter(|s| !s.is_empty()) {
+        p["spec"]["runtimeClassName"] = json!(rc);
+    }
+    p
+}
+
+fn failed(reason: &str) -> Value {
+    json!({"state":"failed","reason":reason})
+}
+
+fn record(lend: &Value, s: &Value, placement: Result<&str, &str>) -> Value {
+    let id = s["id"].as_str().unwrap_or_default();
+    // Malformed IDs cannot be used as Kubernetes names or label values.
+    let key = match suffix(id) {
+        Some(hex) => format!("kindling-lend-{hex}"),
+        None => format!("kindling-lend-invalid-{}", &hash(&s["id"])[..16]),
+    };
+    let mut cm = json!({"kind":"ConfigMap","metadata":{"name":key,"annotations":{SESSION:id}}});
+    match placement {
+        Ok(node) => {
+            cm["metadata"]["annotations"][NODE] = json!(node);
+            cm["data"] = json!({"authorized_keys":lend["relay_public_key"],
+                "session.json":json!({"session_id":id,"label":s["label"],"expires_at":s["expires_at"]}).to_string()});
+        }
+        Err(reason) => cm["data"] = json!({"ended":failed(reason).to_string()}),
+    }
+    cm
+}
+
+pub async fn records(ctx: &Context, cluster: &Value) -> Result<BTreeMap<String, Value>> {
+    Ok(ctx
+        .list("ConfigMap")
+        .await?
+        .into_iter()
+        .filter(|cm| name(cm).starts_with("kindling-lend-") && owned(cm, cluster))
+        .filter_map(|cm| {
+            Some((
+                cm["metadata"]["annotations"][SESSION].as_str()?.to_owned(),
+                cm,
+            ))
+        })
+        .collect())
+}
+
+fn phase<'a>(cm: &Value, pods: &'a [Value]) -> Option<&'a Value> {
+    pods.iter()
+        .find(|p| {
+            name(p) == name(cm)
+                && p["metadata"]["labels"][SESSION] == cm["metadata"]["annotations"][SESSION]
+        })
+        .map(|p| &p["status"]["phase"])
+}
+
+fn gone(phase: Option<&Value>) -> bool {
+    phase.is_none() || matches!(phase.and_then(Value::as_str), Some("Failed" | "Succeeded"))
+}
+
+pub fn report(records: &BTreeMap<String, Value>, pods: &[Value]) -> Result<Vec<Value>> {
+    let mut sessions = Vec::new();
+    for (id, cm) in records {
+        let key = &cm["data"]["host_key"];
+        let phase = phase(cm, pods);
+        let state = if let Some(end) = cm["data"]["ended"].as_str() {
+            serde_json::from_str(end)?
+        } else if gone(phase) {
+            failed("pod_gone")
+        } else if phase.is_some_and(|v| v == "Running") && key.is_string() {
+            json!({"state":"running"})
+        } else {
+            json!({"state":"starting"})
+        };
+        sessions.push(json!({"id":id, "node":cm["metadata"]["annotations"][NODE],
+            "host_key":key, "state":state["state"], "reason":state["reason"]}));
+    }
+    Ok(sessions)
+}
+
+fn host_key(log: &str) -> Option<&str> {
+    log.lines().find(|line| {
+        line.strip_prefix("ssh-ed25519 ").is_some_and(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        })
+    })
+}
+
+pub async fn reconcile(
+    ctx: &Context,
+    cluster: &Value,
+    nodes: &mut [Value],
+    pods: &[Value],
+    desired: &Value,
+) -> Result<()> {
+    let spec = &cluster["spec"];
+    let lend = if spec["lend"]["enabled"] == true {
+        &desired["lend"]
+    } else {
+        &Value::Null
+    };
+    let sessions = array(&lend["sessions"]);
+    let records = records(ctx, cluster).await?;
+    let wanted = |id: &str| sessions.iter().any(|s| s["id"] == id);
+    for p in pods {
+        if let Some(id) = p["metadata"]["labels"][SESSION].as_str()
+            && owned(p, cluster)
+            && (!wanted(id) || gone(Some(&p["status"]["phase"])))
+        {
+            ctx.delete("Pod", name(p), false).await?;
+        }
+    }
+    // Rebuild our reservations before placing new sessions, including after a failed status save.
+    for n in nodes.iter_mut() {
+        if n["status"]["reservedFor"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("lend/"))
+            && let Some(status) = n["status"].as_object_mut()
+        {
+            status.remove("reservedFor");
+        }
+    }
+    let api: Api<k8s_openapi::api::core::v1::Pod> = Api::namespaced(ctx.client.clone(), &ctx.ns);
+    for (id, cm) in &records {
+        if !wanted(id) {
+            ctx.delete("ConfigMap", name(cm), false).await?;
+            continue;
+        }
+        if !cm["data"]["ended"].is_null() {
+            continue;
+        }
+        let phase = phase(cm, pods);
+        if gone(phase) {
+            ctx.patch(
+                "ConfigMap",
+                name(cm),
+                json!({"data":{"ended":failed("pod_gone").to_string()}}),
+            )
+            .await?;
+            continue;
+        }
+        if let Some(n) = nodes
+            .iter_mut()
+            .find(|n| cm["metadata"]["annotations"][NODE] == name(n))
+        {
+            n["status"]["reservedFor"] = json!(format!("lend/{id}"));
+        }
+        if phase.is_some_and(|v| v == "Running")
+            && cm["data"]["host_key"].is_null()
+            && let Some(key) = host_key(&api.logs(name(cm), &Default::default()).await?)
+        {
+            ctx.patch("ConfigMap", name(cm), json!({"data":{"host_key":key}}))
+                .await?;
+        }
+    }
+    let mut seen: BTreeSet<_> = records.keys().map(String::as_str).collect();
+    let mut slots = None;
+    for s in sessions {
+        let id = s["id"].as_str().unwrap_or_default();
+        if !seen.insert(id) {
+            continue;
+        }
+        let slots = match &slots {
+            Some(pods) => pods,
+            None => slots.insert(ctx.all_pods().await?),
+        };
+        let choice = plan(spec, nodes, slots, lend, s);
+        let cm = record(lend, s, choice.map(|i| name(&nodes[i])));
+        ctx.apply(cluster, cm.clone()).await?;
+        if let Ok(i) = choice {
+            nodes[i]["status"]["reservedFor"] = json!(format!("lend/{id}"));
+            ctx.apply(cluster, pod(&ctx.ns, &cm, s, class(spec, &nodes[i])))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session() -> Value {
+        json!({"id":"ls_0123456789abcdef","class":"gpu","label":"gpu-123","image":"ghcr.io/kindlingai/lend:cuda","memory_bytes":null,"expires_at":123})
+    }
+
+    fn gpu_class() -> Value {
+        json!({"name":"gpu","gpu":{"access":"Resource","resourceName":"nvidia.com/gpu","runtimeClassName":"nvidia"},
+            "tolerations":[{"key":"gpu","operator":"Exists"}]})
+    }
+
+    #[test]
+    fn session_pod() {
+        let mut s = session();
+        let cls = gpu_class();
+        let cm = record(&json!({"relay_public_key":"ssh-ed25519 AAAA"}), &s, Ok("a"));
+        assert_eq!(cm["data"]["authorized_keys"], "ssh-ed25519 AAAA");
+        assert_eq!(
+            serde_json::from_str::<Value>(cm["data"]["session.json"].as_str().unwrap()).unwrap(),
+            json!({"session_id":s["id"],"label":"gpu-123","expires_at":123})
+        );
+        let p = pod("ns", &cm, &s, &cls);
+        assert_eq!(name(&p), "kindling-lend-0123456789abcdef");
+        assert_eq!(p["metadata"]["labels"][SESSION], s["id"]);
+        let spec = &p["spec"];
+        assert_eq!(spec["hostname"], "gpu-123");
+        assert_eq!(spec["restartPolicy"], "Never");
+        assert_eq!(spec["automountServiceAccountToken"], false);
+        assert_eq!(spec["enableServiceLinks"], false);
+        assert_eq!(spec["runtimeClassName"], "nvidia");
+        assert_eq!(spec["tolerations"], cls["tolerations"]);
+        assert_eq!(
+            spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+                [0]["matchExpressions"][0],
+            json!({"key":"kubernetes.io/hostname","operator":"In","values":["a"]})
+        );
+        let c = &spec["containers"][0];
+        assert_eq!(
+            c["securityContext"],
+            json!({"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"],
+            "add":["CHOWN","DAC_OVERRIDE","FOWNER","SETUID","SETGID","SYS_CHROOT","KILL","AUDIT_WRITE","NET_BIND_SERVICE"]}})
+        );
+        assert_eq!(
+            c["resources"],
+            json!({"limits":{"nvidia.com/gpu":1},"requests":{}})
+        );
+        assert_eq!(spec["volumes"][0]["emptyDir"], json!({}));
+        assert_eq!(spec["volumes"][1]["configMap"]["name"], name(&p));
+        assert_eq!(
+            c["volumeMounts"],
+            json!([{"name":"work","mountPath":"/work"},{"name":"session","mountPath":"/run/kindling","readOnly":true}])
+        );
+        s["memory_bytes"] = json!(4294967296u64);
+        assert_eq!(
+            pod("ns", &cm, &s, &cls)["spec"]["containers"][0]["resources"],
+            json!({"limits":{"nvidia.com/gpu":1,"memory":"4294967296"},"requests":{"memory":"4294967296"}})
+        );
+    }
+
+    #[test]
+    fn first_idle_node() {
+        let mut spec = json!({"nodeClasses":[gpu_class()]});
+        let mut nodes:Vec<_>=["a","b","c","d","e","f","g","h","z","i"].iter().map(|n|json!({
+            "metadata":{"name":n},"status":{"nodeClass":"gpu","conditions":[{"type":"Ready","status":"True"}]}})).collect();
+        let lend = json!({"nodes":["z","b","c","d","e","f","g","h","i"]});
+        nodes[1]["status"]["nodeClass"] = json!("other");
+        nodes[2]["status"]["reservedFor"] = json!("contribution/1");
+        nodes[3]["spec"]["schedulable"] = json!(false);
+        nodes[4]["status"]["conditions"] = json!([]);
+        let pods = [
+            json!({"spec":{"nodeName":"f"},"metadata":{"labels":{LABEL_MODEL:"m"}}}),
+            json!({"spec":{"nodeName":"g"},"metadata":{"labels":{SESSION:"other"}}}),
+            json!({"spec":{"nodeName":"h","initContainers":[{"resources":{"requests":{"nvidia.com/gpu":"1"}}}]}}),
+        ];
+        assert_eq!(plan(&spec, &nodes, &pods, &lend, &session()), Ok(9));
+        nodes[9]["status"]["reservedFor"] = json!("lend/other");
+        assert_eq!(plan(&spec, &nodes, &pods, &lend, &session()), Ok(8));
+        let choice = plan(&spec, &nodes[..8], &pods, &lend, &session());
+        assert_eq!(choice, Err("no_idle_node"));
+        assert_eq!(
+            record(&lend, &session(), choice.map(|i| name(&nodes[i])))["data"],
+            json!({"ended":failed("no_idle_node").to_string()})
+        );
+        spec["nodeClasses"][0]["gpu"] = json!({"access":"Runtime"});
+        assert_eq!(
+            plan(&spec, &nodes, &pods, &lend, &session()),
+            Err("no_idle_node")
+        );
+        spec["nodeClasses"][0]["gpu"]["runtimeClassName"] = json!("nvidia");
+        assert_eq!(plan(&spec, &nodes, &[], &lend, &session()), Ok(5));
+    }
+
+    #[test]
+    fn invalid_sessions() {
+        for (field, value) in [
+            ("image", "ghcr.io/kindlingai/lend-other:cuda"),
+            ("id", "bad/id"),
+            ("id", "ls_0123456789abcdeF"),
+            ("label", "-bad"),
+            ("label", "abcdefghijklmnopqrstuvwxyz12"),
+        ] {
+            let mut s = session();
+            s[field] = json!(value);
+            assert_eq!(
+                plan(&Value::Null, &[], &[], &Value::Null, &s),
+                Err("invalid")
+            );
+        }
+    }
+
+    #[test]
+    fn reports() {
+        let mut s = session();
+        let mut records = BTreeMap::new();
+        let mut pods = vec![];
+        for i in 0..3 {
+            let id = format!("ls_{i:016x}");
+            s["id"] = json!(id);
+            let mut cm = record(
+                &Value::Null,
+                &s,
+                if i == 2 { Err("no_idle_node") } else { Ok("a") },
+            );
+            if i != 2 {
+                let mut p = pod("ns", &cm, &s, &gpu_class());
+                p["status"]["phase"] = json!("Running");
+                pods.push(p);
+            }
+            if i == 1 {
+                cm["data"]["host_key"] = json!(host_key(
+                    "ssh-ed25519 bad comment\nssh-ed25519 A+/=\nssh-ed25519 BBB"
+                ));
+            }
+            records.insert(id, cm);
+        }
+        assert_eq!(
+            json!(report(&records, &pods).unwrap()),
+            json!([
+                {"id":"ls_0000000000000000","node":"a","state":"starting","reason":null,"host_key":null},
+                {"id":"ls_0000000000000001","node":"a","state":"running","reason":null,"host_key":"ssh-ed25519 A+/="},
+                {"id":"ls_0000000000000002","node":null,"state":"failed","reason":"no_idle_node","host_key":null}
+            ])
+        );
+        for phase in ["Failed", "Succeeded"] {
+            pods[0]["status"]["phase"] = json!(phase);
+            assert_eq!(report(&records, &pods).unwrap()[0]["reason"], "pod_gone");
+        }
+        assert_eq!(report(&records, &[]).unwrap()[1]["reason"], "pod_gone");
+    }
+}

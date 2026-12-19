@@ -144,4 +144,22 @@ spec:
         {{- include "kindling.peer" "kindling-operator" | nindent 8 }}
       ports:
         - {protocol: TCP, port: 9090}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kindling-lend
+  namespace: {{ $ns }}
+  labels:
+    {{- include "kindling.objectLabels" (dict "name" "kindling-lend" "ctx" $ctx) | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: kindlingai.dev/lend-session, operator: Exists}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        {{- include "kindling.peer" "kindling-operator" | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: 22}
 {{- end }}

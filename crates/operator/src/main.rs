@@ -7,6 +7,7 @@ mod gateway;
 mod handoff;
 mod infra;
 mod kubernetes;
+mod lend;
 mod maintenance;
 mod model_pod;
 mod models;
@@ -250,6 +251,7 @@ async fn reconcile(
     infrastructure(ctx, cluster, &mut nodes, &kube_nodes, &pods, desired, &root).await?;
     gateway::reconcile(ctx, cluster, desired, surface.as_deref()).await?;
     encoder::reconcile(ctx, cluster, &mut nodes, &models, &pods, portal).await?;
+    lend::reconcile(ctx, cluster, &mut nodes, &pods, desired).await?;
     models.sort_by_key(|m| {
         models::validate(m, cluster, &nodes, desired).is_err() || m["catalogConflict"] == true
     });
