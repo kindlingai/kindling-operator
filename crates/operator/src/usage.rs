@@ -48,6 +48,8 @@ struct Target {
     base: String,
     key: String,
     last: Option<(u64, u64)>,
+    /// Last `tessera:prompt_tokens_cached_total` reading. `None` until the engine reports it.
+    last_cached: Option<u64>,
     /// The pod started after the operator did: its first counter value is all new. A pod that was
     /// already running at operator start only sets the baseline.
     fresh: bool,
@@ -55,15 +57,25 @@ struct Target {
 
 impl Target {
     /// Token delta since the previous scrape; a counter that went down restarted from zero.
-    fn observe(&mut self, prompt: u64, generation: u64) -> (u64, u64) {
+    /// Cached is `None` when the engine predates the counter; that scrape adds no cache hits.
+    fn observe(&mut self, prompt: u64, generation: u64, cached: Option<u64>) -> (u64, u64, u64) {
         let d = |cur: u64, prev: u64| if cur >= prev { cur - prev } else { cur };
-        let out = match self.last {
+        let (dp, dg) = match self.last {
             Some((p, g)) => (d(prompt, p), d(generation, g)),
             None if self.fresh => (prompt, generation),
             None => (0, 0),
         };
+        let dc = match (cached, self.last_cached) {
+            (None, _) => 0,
+            (Some(cur), Some(prev)) => d(cur, prev),
+            (Some(cur), None) if self.fresh && self.last.is_none() => cur,
+            (Some(_), None) => 0,
+        };
         self.last = Some((prompt, generation));
-        out
+        if let Some(cur) = cached {
+            self.last_cached = Some(cur);
+        }
+        (dp, dg, dc)
     }
 }
 
@@ -72,7 +84,7 @@ pub struct Usage {
     targets: HashMap<String, Target>,
     /// Latest snapshot per gateway boot.
     gateway: HashMap<(String, String, u64), UsageBucket>,
-    tokens: HashMap<Cell, (u64, u64)>,
+    tokens: HashMap<Cell, (u64, u64, u64)>,
     /// Serialized copy last acknowledged by the portal.
     sent: HashMap<Cell, String>,
     pending: Vec<(Cell, String)>,
@@ -138,10 +150,10 @@ async fn get(http: &reqwest::Client, url: &str, bearer: Option<&str>) -> Result<
     Ok(resp.text().await?)
 }
 
-async fn scrape(http: &reqwest::Client, base: &str, key: &str) -> Result<(u64, u64)> {
-    let (prompt, generation, _cached) =
-        parse_prometheus_tokens(&get(http, &format!("{base}/metrics"), Some(key)).await?);
-    Ok((prompt, generation))
+async fn scrape(http: &reqwest::Client, base: &str, key: &str) -> Result<(u64, u64, Option<u64>)> {
+    Ok(parse_prometheus_tokens(
+        &get(http, &format!("{base}/metrics"), Some(key)).await?,
+    ))
 }
 
 async fn fetch_gateway(http: &reqwest::Client, url: &str) -> Result<Snapshot> {
@@ -190,6 +202,7 @@ impl Usage {
                             base: base.clone(),
                             key: k.clone(),
                             last: None,
+                            last_cached: None,
                             fresh: !self.first_pass,
                         },
                     );
@@ -207,11 +220,13 @@ impl Usage {
         let start = bucket_start_for(now_ms / 1000);
         for ((id, mut t), res) in live.into_iter().zip(results) {
             match res {
-                Ok((p, g)) => {
-                    let (dp, dg) = t.observe(p, g);
+                Ok((p, g, c)) => {
+                    let (dp, dg, dc) = t.observe(p, g, c);
                     let e = self.tokens.entry((id.clone(), start)).or_default();
                     e.0 = e.0.saturating_add(dp);
                     e.1 = e.1.saturating_add(dg);
+                    // Cached is a subset of prompt; clamp so a skewed scrape never reports more.
+                    e.2 = e.2.saturating_add(dc).min(e.0);
                 }
                 Err(e) => warn!("usage: scrape {id}: {e:#}"),
             }
@@ -298,7 +313,7 @@ impl Usage {
                 }
             }
         }
-        for (cell, (p, g)) in &self.tokens {
+        for (cell, (p, g, c)) in &self.tokens {
             let b = merged.entry(cell.clone()).or_insert_with(|| UsageBucket {
                 instance_id: cell.0.clone(),
                 start: cell.1,
@@ -312,6 +327,7 @@ impl Usage {
             });
             b.prompt_tokens = *p;
             b.generation_tokens = *g;
+            b.cached_prompt_tokens = (*c).min(*p);
         }
 
         self.pending.clear();
@@ -467,28 +483,45 @@ mod tests {
     fn tokens_join_requests_and_survive_request_only_updates() {
         let mut u = Usage::default();
         let s = bucket_start_for(NOW);
-        u.tokens.insert(("i1".into(), s), (100, 40));
+        u.tokens.insert(("i1".into(), s), (100, 40, 70));
         // Tokens without any gateway traffic (client reached the pod directly).
-        u.tokens.insert(("i2".into(), s), (7, 3));
+        u.tokens.insert(("i2".into(), s), (7, 3, 2));
         u.ingest(snap("a", vec![bucket("i1", s, 10, 2, &[])]));
         let out = collect(&mut u, &["i1", "i2"]);
         assert_eq!(out.len(), 2);
         let i1 = out.iter().find(|b| b.instance_id == "i1").unwrap();
         assert_eq!(
-            (i1.prompt_tokens, i1.generation_tokens, i1.routes[0].r2xx),
-            (100, 40, 2)
+            (
+                i1.prompt_tokens,
+                i1.generation_tokens,
+                i1.cached_prompt_tokens,
+                i1.routes[0].r2xx
+            ),
+            (100, 40, 70, 2)
         );
         let i2 = out.iter().find(|b| b.instance_id == "i2").unwrap();
         assert_eq!(
-            (i2.prompt_tokens, i2.generation_tokens, i2.routes.len()),
-            (7, 3, 0)
+            (
+                i2.prompt_tokens,
+                i2.generation_tokens,
+                i2.cached_prompt_tokens,
+                i2.routes.len()
+            ),
+            (7, 3, 2, 0)
         );
         u.ack();
         // More requests arrive, no new tokens: the resent bucket must still carry the tokens.
         u.ingest(snap("a", vec![bucket("i1", s, 10, 3, &[])]));
         let out = collect(&mut u, &["i1", "i2"]);
         assert_eq!(out.len(), 1);
-        assert_eq!((out[0].prompt_tokens, out[0].routes[0].r2xx), (100, 3));
+        assert_eq!(
+            (
+                out[0].prompt_tokens,
+                out[0].cached_prompt_tokens,
+                out[0].routes[0].r2xx
+            ),
+            (100, 70, 3)
+        );
     }
 
     #[test]
@@ -531,7 +564,7 @@ mod tests {
                 bucket("i1", expired, 0, 1, &[]),
             ],
         ));
-        u.tokens.insert(("i1".into(), expired), (1, 1));
+        u.tokens.insert(("i1".into(), expired), (1, 1, 0));
         let out = collect(&mut u, &["i1"]);
         assert_eq!(out.iter().map(|b| b.start).collect::<Vec<_>>(), [fresh]);
         assert_eq!(
@@ -551,23 +584,28 @@ mod tests {
             base: String::new(),
             key: String::new(),
             last: None,
+            last_cached: None,
             fresh: false,
         };
-        assert_eq!(existing.observe(5_000, 900), (0, 0));
-        assert_eq!(existing.observe(5_100, 950), (100, 50));
+        assert_eq!(existing.observe(5_000, 900, Some(4_000)), (0, 0, 0));
+        assert_eq!(existing.observe(5_100, 950, Some(4_080)), (100, 50, 80));
         assert_eq!(
-            existing.observe(20, 5),
-            (20, 5),
+            existing.observe(20, 5, Some(10)),
+            (20, 5, 10),
             "counter reset: pod restarted"
         );
+        // A scrape without the cached counter adds no hits and keeps the last reading.
+        assert_eq!(existing.observe(30, 8, None), (10, 3, 0));
+        assert_eq!(existing.observe(40, 9, Some(15)), (10, 1, 5));
         let mut new = Target {
             base: String::new(),
             key: String::new(),
             last: None,
+            last_cached: None,
             fresh: true,
         };
-        assert_eq!(new.observe(30, 10), (30, 10));
-        assert_eq!(new.observe(30, 10), (0, 0));
+        assert_eq!(new.observe(30, 10, Some(12)), (30, 10, 12));
+        assert_eq!(new.observe(30, 10, Some(12)), (0, 0, 0));
     }
 
     #[test]
@@ -641,10 +679,22 @@ mod tests {
 
     #[tokio::test]
     async fn scrapes_tokens_with_the_internal_key() {
-        let metrics = "# TYPE x counter\ntessera:prompt_tokens_total 12\ntessera:generation_tokens_total 34\n";
+        let metrics = "# TYPE x counter\ntessera:prompt_tokens_total 12\ntessera:generation_tokens_total 34\ntessera:prompt_tokens_cached_total 9\n";
         let base = serve(metrics.into(), Some("secret")).await;
-        assert_eq!(scrape(&http(), &base, "secret").await.unwrap(), (12, 34));
+        assert_eq!(
+            scrape(&http(), &base, "secret").await.unwrap(),
+            (12, 34, Some(9))
+        );
         assert!(scrape(&http(), &base, "wrong").await.is_err());
+        let legacy = serve(
+            "tessera:prompt_tokens_total 12\ntessera:generation_tokens_total 34\n".into(),
+            Some("secret"),
+        )
+        .await;
+        assert_eq!(
+            scrape(&http(), &legacy, "secret").await.unwrap(),
+            (12, 34, None)
+        );
     }
 
     #[tokio::test]

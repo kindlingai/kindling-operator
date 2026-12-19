@@ -151,7 +151,7 @@ Pinning a replica to named nodes from the portal is not part of this protocol. `
 
 ## Usage
 
-Gateways only route and count. Each gateway pod serves `GET :9090/internal/usage` (reachable by the operator only, see [security.md](security.md)) with its boot id and sealed 5-minute buckets. The operator sums request counters across gateway boot ids, joins them with token counts it scrapes from each running model's `/metrics` (`tessera:` counters, using the internal key), and sends the result as `buckets`, resending a bucket only when it changed and acknowledging the token store after a successful sync.
+Gateways only route and count. Each gateway pod serves `GET :9090/internal/usage` (reachable by the operator only, see [security.md](security.md)) with its boot id and sealed 5-minute buckets. The operator sums request counters across gateway boot ids, joins them with token counts it scrapes from each running model's `/metrics` (`tessera:prompt_tokens_total`, `tessera:generation_tokens_total` and `tessera:prompt_tokens_cached_total`, using the internal key), and sends the result as `buckets`, resending a bucket only when it changed and acknowledging the token store after a successful sync. Cached prompt tokens are a subset of prompt tokens. An engine that omits the cached counter reports 0.
 
 Counted requests live in operator memory: if the operator and a gateway both restart inside one bucket, that bucket undercounts.
 
