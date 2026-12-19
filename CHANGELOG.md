@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.29](https://github.com/kindlingai/kindling-operator/compare/v0.3.28...v0.3.29) (2026-12-18)
+
+
+### Features
+
+* **operator:** add peer-to-peer model distribution support ([#84](https://github.com/kindlingai/kindling-operator/issues/84)) ([96c201d](https://github.com/kindlingai/kindling-operator/commit/96c201df903786fed7dfe88156f3101975f2e425))
+
 ## [0.3.28](https://github.com/kindlingai/kindling-operator/compare/v0.3.27...v0.3.28) (2026-12-17)
 
 
