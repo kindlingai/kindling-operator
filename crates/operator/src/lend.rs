@@ -105,8 +105,7 @@ fn pod(ns: &str, cm: &Value, session: &Value, cls: &Value) -> Value {
                 "securityContext":{"allowPrivilegeEscalation":false,"seccompProfile":{"type":"RuntimeDefault"},"capabilities":{"drop":["ALL"],
                     "add":["CHOWN","DAC_OVERRIDE","FOWNER","SETUID","SETGID","SYS_CHROOT","KILL","AUDIT_WRITE","NET_BIND_SERVICE"]}},
                 "volumeMounts":[{"name":"work","mountPath":"/work"},{"name":"session","mountPath":"/run/kindling","readOnly":true}]}],
-            "volumes":[{"name":"work","emptyDir":{}},{"name":"session","configMap":{"name":name(cm),
-                "items":[{"key":"authorized_keys","path":"authorized_keys"},{"key":"session.json","path":"session.json"}]}}]
+            "volumes":[{"name":"work","emptyDir":{}},{"name":"session","configMap":{"name":name(cm)}}]
         }
     });
     if gpu["access"] == "Runtime" {
@@ -126,6 +125,33 @@ fn pod(ns: &str, cm: &Value, session: &Value, cls: &Value) -> Value {
         p["spec"]["runtimeClassName"] = json!(rc);
     }
     p
+}
+
+fn eviction(s: &Value, now: i64, available: Option<u64>, stored: &Value) -> (Value, Option<Value>) {
+    let mut next = stored.clone();
+    let mut consider = |reason: &str, deadline: i64, grace: i64| {
+        if next["deadline"].as_i64().is_none_or(|d| deadline < d) {
+            next = json!({"reason":reason,"deadline":deadline,"grace_s":grace});
+        }
+    };
+    if s["evict"]["reason"] == "reclaim"
+        && let Some(deadline) = s["evict"]["deadline"].as_i64()
+    {
+        consider("reclaim", deadline, 120);
+    }
+    if let Some(expires) = s["expires_at"].as_i64()
+        && now >= expires - 120
+    {
+        consider("expired", expires, 120);
+    }
+    if available.is_some_and(|bytes| (1..2 << 30).contains(&bytes)) {
+        consider("low_memory", now + 10, 10);
+    }
+    let ended = next["deadline"]
+        .as_i64()
+        .filter(|&d| now >= d)
+        .map(|_| json!({"state":"stopped","reason":next["reason"]}));
+    (next, ended)
 }
 
 fn failed(reason: &str) -> Value {
@@ -187,6 +213,9 @@ pub fn report(records: &BTreeMap<String, Value>, pods: &[Value]) -> Result<Vec<V
             serde_json::from_str(end)?
         } else if gone(phase) {
             failed("pod_gone")
+        } else if let Some(raw) = cm["data"]["eviction.json"].as_str() {
+            let eviction: Value = serde_json::from_str(raw)?;
+            json!({"state":"evicting","reason":eviction["reason"]})
         } else if phase.is_some_and(|v| v == "Running") && key.is_string() {
             json!({"state":"running"})
         } else {
@@ -240,11 +269,15 @@ pub async fn reconcile(
     };
     let sessions = array(&lend["sessions"]);
     let records = records(ctx, cluster).await?;
-    let wanted = |id: &str| suffix(id).is_some() && sessions.iter().any(|s| s["id"] == id);
+    let now = chrono::Utc::now().timestamp();
+    let wanted = |id: &str| {
+        suffix(id)?;
+        sessions.iter().find(|s| s["id"] == id)
+    };
     for p in pods {
         if let Some(id) = p["metadata"]["labels"][SESSION].as_str()
             && owned(p, cluster)
-            && (!wanted(id) || gone(Some(&p["status"]["phase"])))
+            && (wanted(id).is_none() || gone(Some(&p["status"]["phase"])))
         {
             ctx.delete("Pod", name(p), false).await?;
         }
@@ -264,10 +297,10 @@ pub async fn reconcile(
     };
     let api: Api<k8s_openapi::api::core::v1::Pod> = Api::namespaced(ctx.client.clone(), &ctx.ns);
     for (id, cm) in &records {
-        if !wanted(id) {
+        let Some(s) = wanted(id) else {
             ctx.delete("ConfigMap", name(cm), false).await?;
             continue;
-        }
+        };
         if !cm["data"]["ended"].is_null() {
             continue;
         }
@@ -281,12 +314,56 @@ pub async fn reconcile(
             .await?;
             continue;
         }
+        let mut available = None;
         if let Some(n) = nodes
             .iter_mut()
             .find(|n| cm["metadata"]["annotations"][ANN_NODE] == name(n))
         {
             let current = n["status"]["reservedFor"].as_str().unwrap_or_default();
             n["status"]["reservedFor"] = json!(reservation(current, Some(id), pods));
+            available = n["status"]["live"]["hostAvailableBytes"].as_u64();
+        }
+        let stored = cm["data"]["eviction.json"]
+            .as_str()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or(Value::Null);
+        let (next, ended) = eviction(s, now, available, &stored);
+        if next != stored {
+            ctx.patch(
+                "ConfigMap",
+                name(cm),
+                json!({"data":{"eviction.json":next.to_string()}}),
+            )
+            .await?;
+            ctx.patch(
+                "Pod",
+                name(cm),
+                json!({"metadata":{"annotations":{
+                    "kindlingai.dev/lend-evict":next["deadline"].to_string()
+                }}}),
+            )
+            .await?;
+        }
+        if let Some(end) = ended {
+            match api
+                .delete(
+                    name(cm),
+                    &kube::api::DeleteParams::default().grace_period(10),
+                )
+                .await
+            {
+                Ok(_) => (),
+                Err(kube::Error::Api(e)) if e.code == 404 => (),
+                Err(e) => return Err(e.into()),
+            }
+            ctx.patch(
+                "ConfigMap",
+                name(cm),
+                json!({"data":{"ended":end.to_string()}}),
+            )
+            .await?;
+            continue;
         }
         if phase.is_some_and(|v| v == "Running")
             && cm["data"]["host_key"].is_null()
@@ -382,7 +459,7 @@ mod tests {
             json!({"limits":{"nvidia.com/gpu":1},"requests":{}})
         );
         assert_eq!(spec["volumes"][0]["emptyDir"], json!({}));
-        assert_eq!(spec["volumes"][1]["configMap"]["name"], name(&p));
+        assert_eq!(spec["volumes"][1]["configMap"], json!({"name":name(&p)}));
         assert_eq!(
             c["volumeMounts"],
             json!([{"name":"work","mountPath":"/work"},{"name":"session","mountPath":"/run/kindling","readOnly":true}])
@@ -511,6 +588,35 @@ mod tests {
     }
 
     #[test]
+    fn eviction_deadlines() {
+        let mut s = session();
+        for available in [None, Some(0), Some(2 << 30)] {
+            assert_eq!(
+                eviction(&s, 2, available, &Value::Null),
+                (Value::Null, None)
+            );
+        }
+        let expired = json!({"reason":"expired","deadline":123,"grace_s":120});
+        assert_eq!(eviction(&s, 3, None, &Value::Null), (expired.clone(), None));
+        s["evict"] = json!({"reason":"reclaim","deadline":90});
+        let reclaim = json!({"reason":"reclaim","deadline":90,"grace_s":120});
+        assert_eq!(eviction(&s, 3, None, &expired), (reclaim.clone(), None));
+        let urgent = json!({"reason":"low_memory","deadline":13,"grace_s":10});
+        assert_eq!(eviction(&s, 3, Some(1), &reclaim), (urgent.clone(), None));
+        assert_eq!(eviction(&s, 4, Some(1), &urgent), (urgent.clone(), None));
+        s["evict"]["deadline"] = json!(13);
+        for now in [13, 14] {
+            assert_eq!(
+                eviction(&s, now, None, &urgent),
+                (
+                    urgent.clone(),
+                    Some(json!({"state":"stopped","reason":"low_memory"}))
+                )
+            );
+        }
+    }
+
+    #[test]
     fn reports() {
         let mut s = session();
         let mut records = BTreeMap::new();
@@ -549,5 +655,10 @@ mod tests {
             assert_eq!(report(&records, &pods).unwrap()[0]["reason"], "pod_gone");
         }
         assert_eq!(report(&records, &[]).unwrap()[1]["reason"], "pod_gone");
+        records.get_mut("ls_0000000000000001").unwrap()["data"]["eviction.json"] =
+            json!(json!({"reason":"reclaim","deadline":4102444800_i64,"grace_s":120}).to_string());
+        let report = report(&records, &pods).unwrap();
+        assert_eq!(report[1]["state"], "evicting");
+        assert_eq!(report[1]["reason"], "reclaim");
     }
 }
