@@ -4,8 +4,7 @@ use crate::maintenance::{self, PendingVersions};
 use crate::{Context, condition, name};
 use anyhow::{Result, ensure};
 use kindling::components::{
-    COMPONENT_MENTAT, COMPONENT_MODEL_LOADER, COMPONENT_TESSERAX,
-    resolve_channel_version_with_fallback,
+    COMPONENT_MENTAT, COMPONENT_MODEL_LOADER, COMPONENT_TESSERAX, channel_version_fallback,
 };
 use kube::api::{Patch, PatchParams};
 use semver::Version;
@@ -119,7 +118,7 @@ async fn fetch_component(
     channel: Option<&str>,
 ) -> Option<Version> {
     let channel = channel?;
-    let request = resolve_channel_version_with_fallback(
+    let request = channel_version_fallback(
         http,
         url,
         component,

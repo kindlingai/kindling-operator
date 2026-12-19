@@ -292,7 +292,7 @@ async fn main() -> Result<()> {
 
     let (stop, shutdown) = watch::channel(false);
     let ctx = ProxyContext::with_route_table(route, None, metrics, Arc::clone(&idle))
-        .with_max_multipart_body_bytes(max_multipart_body_bytes)
+        .with_multipart_limit(max_multipart_body_bytes)
         .with_retry_policy(retry_policy);
     let mut proxy = tokio::spawn(run_proxy(ctx, shutdown));
     info!(namespace = %ns, max_multipart_body_bytes, ?retry_policy, "gateway started");
