@@ -1626,7 +1626,7 @@ fn assignments(model: &Value) -> Vec<Assignment> {
                 }
             }
         } else {
-            let eff = crate::model_pod::variant_of(model, None);
+            let eff = crate::model_pod::variant_of(model, entry);
             for (rank, node) in array(&model["spec"]["placement"]["nodes"][replica])
                 .iter()
                 .enumerate()
@@ -5494,8 +5494,10 @@ mod tests {
         assert_eq!(node_of(&ms_11c[1], 0, 0), None);
 
         // (d) Repinned failed Manual replica with bumped `startSeq` reserves capacity on its
-        //     current `spec.placement.nodes` (`gpu-f1`), NOT its stale status node (`gpu-f0`),
-        //     so a competing 40 GiB Auto model lands on `gpu-f0` and cannot oversubscribe `gpu-f1`.
+        //     current `spec.placement.nodes` (`gpu-f1`, which has MORE free VRAM than `gpu-f0` so
+        //     the competing Auto model would otherwise prefer `gpu-f1`), NOT its stale status node.
+        let mut f1_freer = f1.clone();
+        f1_freer["status"]["live"]["deviceFreeBytes"] = json!(110 * GIB);
         let mut man_repin = model("man-repin", 20, 1);
         man_repin["spec"]["startSeq"] = json!(2);
         man_repin["spec"]["hostMemoryBytes"] = json!(40 * GIB);
@@ -5507,10 +5509,34 @@ mod tests {
         }]});
         let mut comp_d = model("comp-d", 20, 1);
         comp_d["spec"]["hostMemoryBytes"] = json!(40 * GIB);
-        let mut ns_11d = vec![f0, f1];
+        let mut ns_11d = vec![f0.clone(), f1_freer.clone()];
         let mut ms_11d = vec![man_repin, comp_d];
         run(&mut ns_11d, &mut ms_11d, &[], &[]);
         assert_eq!(node_of(&ms_11d[1], 0, 0).as_deref(), Some("gpu-f0"));
         assert_eq!(ns_11d[1]["status"]["allocatedBytes"], json!(20 * GIB));
+
+        // (e) Former Auto replica repinned to Manual preserves its variant-specific host budget
+        //     even when top-level `spec.hostMemoryBytes` is absent.
+        let mut man_var = model("man-var", 20, 1);
+        man_var["spec"]["startSeq"] = json!(2);
+        man_var["spec"]["placement"] = json!({"mode": "Manual", "nodes": [["gpu-f1"]]});
+        man_var["spec"]["variants"] = json!([{
+            "name": "k4",
+            "memoryBytes": 20 * GIB,
+            "hostMemoryBytes": 40 * GIB,
+            "recipe": {"toml": "name = \"man-var\"\n[weights]\nhf = \"a/b@0123456789abcdef0123456789abcdef01234567\"\n"}
+        }]);
+        man_var["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "failed", "reason": "crashed", "variant": "k4",
+            "failedNodes": ["gpu-f0"],
+            "ranks": [{"rank": 0, "node": "gpu-f0", "pod": "man-var-0-0", "instanceId": "mv0"}]
+        }]});
+        let mut comp_e = model("comp-e", 20, 1);
+        comp_e["spec"]["hostMemoryBytes"] = json!(40 * GIB);
+        let mut ns_11e = vec![f0, f1_freer];
+        let mut ms_11e = vec![man_var, comp_e];
+        run(&mut ns_11e, &mut ms_11e, &[], &[]);
+        assert_eq!(node_of(&ms_11e[1], 0, 0).as_deref(), Some("gpu-f0"));
+        assert_eq!(ns_11e[1]["status"]["allocatedBytes"], json!(20 * GIB));
     }
 }
