@@ -1793,6 +1793,15 @@ fn single(
                 ..verdict("pending")
             };
         }
+        if s(run.model, "/spec/placement/mode") == Some("Auto")
+            && !crate::placement::replica_variant_ok(run.cluster, run.model, node, r)
+        {
+            return Verdict {
+                reason: Some("no_fit"),
+                message: Some("waiting for a compatible node".into()),
+                ..verdict("pending")
+            };
+        }
         if !gaps.is_empty() {
             return waiting(gaps);
         }
@@ -5385,5 +5394,62 @@ mod tests {
         assert_eq!(out.create.len(), 1);
         assert_eq!(out.create[0]["metadata"]["name"], "clef-0-0");
         assert_eq!(out.replicas[0]["next"]["variant"], "clef-spark");
+    }
+
+    #[test]
+    fn ha_fallback_never_recreates_missing_primary_violating_min_tesserax() {
+        let mut c = cluster();
+        c["spec"]["engine"]["image"] = json!("ghcr.io/kindlingai/tessera:0.8.2");
+        let n_a = knode("a", "10.0.0.1", true);
+        let mut m = json!({
+            "metadata": {
+                "name": "m",
+                "namespace": "ns",
+                "annotations": {"kindlingai.dev/min-tesserax": ">=0.8.5"}
+            },
+            "spec": {
+                "recipe": {"toml": "name = \"m\"\n"},
+                "memoryBytes": 20_000_000_000u64,
+                "replicas": 1,
+                "placement": {"mode": "Auto"},
+                "rollout": {"highAvailability": true}
+            },
+            "status": {
+                "replicas": [{
+                    "index": 0,
+                    "startSeq": 1,
+                    "state": "running",
+                    "endpoint": "10.1.1.1:8080",
+                    "ranks": [{"rank": 0, "node": "a", "pod": "m-0-0", "instanceId": "id0"}]
+                }]
+            }
+        });
+        let mut nodes = vec![n_a.clone()];
+        let mut models = vec![m.clone()];
+        // Placement pass sees stale running status and opens an unplaced HA move successor.
+        crate::placement::place(&c, &mut nodes, &mut models, &[], &[], NOW);
+        m = models.pop().unwrap();
+        assert!(m["status"]["replicas"][0]["next"].is_object());
+        assert_eq!(m["status"]["replicas"][0]["next"]["ranks"], json!([]));
+
+        // Reconciliation sees missing primary pod and unplaced next -> must NOT recreate incompatible pod.
+        let out = adv(
+            &run(&m, &c, std::slice::from_ref(&n_a), NOW),
+            &[],
+            &HashMap::new(),
+        );
+        assert!(
+            out.create.is_empty(),
+            "must not recreate pod violating min_tesserax"
+        );
+        assert_eq!(out.replicas[0]["state"], "pending");
+        assert!(out.replicas[0]["next"].is_null());
+
+        // Subsequent placement pass sees pending state and unplaces the incompatible assignment.
+        m["status"]["replicas"] = json!(out.replicas);
+        let mut nodes2 = vec![n_a];
+        let mut models2 = vec![m];
+        crate::placement::place(&c, &mut nodes2, &mut models2, &[], &[], NOW + 1);
+        assert_eq!(models2[0]["status"]["replicas"][0]["ranks"], json!([]));
     }
 }

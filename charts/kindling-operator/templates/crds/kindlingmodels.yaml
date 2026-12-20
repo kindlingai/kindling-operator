@@ -138,6 +138,12 @@ spec:
                 default: false
                 description: Pass `tesserax --guided`. `llm` only.
                 type: boolean
+              hostMemoryBytes:
+                description: Additional host RAM budget (e.g. discrete-GPU PLE tables).
+                format: uint64
+                minimum: 0.0
+                nullable: true
+                type: integer
               image:
                 default: ''
                 description: 'Default: the cluster engine image.'
@@ -266,6 +272,12 @@ spec:
                 description: Ordered hardware variants for floating deployments. Empty uses the top-level fields.
                 items:
                   properties:
+                    hostMemoryBytes:
+                      description: Additional host RAM budget for this variant (e.g. discrete-GPU PLE tables).
+                      format: uint64
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
                     knobs:
                       default:
                         defaultReasoningEffort: null
