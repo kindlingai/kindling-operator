@@ -231,7 +231,7 @@ fn parse_min_tesserax(raw: Option<&str>) -> MinTesserax {
         return MinTesserax::None;
     };
     let ver = s.strip_prefix(">=").map_or(s, str::trim_start);
-    match version(ver) {
+    match min_tesserax_version(ver) {
         Some(v) => MinTesserax::Required(v),
         None => MinTesserax::Invalid(s.to_string()),
     }
@@ -636,7 +636,7 @@ pub fn place(
             let Some(&i) = idx.get(&a.node) else { continue };
             let pod_key = format!("{ns}/{}", a.pod);
             let live_pod = pod_host_mem.get(&(i, pod_key.clone())).copied();
-            if !a.successor && !a.running && live_pod.is_none() && reqs.contains_key(&mi) {
+            if !a.successor && live_pod.is_none() && a.host_budget > 0 && reqs.contains_key(&mi) {
                 pending_auto.entry((mi, a.replica)).or_default().push(a);
                 continue;
             }
@@ -1147,7 +1147,7 @@ fn sync_replicas(
                 || crashed
                 || any_hard_lost
                 || any_soft_move
-                || (any_host_grew && !ha_serving);
+                || (any_host_grew && e["state"] != "running");
             if moves {
                 e["ranks"] = json!([]);
                 object(&mut e).remove("next");
@@ -2135,9 +2135,22 @@ fn pod_host_memory_bytes(pod: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-/// Lenient semver: optional leading `v`, missing minor or patch; validates any `-pre`/`+build`
-/// suffix via `semver::Version::parse` before returning the `major.minor.patch` core.
+/// Lenient semver for engine image tags: optional leading `v`, missing minor or patch,
+/// ignoring `-` or `+` suffixes (e.g. `0.8.2-cuda_12` -> `0.8.2`).
 fn version(s: &str) -> Option<semver::Version> {
+    let core = s.trim().strip_prefix('v').unwrap_or(s.trim());
+    let core = core.split(['-', '+']).next().unwrap_or("");
+    let mut parts: Vec<&str> = core.split('.').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    parts.resize(3, "0");
+    semver::Version::parse(&parts.join(".")).ok()
+}
+
+/// Strict semver for `min_tesserax` gates: optional leading `v`, missing minor or patch,
+/// validating any `-pre`/`+build` suffix via `semver::Version::parse` before normalizing to core.
+fn min_tesserax_version(s: &str) -> Option<semver::Version> {
     let trimmed = s.trim();
     let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
     let (core, suffix) = match trimmed.find(['-', '+']) {
@@ -3955,12 +3968,25 @@ mod tests {
         //    (40 + 20 <= 64 total, 20 <= 20 live), while a 25 GiB pod does not.
         models[0]["status"]["replicas"][0]["state"] = json!("running");
         nodes[0]["status"]["live"]["hostAvailableBytes"] = json!(20 * GIB);
+        let ple_a_pod = json!({
+            "metadata": {
+                "name": "ple-a-0-0", "namespace": "ns", "labels": {MODEL_LABEL: "ple-a"},
+                "annotations": {crate::model_pod::ANN_HOST_MEMORY_BYTES: (40 * GIB).to_string()}
+            },
+            "spec": {"nodeName": "gpu-1", "containers": [{"name": "tessera", "resources": {"requests": {"memory": (40 * GIB).to_string()}}}]},
+            "status": {"phase": "Running"}
+        });
         let mut m_small = model("ple-small", 10, 1);
         m_small["spec"]["hostMemoryBytes"] = json!(20 * GIB);
         let mut m_too_big = model("ple-medium", 10, 1);
         m_too_big["spec"]["hostMemoryBytes"] = json!(25 * GIB);
         let mut models_next = vec![models[0].clone(), m_too_big, m_small];
-        run(&mut nodes, &mut models_next, &[], &[]);
+        run(
+            &mut nodes,
+            &mut models_next,
+            &[],
+            std::slice::from_ref(&ple_a_pod),
+        );
         assert_eq!(node_of(&models_next[1], 0, 0), None);
         assert_eq!(node_of(&models_next[2], 0, 0).as_deref(), Some("gpu-1"));
 
@@ -3969,7 +3995,7 @@ mod tests {
         let mut nodes_total = vec![n.clone()];
         nodes_total[0]["status"]["live"]["hostAvailableBytes"] = json!(55 * GIB);
         let mut models_total = vec![models[0].clone(), m2.clone()];
-        run(&mut nodes_total, &mut models_total, &[], &[]);
+        run(&mut nodes_total, &mut models_total, &[], &[ple_a_pod]);
         assert_eq!(node_of(&models_total[1], 0, 0), None);
 
         // 6. Variant-level hostMemoryBytes is respected on discrete GPUs too.
@@ -4540,6 +4566,20 @@ mod tests {
                 "expected invalid for {bad}"
             );
         }
+        // Engine image tags with non-semver distro/CUDA suffixes (e.g. `-cuda_12`) still parse and enforce gates.
+        assert_eq!(
+            image_engine_version("ghcr.io/kindlingai/tessera:0.8.2-cuda_12"),
+            Some(semver::Version::new(0, 8, 2))
+        );
+        let mut c_old = cluster();
+        c_old["spec"]["engine"]["image"] = json!("ghcr.io/kindlingai/tessera:0.8.2-cuda_12");
+        let old_cuda_node = node("gpu-old", 100, "10.0.0.1");
+        let mut m = model("gated", 20, 1);
+        m["metadata"]["annotations"] = json!({MIN_TESSERAX: ">=0.8.5"});
+        let mut nodes = vec![old_cuda_node];
+        let mut models = vec![m];
+        place(&c_old, &mut nodes, &mut models, &[], &[], NOW);
+        assert_eq!(node_of(&models[0], 0, 0), None);
     }
 
     #[test]
@@ -4610,7 +4650,8 @@ mod tests {
         big["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
         big["status"]["live"]["hostAvailableBytes"] = json!(60 * GIB);
 
-        // Case A: unannotated legacy live pod on 20 GiB node, then spec grows to 30 GiB -> moves to gpu-big.
+        // Case A: healthy running pod stays assigned while live so models.rs enforces maintenance
+        // windows and rolling-restart limits before deleting it.
         let legacy_pod = json!({
             "metadata": {"name": "ple-0-0", "namespace": "ns", "labels": {MODEL_LABEL: "ple"}},
             "spec": {"nodeName": "gpu-small", "containers": [{"name": "tessera", "resources": {"requests": {"memory": "1Gi"}}}]},
@@ -4624,22 +4665,51 @@ mod tests {
         }]});
         let mut nodes_a = vec![small.clone(), big.clone()];
         let mut models_a = vec![m_live];
-        run(&mut nodes_a, &mut models_a, &[], &[legacy_pod]);
-        assert_eq!(node_of(&models_a[0], 0, 0).as_deref(), Some("gpu-big"));
+        run(
+            &mut nodes_a,
+            &mut models_a,
+            &[],
+            std::slice::from_ref(&legacy_pod),
+        );
+        assert_eq!(node_of(&models_a[0], 0, 0).as_deref(), Some("gpu-small"));
 
-        // Case B: pod already deleted (pending, no live pod) on undersized 20 GiB node -> moves to gpu-big.
+        // Case B: once deleted (pending, no live pod), host budget is revalidated and moves to gpu-big.
         let mut m_deleted = model("ple", 20, 1);
         m_deleted["spec"]["hostMemoryBytes"] = json!(30 * GIB);
         m_deleted["status"] = json!({"replicas": [{
             "index": 0, "startSeq": 1, "state": "pending",
             "ranks": [{"rank": 0, "node": "gpu-small", "pod": "ple-0-0", "instanceId": "id0"}]
         }]});
-        let mut nodes_b = vec![small.clone(), big];
+        let mut nodes_b = vec![small.clone(), big.clone()];
         let mut models_b = vec![m_deleted];
         run(&mut nodes_b, &mut models_b, &[], &[]);
         assert_eq!(node_of(&models_b[0], 0, 0).as_deref(), Some("gpu-big"));
 
-        // Case C: genuinely legacy model (no hostMemoryBytes) with unannotated pod stays put with zero host cost.
+        // Case C: missing pod with stale `running` status also revalidates before recreation.
+        let mut m_stale_running = model("ple", 20, 1);
+        m_stale_running["spec"]["hostMemoryBytes"] = json!(30 * GIB);
+        m_stale_running["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+            "ranks": [{"rank": 0, "node": "gpu-small", "pod": "ple-0-0", "instanceId": "id0"}]
+        }]});
+        let mut nodes_c = vec![small.clone(), big.clone()];
+        let mut models_c = vec![m_stale_running];
+        run(&mut nodes_c, &mut models_c, &[], &[]);
+        assert_eq!(node_of(&models_c[0], 0, 0).as_deref(), Some("gpu-big"));
+
+        // Case D: non-running pod whose host budget grew revalidates immediately.
+        let mut m_pending_live = model("ple", 20, 1);
+        m_pending_live["spec"]["hostMemoryBytes"] = json!(30 * GIB);
+        m_pending_live["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "fetching",
+            "ranks": [{"rank": 0, "node": "gpu-small", "pod": "ple-0-0", "instanceId": "id0"}]
+        }]});
+        let mut nodes_d = vec![small.clone(), big];
+        let mut models_d = vec![m_pending_live];
+        run(&mut nodes_d, &mut models_d, &[], &[legacy_pod]);
+        assert_eq!(node_of(&models_d[0], 0, 0).as_deref(), Some("gpu-big"));
+
+        // Case E: genuinely legacy model (no hostMemoryBytes) with unannotated pod stays put with zero host cost.
         let legacy_stay_pod = json!({
             "metadata": {"name": "leg-0-0", "namespace": "ns", "labels": {MODEL_LABEL: "leg"}},
             "spec": {"nodeName": "gpu-small", "containers": [{"name": "tessera", "resources": {"requests": {"memory": "1Gi"}}}]},
@@ -4650,9 +4720,9 @@ mod tests {
             "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
             "ranks": [{"rank": 0, "node": "gpu-small", "pod": "leg-0-0", "instanceId": "id0"}]
         }]});
-        let mut nodes_c = vec![small];
-        let mut models_c = vec![m_leg];
-        run(&mut nodes_c, &mut models_c, &[], &[legacy_stay_pod]);
-        assert_eq!(node_of(&models_c[0], 0, 0).as_deref(), Some("gpu-small"));
+        let mut nodes_e = vec![small];
+        let mut models_e = vec![m_leg];
+        run(&mut nodes_e, &mut models_e, &[], &[legacy_stay_pod]);
+        assert_eq!(node_of(&models_e[0], 0, 0).as_deref(), Some("gpu-small"));
     }
 }
