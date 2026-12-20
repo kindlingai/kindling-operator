@@ -622,10 +622,13 @@ pub fn place(
         reqs.insert(mi, req);
     }
 
-    // Charge every assigned rank (running/live non-successors first, then pre-pod Auto replicas,
-    // then in-flight HA successors), Auto and Manual.
+    // Charge every assigned rank atomically per replica:
+    // - Pass 1: Manual models, live/complete Auto replicas, and legacy (zero-host, no-live-successor) Auto replicas.
+    // - Sub-pass 2a: Missing Auto primaries that have an eligible LIVE HA successor (promoted before any missing primary reserves capacity).
+    // - Sub-pass 2b: Remaining missing Auto primaries with discrete host budgets (revalidated atomically across all ranks).
+    // - Pass 3: Remaining in-flight HA successors.
     let mut hosts: Hosts = HashMap::new();
-    let mut pending_auto: std::collections::BTreeMap<(usize, usize), Vec<Assignment>> =
+    let mut auto_groups: std::collections::BTreeMap<(usize, usize), Vec<Assignment>> =
         std::collections::BTreeMap::new();
     let mut pending_successors: Vec<(usize, Assignment)> = vec![];
     for (mi, model) in models.iter().enumerate() {
@@ -635,19 +638,52 @@ pub fn place(
                 pending_successors.push((mi, a));
                 continue;
             }
-            let Some(&i) = idx.get(&a.node) else { continue };
-            let pod_key = format!("{ns}/{}", a.pod);
-            let pod_present = live_pods.contains(&(i, pod_key.clone()));
-            let live_pod = pod_host_mem.get(&(i, pod_key.clone())).copied();
-            if !a.successor
-                && !pod_present
-                && !infos[i].shares_host
-                && a.host_budget > 0
-                && reqs.contains_key(&mi)
-            {
-                pending_auto.entry((mi, a.replica)).or_default().push(a);
+            if !a.successor && reqs.contains_key(&mi) {
+                auto_groups.entry((mi, a.replica)).or_default().push(a);
                 continue;
             }
+            let Some(&i) = idx.get(&a.node) else { continue };
+            let pod_key = format!("{ns}/{}", a.pod);
+            let live_pod = pod_host_mem.get(&(i, pod_key.clone())).copied();
+            let host_budget = live_pod.unwrap_or(a.host_budget);
+            infos[i].alloc += a.budget.unwrap_or(a.resident);
+            infos[i].charge_host(host_budget, !a.running);
+            infos[i].pods.insert(pod_key);
+            add_host(&mut hosts, mi, i, a.replica);
+        }
+    }
+    let mut pending_auto: Vec<((usize, usize), Vec<Assignment>)> = Vec::new();
+    for ((mi, rep_idx), group) in auto_groups {
+        let ns = models[mi]["metadata"]["namespace"]
+            .as_str()
+            .unwrap_or_default();
+        let has_missing_rank = group.iter().any(|a| {
+            idx.get(&a.node)
+                .is_some_and(|&i| !live_pods.contains(&(i, format!("{ns}/{}", a.pod))))
+        });
+        let needs_host_check = group.iter().any(|a| {
+            idx.get(&a.node).is_some_and(|&i| {
+                !live_pods.contains(&(i, format!("{ns}/{}", a.pod)))
+                    && !infos[i].shares_host
+                    && a.host_budget > 0
+            })
+        });
+        let has_live_succ = has_missing_rank
+            && pending_successors
+                .iter()
+                .find(|(pm, pa)| *pm == mi && pa.replica == rep_idx)
+                .is_some_and(|(_, sa)| {
+                    idx.get(&sa.node)
+                        .is_some_and(|&ni| live_pods.contains(&(ni, format!("{ns}/{}", sa.pod))))
+                });
+        if needs_host_check || has_live_succ {
+            pending_auto.push(((mi, rep_idx), group));
+            continue;
+        }
+        for a in group {
+            let Some(&i) = idx.get(&a.node) else { continue };
+            let pod_key = format!("{ns}/{}", a.pod);
+            let live_pod = pod_host_mem.get(&(i, pod_key.clone())).copied();
             // Prefer the live Pod's explicit host-budget annotation when present (0 for legacy pods)
             // so in-flight HA serving pods retain their real reservation until replaced.
             let host_budget = live_pod.unwrap_or(a.host_budget);
@@ -740,11 +776,20 @@ pub fn place(
         }
     }
 
-    // Sub-pass 2b: validate remaining missing primaries, promoting eligible pre-pod successors on host_over.
+    // Sub-pass 2b: validate remaining missing primaries atomically across all ranks, promoting
+    // eligible pre-pod successors on host_over.
     for ((mi, rep_idx), group) in remaining_auto {
+        let ns = models[mi]["metadata"]["namespace"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         let mut needed: HashMap<usize, u64> = HashMap::new();
         for a in &group {
-            if let Some(&i) = idx.get(&a.node) {
+            if let Some(&i) = idx.get(&a.node)
+                && !live_pods.contains(&(i, format!("{ns}/{}", a.pod)))
+                && !infos[i].shares_host
+                && a.host_budget > 0
+            {
                 *needed.entry(i).or_default() = needed
                     .get(&i)
                     .copied()
@@ -798,14 +843,14 @@ pub fn place(
             }
             continue;
         }
-        let ns = models[mi]["metadata"]["namespace"]
-            .as_str()
-            .unwrap_or_default();
         for a in group {
             let Some(&i) = idx.get(&a.node) else { continue };
             let pod_key = format!("{ns}/{}", a.pod);
+            let pod_present = live_pods.contains(&(i, pod_key.clone()));
+            let live_pod = pod_host_mem.get(&(i, pod_key.clone())).copied();
+            let host_budget = live_pod.unwrap_or(a.host_budget);
             infos[i].alloc += a.budget.unwrap_or(a.resident);
-            infos[i].charge_host(a.host_budget, true);
+            infos[i].charge_host(host_budget, !a.running || !pod_present);
             infos[i].pods.insert(pod_key);
             add_host(&mut hosts, mi, i, a.replica);
         }
@@ -5037,5 +5082,84 @@ mod tests {
             let early = ms.iter().find(|m| name(m) == "early").unwrap();
             assert_eq!(node_of(early, 0, 0), None);
         }
+
+        // 6. Missing unified-memory primary + live 40 GiB discrete successor + competing 30 GiB
+        //    missing primary on the 64 GiB host: unified missing primary promotes its live successor first.
+        //    spark-2 has 10 GiB free so early2 (20 GiB) cannot spill onto it once displaced from gpu-shared.
+        let mut unified_missing = node("spark-2", 10, "10.0.0.5");
+        unified_missing["status"]["inventory"]["sharesHostMemory"] = json!(true);
+        let mut m_uni_miss = model("ple-c", 20, 1);
+        m_uni_miss["spec"]["rollout"] = json!({"highAvailability": true});
+        m_uni_miss["spec"]["hostMemoryBytes"] = json!(40 * GIB);
+        m_uni_miss["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+            "ranks": [{"rank": 0, "node": "spark-2", "pod": "ple-c-0-0", "instanceId": "id0"}],
+            "next": {
+                "reason": "update", "startSeq": 2, "state": "starting",
+                "ranks": [{"rank": 0, "node": "gpu-shared", "pod": "ple-c-0-0-b", "instanceId": "id1"}]
+            }
+        }]});
+        let mut m_early2 = model("early2", 20, 1);
+        m_early2["spec"]["hostMemoryBytes"] = json!(30 * GIB);
+        m_early2["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.2:8080",
+            "ranks": [{"rank": 0, "node": "gpu-shared", "pod": "early2-0-0", "instanceId": "e0"}]
+        }]});
+        let mut ns_u = vec![unified_missing, shared.clone()];
+        let mut ms_u = vec![m_early2, m_uni_miss];
+        run(&mut ns_u, &mut ms_u, &[], std::slice::from_ref(&succ_40g));
+        assert_eq!(node_of(&ms_u[1], 0, 0).as_deref(), Some("gpu-shared"));
+        assert_eq!(
+            ms_u[1]["status"]["replicas"][0]["ranks"][0]["pod"],
+            "ple-c-0-0-b"
+        );
+        assert!(ms_u[1]["status"]["replicas"][0].get("next").is_none());
+        assert_eq!(node_of(&ms_u[0], 0, 0), None);
+
+        // 7. Partial multi-rank revalidation is atomic: when rank 0 has a live pod on gpu-r0 and
+        //    missing rank 1 fails host fit on undersized gpu-r1, gpu-r0's reservation is NOT leaked
+        //    so gpu-r0 remains reusable for replacement placement (with exact allocatedBytes).
+        let mut r0 = node("gpu-r0", 100, "10.0.1.1");
+        r0["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        r0["status"]["live"]["hostAvailableBytes"] = json!(60 * GIB);
+        let mut r1_bad = node("gpu-r1", 100, "10.0.1.2");
+        r1_bad["status"]["inventory"]["hostMemoryBytes"] = json!(20 * GIB);
+        r1_bad["status"]["live"]["hostAvailableBytes"] = json!(18 * GIB);
+        let mut r2_good = node("gpu-r2", 100, "10.0.1.3");
+        r2_good["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        r2_good["status"]["live"]["hostAvailableBytes"] = json!(60 * GIB);
+        let rank0_pod = json!({
+            "metadata": {
+                "name": "mr-0-0", "namespace": "ns", "labels": {MODEL_LABEL: "mr"},
+                "annotations": {crate::model_pod::ANN_HOST_MEMORY_BYTES: (30 * GIB).to_string()}
+            },
+            "spec": {"nodeName": "gpu-r0", "containers": [{"name": "tessera", "resources": {"requests": {"memory": (30 * GIB).to_string()}}}]},
+            "status": {"phase": "Running"}
+        });
+        let mut mr = model("mr", 20, 1);
+        mr["spec"]["ranks"] = json!(2);
+        mr["spec"]["hostMemoryBytes"] = json!(30 * GIB);
+        mr["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running",
+            "ranks": [
+                {"rank": 0, "node": "gpu-r0", "pod": "mr-0-0", "instanceId": "i0"},
+                {"rank": 1, "node": "gpu-r1", "pod": "mr-0-1", "instanceId": "i1"}
+            ]
+        }]});
+        let mut ns_mr = vec![r0, r1_bad, r2_good];
+        let mut ms_mr = vec![mr];
+        run(&mut ns_mr, &mut ms_mr, &[], &[rank0_pod]);
+        let placed_nodes: HashSet<_> = [
+            node_of(&ms_mr[0], 0, 0).unwrap(),
+            node_of(&ms_mr[0], 0, 1).unwrap(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            placed_nodes,
+            HashSet::from(["gpu-r0".to_string(), "gpu-r2".to_string()])
+        );
+        // Exact allocatedBytes on gpu-r0 (20 GiB, NOT double-counted as 40 GiB!).
+        assert_eq!(ns_mr[0]["status"]["allocatedBytes"], json!(20 * GIB));
     }
 }
