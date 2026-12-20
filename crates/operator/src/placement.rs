@@ -184,6 +184,28 @@ impl Node {
         }
         true
     }
+
+    /// Charges discrete-GPU host RAM budget for an assigned pod on this node.
+    /// When `fresh` is true (newly placed or not yet running), also reserves against live free RAM.
+    fn charge_host(&mut self, host_budget: u64, fresh: bool) {
+        if !self.shares_host {
+            self.host_alloc = self.host_alloc.saturating_add(host_budget);
+            if fresh {
+                self.host_fresh = self.host_fresh.saturating_add(host_budget);
+            }
+        }
+    }
+
+    /// Releases discrete-GPU host RAM budget for a pod leaving this node.
+    /// When `fresh` is true (pod was not yet running), also releases its reservation against live free RAM.
+    fn release_host(&mut self, host_budget: u64, fresh: bool) {
+        if !self.shares_host {
+            self.host_alloc = self.host_alloc.saturating_sub(host_budget);
+            if fresh {
+                self.host_fresh = self.host_fresh.saturating_sub(host_budget);
+            }
+        }
+    }
 }
 
 fn canonical_cpu_arch(arch: &str) -> &str {
@@ -208,10 +230,34 @@ fn parse_min_tesserax(raw: Option<&str>) -> MinTesserax {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return MinTesserax::None;
     };
-    match version(s) {
+    let ver = s.strip_prefix(">=").map_or(s, str::trim_start);
+    match version(ver) {
         Some(v) => MinTesserax::Required(v),
         None => MinTesserax::Invalid(s.to_string()),
     }
+}
+
+fn min_tesserax_mismatch(
+    min_tesserax: &MinTesserax,
+    engine: Option<&semver::Version>,
+) -> Option<String> {
+    match min_tesserax {
+        MinTesserax::None => None,
+        MinTesserax::Invalid(raw) => Some(format!("invalid min_tesserax `{raw}`")),
+        MinTesserax::Required(min) => match engine {
+            Some(have) if have < min => Some(format!("engine {have} < required {min}")),
+            _ => None,
+        },
+    }
+}
+
+/// Extracts the semver tag from an engine image reference, stripping any `@sha256:...` digest first.
+fn image_engine_version(image: &str) -> Option<semver::Version> {
+    let without_digest = image.split('@').next().unwrap_or(image);
+    without_digest
+        .rsplit_once(':')
+        .filter(|(_, tag)| !tag.contains('/'))
+        .and_then(|(_, tag)| version(tag))
 }
 
 /// One hardware variant of a model.
@@ -287,18 +333,8 @@ fn hardware_mismatch(
     {
         return Some(format!("host memory < {}", fmt_gib(min)));
     }
-    match min_tesserax {
-        MinTesserax::None => {}
-        MinTesserax::Invalid(raw) => {
-            return Some(format!("invalid min_tesserax `{raw}`"));
-        }
-        MinTesserax::Required(min) => {
-            if let Some(have) = engine
-                && have < min
-            {
-                return Some(format!("engine {have} < required {min}"));
-            }
-        }
+    if let Some(reason) = min_tesserax_mismatch(min_tesserax, engine) {
+        return Some(reason);
     }
     if rdma && n.rdma_net.is_none() {
         return Some("no RDMA".into());
@@ -316,10 +352,7 @@ pub fn variant_matches_node(
     let spec = &cluster["spec"];
     let info = Node::new(spec, node, &[]);
     let image = spec["engine"]["image"].as_str().unwrap_or_default();
-    let engine = image
-        .rsplit_once(':')
-        .filter(|(_, tag)| !tag.contains('/'))
-        .and_then(|(_, tag)| version(tag));
+    let engine = image_engine_version(image);
     let min = parse_min_tesserax(min_tesserax);
     hardware_mismatch(matcher, &min, engine.as_ref(), false, &info).is_none()
 }
@@ -352,8 +385,10 @@ fn variant_matches_top_level(model: &Value, v: &Value) -> bool {
     v_toml == top_toml
         && v_profile == top_profile
         && v["memoryBytes"].as_u64() == model["spec"]["memoryBytes"].as_u64()
-        && v["hostMemoryBytes"].as_u64().filter(|b| *b > 0)
-            == model["spec"]["hostMemoryBytes"].as_u64().filter(|b| *b > 0)
+        && crate::model_pod::discrete_host_memory_bytes(v["hostMemoryBytes"].as_u64())
+            == crate::model_pod::discrete_host_memory_bytes(
+                model["spec"]["hostMemoryBytes"].as_u64(),
+            )
         && normalized_knobs(&v["knobs"]) == normalized_knobs(&model["spec"]["knobs"])
 }
 
@@ -370,7 +405,10 @@ impl Req {
             vec![Variant {
                 name: None,
                 budget,
-                host_budget: model["spec"]["hostMemoryBytes"].as_u64().unwrap_or(0),
+                host_budget: crate::model_pod::discrete_host_memory_bytes(
+                    model["spec"]["hostMemoryBytes"].as_u64(),
+                )
+                .unwrap_or(0),
                 matcher: ann(MATCH)
                     .and_then(|m| serde_json::from_str(m).ok())
                     .unwrap_or(Value::Null),
@@ -384,7 +422,10 @@ impl Req {
                 list.push(Variant {
                     name: Some(vname.to_string()),
                     budget,
-                    host_budget: v["hostMemoryBytes"].as_u64().unwrap_or(0),
+                    host_budget: crate::model_pod::discrete_host_memory_bytes(
+                        v["hostMemoryBytes"].as_u64(),
+                    )
+                    .unwrap_or(0),
                     matcher: v["match"].clone(),
                     min_tesserax: parse_min_tesserax(v["minTesserax"].as_str()),
                 });
@@ -403,10 +444,7 @@ impl Req {
                 .as_str()
                 .filter(|c| !c.is_empty())
                 .map(String::from),
-            engine: image
-                .rsplit_once(':')
-                .filter(|(_, tag)| !tag.contains('/'))
-                .and_then(|(_, tag)| version(tag)),
+            engine: image_engine_version(image),
             variants,
         })
     }
@@ -442,7 +480,10 @@ impl Req {
     fn variant_ok(&self, holder: &Value, n: &Node) -> bool {
         let recorded = holder["variant"].as_str().filter(|v| !v.is_empty());
         if !self.has_variants() {
-            return recorded.is_none();
+            return recorded.is_none()
+                && self.variants.first().is_some_and(|v| {
+                    min_tesserax_mismatch(&v.min_tesserax, self.engine.as_ref()).is_none()
+                });
         }
         let Some(vname) = recorded else {
             return false;
@@ -522,21 +563,30 @@ pub fn place(
         .collect();
     let hard_lost = |n: &str| idx.get(n).is_none_or(|&i| dead[i]);
 
+    let mut pod_host_mem: HashMap<(usize, String), u64> = HashMap::new();
     for pod in pods {
         let phase = pod["status"]["phase"].as_str().unwrap_or_default();
         let Some(&i) = pod["spec"]["nodeName"].as_str().and_then(|n| idx.get(n)) else {
             continue;
         };
-        if phase == "Succeeded" || phase == "Failed" || infos[i].resource.is_empty() {
+        if phase == "Succeeded" || phase == "Failed" {
             continue;
         }
         if pod["metadata"]["labels"][MODEL_LABEL].is_string() {
-            infos[i].pods.insert(format!(
+            let key = format!(
                 "{}/{}",
                 pod["metadata"]["namespace"].as_str().unwrap_or_default(),
                 name(pod)
-            ));
-        } else if requested(pod, &infos[i].resource) > 0 {
+            );
+            if !infos[i].shares_host
+                && let Some(mem) = pod_memory_request_bytes(pod)
+            {
+                pod_host_mem.insert((i, key.clone()), mem);
+            }
+            if !infos[i].resource.is_empty() {
+                infos[i].pods.insert(key);
+            }
+        } else if !infos[i].resource.is_empty() && requested(pod, &infos[i].resource) > 0 {
             infos[i].base_used += 1;
         }
     }
@@ -569,14 +619,16 @@ pub fn place(
         let ns = model["metadata"]["namespace"].as_str().unwrap_or_default();
         for a in assignments(model) {
             let Some(&i) = idx.get(&a.node) else { continue };
+            let pod_key = format!("{ns}/{}", a.pod);
+            // Prefer the actual live Pod's memory request when present so in-flight HA serving
+            // pods retain their real host reservation until replaced instead of adopting a new spec.
+            let host_budget = pod_host_mem
+                .get(&(i, pod_key.clone()))
+                .copied()
+                .unwrap_or(a.host_budget);
             infos[i].alloc += a.budget.unwrap_or(a.resident);
-            if !infos[i].shares_host {
-                infos[i].host_alloc += a.host_budget;
-                if !a.running {
-                    infos[i].host_fresh += a.host_budget;
-                }
-            }
-            infos[i].pods.insert(format!("{ns}/{}", a.pod));
+            infos[i].charge_host(host_budget, !a.running);
+            infos[i].pods.insert(pod_key);
             add_host(&mut hosts, mi, i, a.replica);
         }
     }
@@ -660,7 +712,16 @@ pub fn place(
             }
             None => {
                 if let Some(outcome) = try_rebalance(
-                    cluster, &t, req, &failed, &eligible, &reqs, models, &mut infos, &mut hosts,
+                    cluster,
+                    &t,
+                    req,
+                    &failed,
+                    &eligible,
+                    &reqs,
+                    &pod_host_mem,
+                    models,
+                    &mut infos,
+                    &mut hosts,
                     now,
                 ) {
                     let entry = &mut models[t.model]["status"]["replicas"][t.pos];
@@ -714,10 +775,7 @@ fn assign_replica(
     for (rank, &i) in chosen.iter().enumerate() {
         infos[i].alloc += variant.budget;
         infos[i].fresh += variant.budget;
-        if !infos[i].shares_host {
-            infos[i].host_alloc += variant.host_budget;
-            infos[i].host_fresh += variant.host_budget;
-        }
+        infos[i].charge_host(variant.host_budget, true);
         infos[i].pods.insert(req.pod_key(t.index, rank));
         add_host(hosts, t.model, i, t.index);
         let mut r = json!({"rank": rank, "node": infos[i].name});
@@ -765,10 +823,7 @@ fn assign_successor(
     let succ_pod = crate::model_pod::alternate_pod_name(&req.model, t.index as u32, 0, cur_pod);
     infos[node_i].alloc += variant.budget;
     infos[node_i].fresh += variant.budget;
-    if !infos[node_i].shares_host {
-        infos[node_i].host_alloc += variant.host_budget;
-        infos[node_i].host_fresh += variant.host_budget;
-    }
+    infos[node_i].charge_host(variant.host_budget, true);
     infos[node_i]
         .pods
         .insert(format!("{}/{}", req.ns, succ_pod));
@@ -1076,7 +1131,10 @@ fn assignments(model: &Value) -> Vec<Assignment> {
                         resident: r["residentBytes"].as_u64().unwrap_or(0),
                         pod,
                         budget: eff.memory_bytes,
-                        host_budget: eff.host_memory_bytes.unwrap_or(0),
+                        host_budget: crate::model_pod::discrete_host_memory_bytes(
+                            eff.host_memory_bytes,
+                        )
+                        .unwrap_or(0),
                         running,
                     });
                 }
@@ -1108,7 +1166,10 @@ fn assignments(model: &Value) -> Vec<Assignment> {
                             resident: r["residentBytes"].as_u64().unwrap_or(0),
                             pod,
                             budget: next_eff.memory_bytes,
-                            host_budget: next_eff.host_memory_bytes.unwrap_or(0),
+                            host_budget: crate::model_pod::discrete_host_memory_bytes(
+                                next_eff.host_memory_bytes,
+                            )
+                            .unwrap_or(0),
                             running: next_running,
                         });
                     }
@@ -1127,7 +1188,10 @@ fn assignments(model: &Value) -> Vec<Assignment> {
                         resident: 0,
                         pod: crate::model_pod::pod_name(model_name, replica as u32, rank as u32),
                         budget: eff.memory_bytes,
-                        host_budget: eff.host_memory_bytes.unwrap_or(0),
+                        host_budget: crate::model_pod::discrete_host_memory_bytes(
+                            eff.host_memory_bytes,
+                        )
+                        .unwrap_or(0),
                         running: false,
                     });
                 }
@@ -1229,6 +1293,7 @@ fn collect_victims(
     cluster: &Value,
     target_model: usize,
     reqs: &HashMap<usize, Req>,
+    pod_host_mem: &HashMap<(usize, String), u64>,
     models: &[Value],
     idx: &HashMap<String, usize>,
     now: i64,
@@ -1275,7 +1340,12 @@ fn collect_victims(
                 .unwrap_or_else(|| vreq.pod_key(index, 0));
             let eff = crate::model_pod::variant_of(&models[mi], Some(r));
             let budget = eff.memory_bytes.unwrap_or(vreq.variants[0].budget);
-            let host_budget = eff.host_memory_bytes.unwrap_or(0);
+            let host_budget = pod_host_mem
+                .get(&(node_i, pod_key.clone()))
+                .copied()
+                .unwrap_or_else(|| {
+                    crate::model_pod::discrete_host_memory_bytes(eff.host_memory_bytes).unwrap_or(0)
+                });
             let running = r["state"].as_str() == Some("running");
             victims.push(Victim {
                 model: mi,
@@ -1299,15 +1369,12 @@ fn collect_victims(
     victims
 }
 
-#[allow(clippy::too_many_arguments)]
-fn variant_fits_projected(
+fn vram_and_slots_fit_projected(
     req: &Req,
     v: &Variant,
     n: &Node,
     replica: usize,
     freed_bytes: u64,
-    freed_host_bytes: u64,
-    freed_host_fresh: u64,
     freed_slots: i64,
 ) -> bool {
     let (Some(total), Some(free)) = (n.total, n.free_now()) else {
@@ -1316,13 +1383,7 @@ fn variant_fits_projected(
     let need = v.budget.saturating_add(n.headroom);
     let alloc_after = n.alloc.saturating_sub(freed_bytes);
     let free_after = free.saturating_add(freed_bytes).min(total);
-    if !n.usable
-        || !req.class_ok(&n.class)
-        || req.variant_hardware_mismatch(v, n).is_some()
-        || alloc_after.saturating_add(need) > total
-        || need > free_after
-        || !n.host_fits_projected(v.host_budget, freed_host_bytes, freed_host_fresh)
-    {
+    if alloc_after.saturating_add(need) > total || need > free_after {
         return false;
     }
     if n.resource.is_empty() {
@@ -1334,6 +1395,24 @@ fn variant_fits_projected(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn variant_fits_projected(
+    req: &Req,
+    v: &Variant,
+    n: &Node,
+    replica: usize,
+    freed_bytes: u64,
+    freed_host_bytes: u64,
+    freed_host_fresh: u64,
+    freed_slots: i64,
+) -> bool {
+    n.usable
+        && req.class_ok(&n.class)
+        && req.variant_hardware_mismatch(v, n).is_none()
+        && vram_and_slots_fit_projected(req, v, n, replica, freed_bytes, freed_slots)
+        && n.host_fits_projected(v.host_budget, freed_host_bytes, freed_host_fresh)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_rebalance(
     cluster: &Value,
     t: &Todo,
@@ -1341,6 +1420,7 @@ fn try_rebalance(
     failed: &[String],
     eligible: &[usize],
     reqs: &HashMap<usize, Req>,
+    pod_host_mem: &HashMap<(usize, String), u64>,
     models: &mut [Value],
     infos: &mut [Node],
     hosts: &mut Hosts,
@@ -1351,7 +1431,7 @@ fn try_rebalance(
         .enumerate()
         .map(|(i, n)| (n.name.clone(), i))
         .collect();
-    let victims = collect_victims(cluster, t.model, reqs, models, &idx, now);
+    let victims = collect_victims(cluster, t.model, reqs, pod_host_mem, models, &idx, now);
     if victims.is_empty() {
         return None;
     }
@@ -1406,6 +1486,13 @@ fn try_rebalance(
             let mut freed_slots = 0i64;
             for (vi, v) in victims.iter().enumerate() {
                 if v.node != i || v.budget >= tv.budget {
+                    continue;
+                }
+                // When VRAM and GPU slots already fit, only discrete host RAM is short;
+                // evicting a zero-host-budget victim cannot help and could break relocation.
+                if v.host_budget == 0
+                    && vram_and_slots_fit_projected(req, tv, n, t.index, freed_bytes, freed_slots)
+                {
                     continue;
                 }
                 picked.push(vi);
@@ -1529,23 +1616,13 @@ fn try_rebalance(
                 };
                 let dest_var = &vreq.variants[dest_vi];
                 sim_infos[src].alloc = sim_infos[src].alloc.saturating_sub(v.budget);
-                if !sim_infos[src].shares_host {
-                    sim_infos[src].host_alloc =
-                        sim_infos[src].host_alloc.saturating_sub(v.host_budget);
-                    if !v.running {
-                        sim_infos[src].host_fresh =
-                            sim_infos[src].host_fresh.saturating_sub(v.host_budget);
-                    }
-                }
+                sim_infos[src].release_host(v.host_budget, !v.running);
                 sim_infos[src].pods.remove(&v.pod_key);
                 remove_host(&mut sim_hosts, v.model, src, v.index);
 
                 sim_infos[dest].alloc += dest_var.budget;
                 sim_infos[dest].fresh += dest_var.budget;
-                if !sim_infos[dest].shares_host {
-                    sim_infos[dest].host_alloc += dest_var.host_budget;
-                    sim_infos[dest].host_fresh += dest_var.host_budget;
-                }
+                sim_infos[dest].charge_host(dest_var.host_budget, true);
                 sim_infos[dest].pods.insert(vreq.pod_key(v.index, 0));
                 add_host(&mut sim_hosts, v.model, dest, v.index);
                 relocations.push((vi, dest, dest_vi));
@@ -1607,21 +1684,13 @@ fn try_rebalance(
         o.insert("ranks".into(), json!([r]));
 
         infos[src].alloc = infos[src].alloc.saturating_sub(v.budget);
-        if !infos[src].shares_host {
-            infos[src].host_alloc = infos[src].host_alloc.saturating_sub(v.host_budget);
-            if !v.running {
-                infos[src].host_fresh = infos[src].host_fresh.saturating_sub(v.host_budget);
-            }
-        }
+        infos[src].release_host(v.host_budget, !v.running);
         infos[src].pods.remove(&v.pod_key);
         remove_host(hosts, v.model, src, v.index);
 
         infos[dest].alloc += dest_var.budget;
         infos[dest].fresh += dest_var.budget;
-        if !infos[dest].shares_host {
-            infos[dest].host_alloc += dest_var.host_budget;
-            infos[dest].host_fresh += dest_var.host_budget;
-        }
+        infos[dest].charge_host(dest_var.host_budget, true);
         infos[dest].pods.insert(vreq.pod_key(v.index, 0));
         add_host(hosts, v.model, dest, v.index);
 
@@ -1648,12 +1717,10 @@ fn try_rebalance(
     {
         Some(RebalanceOutcome::Placed(targets))
     } else {
-        let mut msg = format!("Rebalancing: moving {} to free space", notes.join(", "));
-        if msg.len() > 260 {
-            msg.truncate(257);
-            msg.push_str("...");
-        }
-        Some(RebalanceOutcome::Waiting(msg))
+        Some(RebalanceOutcome::Waiting(truncate_message(format!(
+            "Rebalancing: moving {} to free space",
+            notes.join(", ")
+        ))))
     }
 }
 
@@ -1770,7 +1837,7 @@ fn explain_no_fit(
         matched.push((avail, format!("{}: ineligible", n.name)));
     }
 
-    let mut msg = if req.ranks > 1 && !eligible.is_empty() {
+    let msg = if req.ranks > 1 && !eligible.is_empty() {
         let ready_names: Vec<&str> = eligible.iter().map(|&i| infos[i].name.as_str()).collect();
         let group_label = if req.rdma { "RDMA group" } else { "node class" };
         matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -1811,8 +1878,18 @@ fn explain_no_fit(
         "No eligible nodes fit this replica".into()
     };
 
-    if msg.len() > 260 {
-        msg.truncate(257);
+    truncate_message(msg)
+}
+
+fn truncate_message(mut msg: String) -> String {
+    const MAX_LEN: usize = 260;
+    const PREFIX_LEN: usize = MAX_LEN - 3;
+    if msg.len() > MAX_LEN {
+        let mut end = PREFIX_LEN;
+        while end > 0 && !msg.is_char_boundary(end) {
+            end -= 1;
+        }
+        msg.truncate(end);
         msg.push_str("...");
     }
     msg
@@ -1876,11 +1953,73 @@ pub(crate) fn requested(pod: &Value, resource: &str) -> i64 {
     sum.max(init)
 }
 
-/// Lenient semver: optional leading `>=` and `v`, missing minor or patch, pre-release or build
-/// suffix ignored.
+fn memory_quantity_bytes(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let s = v.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    const SUFFIXES: &[(&str, u64)] = &[
+        ("Ei", 1u64 << 60),
+        ("Pi", 1u64 << 50),
+        ("Ti", 1u64 << 40),
+        ("Gi", 1u64 << 30),
+        ("Mi", 1u64 << 20),
+        ("Ki", 1u64 << 10),
+        ("E", 1_000_000_000_000_000_000),
+        ("P", 1_000_000_000_000_000),
+        ("T", 1_000_000_000_000),
+        ("G", 1_000_000_000),
+        ("M", 1_000_000),
+        ("k", 1_000),
+    ];
+    let (num, mult) = SUFFIXES
+        .iter()
+        .find_map(|&(sfx, m)| s.strip_suffix(sfx).map(|n| (n, m)))
+        .unwrap_or((s, 1));
+    if let Ok(n) = num.parse::<u64>() {
+        return n.checked_mul(mult);
+    }
+    if num.contains('.') || num.contains(['e', 'E']) {
+        let f = num.parse::<f64>().ok()?;
+        if !f.is_finite() || f < 0.0 {
+            return None;
+        }
+        let scaled = f * (mult as f64);
+        if scaled.is_finite() && scaled <= u64::MAX as f64 {
+            return Some(scaled.round() as u64);
+        }
+    }
+    None
+}
+
+/// Host memory request of a pod in bytes: the larger of its containers' sum and any init container,
+/// matching Kubernetes pod-level memory request scheduling semantics.
+fn pod_memory_request_bytes(pod: &Value) -> Option<u64> {
+    let one = |c: &Value| memory_quantity_bytes(&c["resources"]["requests"]["memory"]);
+    let mut any = false;
+    let mut sum = 0u64;
+    for c in array(&pod["spec"]["containers"]) {
+        if let Some(b) = one(c) {
+            any = true;
+            sum = sum.saturating_add(b);
+        }
+    }
+    let mut init_max = 0u64;
+    for c in array(&pod["spec"]["initContainers"]) {
+        if let Some(b) = one(c) {
+            any = true;
+            init_max = init_max.max(b);
+        }
+    }
+    any.then(|| sum.max(init_max))
+}
+
+/// Lenient semver: optional leading `v`, missing minor or patch, pre-release or build suffix ignored.
 fn version(s: &str) -> Option<semver::Version> {
     let trimmed = s.trim();
-    let trimmed = trimmed.strip_prefix(">=").map_or(trimmed, str::trim_start);
     let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
     let core = trimmed.split(['-', '+']).next()?;
     let mut parts: Vec<&str> = core.split('.').collect();
@@ -3543,7 +3682,7 @@ mod tests {
             );
 
             // Variant-level gate and prewarm helper (`variant_matches_node`)
-            let mut mv = float_model(
+            let mv = float_model(
                 "mv",
                 1,
                 json!([{
@@ -3564,7 +3703,7 @@ mod tests {
                 Some(gate),
             ));
 
-            let mut models_v_new = vec![mv.clone()];
+            let mut models_v_new = vec![mv];
             place(&c_new, &mut nodes, &mut models_v_new, &[], &[], NOW);
             assert_eq!(node_of(&models_v_new[0], 0, 0).as_deref(), Some("a"));
             assert!(variant_matches_node(
@@ -3573,7 +3712,6 @@ mod tests {
                 &json!({"backend": "cuda"}),
                 Some(gate),
             ));
-            mv["status"] = Value::Null;
         }
     }
 
@@ -3734,5 +3872,431 @@ mod tests {
         run(&mut nodes_var, &mut models_var, &[], &[]);
         assert_eq!(node_of(&models_var[0], 0, 0).as_deref(), Some("gpu-1"));
         assert_eq!(models_var[0]["status"]["replicas"][0]["variant"], "ple-fit");
+    }
+
+    #[test]
+    fn existing_non_variant_assignments_and_ha_successors_revalidate_min_tesserax() {
+        let mut c = cluster();
+        c["spec"]["engine"]["image"] = json!("ghcr.io/kindlingai/tessera:0.8.2");
+        let mut nodes = vec![node("a", 100, "10.0.0.1"), node("b", 90, "10.0.0.2")];
+
+        // 1. Place a non-variant model with a compatible top-level min_tesserax.
+        let mut m = model("m", 40, 1);
+        m["metadata"]["annotations"] = json!({MIN_TESSERAX: ">=0.8.0"});
+        let mut models = vec![m];
+        place(&c, &mut nodes, &mut models, &[], &[], NOW);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("a"));
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 40 * GIB);
+        models[0]["status"]["replicas"][0]["state"] = json!("running");
+
+        // 2. Raise min_tesserax WITHOUT clearing status: existing assignment must be unplaced.
+        models[0]["metadata"]["annotations"][MIN_TESSERAX] = json!(">=0.8.5");
+        place(&c, &mut nodes, &mut models, &[], &[], NOW);
+        assert_eq!(node_of(&models[0], 0, 0), None);
+        assert_eq!(models[0]["status"]["replicas"][0]["reason"], "no_fit");
+        assert!(
+            models[0]["status"]["replicas"][0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("engine 0.8.2 < required 0.8.5"),
+            "got {:?}",
+            models[0]["status"]["replicas"][0]["message"]
+        );
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 0);
+        assert!(!replica_variant_ok(
+            &c,
+            &models[0],
+            &nodes[0],
+            &models[0]["status"]["replicas"][0],
+        ));
+
+        // 3. Re-place with compatible min_tesserax, then change to malformed without clearing status.
+        models[0]["metadata"]["annotations"][MIN_TESSERAX] = json!(">=0.8.2");
+        place(&c, &mut nodes, &mut models, &[], &[], NOW);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("a"));
+        models[0]["metadata"]["annotations"][MIN_TESSERAX] = json!("not-a-version");
+        place(&c, &mut nodes, &mut models, &[], &[], NOW);
+        assert_eq!(node_of(&models[0], 0, 0), None);
+        assert!(
+            models[0]["status"]["replicas"][0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("invalid min_tesserax"),
+            "got {:?}",
+            models[0]["status"]["replicas"][0]["message"]
+        );
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], 0);
+
+        // 4. HA model without variants:
+        //    (a) a running replica without `next` opens a `move` successor when min_tesserax
+        //        becomes incompatible, keeping the serving pod until compatible.
+        let mut c_ha = c.clone();
+        c_ha["spec"]["rollout"] = json!({"highAvailability": true});
+        let mut ha_no_next = model("ha-m", 40, 1);
+        ha_no_next["haEligible"] = json!(true);
+        ha_no_next["metadata"]["annotations"] = json!({MIN_TESSERAX: ">=0.8.5"});
+        ha_no_next["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running",
+            "ranks": [{"rank": 0, "node": "a", "pod": "ha-m-0-0", "instanceId": "id0"}]
+        }]});
+        let mut ha_nodes_open = vec![node("a", 100, "10.0.0.1"), node("b", 90, "10.0.0.2")];
+        let mut ha_models_open = vec![ha_no_next];
+        place(
+            &c_ha,
+            &mut ha_nodes_open,
+            &mut ha_models_open,
+            &[],
+            &[],
+            NOW,
+        );
+        let r = &ha_models_open[0]["status"]["replicas"][0];
+        assert_eq!(r["ranks"][0]["node"], "a");
+        assert_eq!(r["next"]["reason"], "move");
+        assert_eq!(r["next"]["ranks"], json!([]));
+        assert!(
+            r["next"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("engine 0.8.2 < required 0.8.5"),
+            "got {:?}",
+            r["next"]["message"]
+        );
+
+        //    (b) an in-flight successor is dropped when min_tesserax becomes incompatible,
+        //        and is not promoted even if the old node is hard-lost.
+        let mut ha_m = model("ha-m", 40, 1);
+        ha_m["haEligible"] = json!(true);
+        ha_m["metadata"]["annotations"] = json!({MIN_TESSERAX: ">=0.8.5"});
+        ha_m["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running",
+            "ranks": [{"rank": 0, "node": "a", "pod": "ha-m-0-0", "instanceId": "id0"}],
+            "next": {
+                "reason": "update", "startSeq": 2, "state": "loading",
+                "ranks": [{"rank": 0, "node": "b", "pod": "ha-m-0-0-b"}]
+            }
+        }]});
+        let mut ha_nodes = vec![node("a", 100, "10.0.0.1"), node("b", 90, "10.0.0.2")];
+        let mut ha_models = vec![ha_m.clone()];
+        place(&c_ha, &mut ha_nodes, &mut ha_models, &[], &[], NOW);
+        let r = &ha_models[0]["status"]["replicas"][0];
+        assert_eq!(r["ranks"][0]["node"], "a");
+        assert_eq!(r["next"]["ranks"], json!([]));
+        assert_eq!(r["next"]["state"], "pending");
+        assert!(
+            r["next"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("engine 0.8.2 < required 0.8.5"),
+            "got {:?}",
+            r["next"]["message"]
+        );
+        assert_eq!(ha_nodes[1]["status"]["allocatedBytes"], 0);
+
+        // Hard-lost node `a` must not promote the incompatible successor on `b`.
+        not_ready(&mut ha_nodes[0], 200);
+        let mut ha_models_lost = vec![ha_m];
+        place(&c_ha, &mut ha_nodes, &mut ha_models_lost, &[], &[], NOW);
+        assert_eq!(node_of(&ha_models_lost[0], 0, 0), None);
+        assert_eq!(ha_nodes[1]["status"]["allocatedBytes"], 0);
+    }
+
+    #[test]
+    fn ha_rollout_preserves_serving_pod_host_budget_on_increase_and_decrease() {
+        let pod_with_mem = |pod_name: &str, model_name: &str, node_name: &str, mem_bytes: u64| {
+            json!({
+                "metadata": {"name": pod_name, "namespace": "ns", "labels": {MODEL_LABEL: model_name}},
+                "spec": {
+                    "nodeName": node_name,
+                    "containers": [{
+                        "name": "tessera",
+                        "resources": {"requests": {"memory": mem_bytes.to_string()}}
+                    }]
+                },
+                "status": {"phase": "Running"}
+            })
+        };
+
+        let make_node = |n: &str, ip: &str, host_avail_gib: u64| {
+            let mut nd = node(n, 100, ip);
+            nd["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+            nd["status"]["live"]["hostAvailableBytes"] = json!(host_avail_gib * GIB);
+            nd
+        };
+
+        // 1. Increasing host budget (10 GiB -> 40 GiB on a 64 GiB host):
+        //    Serving pod actually holds 10 GiB (from live Pod request), so 10 + 40 = 50 GiB <= 64 GiB
+        //    fits on the same node instead of wrongly charging 40 + 40 = 80 GiB.
+        let mut m_inc = model("ple", 20, 1);
+        m_inc["spec"]["rollout"] = json!({"highAvailability": true});
+        m_inc["spec"]["hostMemoryBytes"] = json!(40 * GIB);
+        m_inc["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+            "ranks": [{"rank": 0, "node": "gpu-1", "pod": "ple-0-0", "instanceId": "id0"}],
+            "next": {"reason": "update", "startSeq": 2, "state": "pending", "ranks": []}
+        }]});
+        let serving_10g = pod_with_mem("ple-0-0", "ple", "gpu-1", 10 * GIB);
+        let mut nodes = vec![make_node("gpu-1", "10.0.0.1", 50)];
+        let mut models = vec![m_inc];
+        run(
+            &mut nodes,
+            &mut models,
+            &[],
+            std::slice::from_ref(&serving_10g),
+        );
+        let r = &models[0]["status"]["replicas"][0];
+        assert_eq!(r["ranks"][0]["node"], "gpu-1");
+        assert_eq!(r["next"]["ranks"][0]["node"], "gpu-1");
+        assert_eq!(r["next"]["ranks"][0]["pod"], "ple-0-0-b");
+        assert!(r["next"].get("message").is_none());
+
+        // On the next pass with both placed (10 GiB serving + 40 GiB pending successor = 50 GiB),
+        // an additional 20 GiB model cannot squeeze into the 64 GiB host.
+        let mut extra = model("other", 10, 1);
+        extra["spec"]["hostMemoryBytes"] = json!(20 * GIB);
+        models.push(extra.clone());
+        run(&mut nodes, &mut models, &[], &[serving_10g]);
+        assert_eq!(node_of(&models[1], 0, 0), None);
+
+        // 2. Decreasing host budget (50 GiB -> 20 GiB on a 64 GiB host):
+        //    Serving pod still holds 50 GiB until replacement, so 50 + 20 = 70 GiB > 64 GiB
+        //    must NOT co-locate the successor on gpu-1 even if live hostAvailableBytes is 30 GiB.
+        let mut m_dec_block = model("ple", 20, 1);
+        m_dec_block["spec"]["rollout"] = json!({"highAvailability": true});
+        m_dec_block["spec"]["hostMemoryBytes"] = json!(20 * GIB);
+        m_dec_block["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+            "ranks": [{"rank": 0, "node": "gpu-1", "pod": "ple-0-0", "instanceId": "id0"}],
+            "next": {"reason": "update", "startSeq": 2, "state": "pending", "ranks": []}
+        }]});
+        let serving_50g = pod_with_mem("ple-0-0", "ple", "gpu-1", 50 * GIB);
+        let mut nodes_dec = vec![make_node("gpu-1", "10.0.0.1", 30)];
+        let mut models_dec = vec![m_dec_block];
+        run(
+            &mut nodes_dec,
+            &mut models_dec,
+            &[],
+            std::slice::from_ref(&serving_50g),
+        );
+        let r = &models_dec[0]["status"]["replicas"][0];
+        assert_eq!(r["next"]["ranks"], json!([]));
+        assert!(
+            r["next"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("host free"),
+            "got {:?}",
+            r["next"]["message"]
+        );
+
+        // 3. Decreasing host budget (40 GiB -> 10 GiB on a 64 GiB host):
+        //    Successor (10 GiB) fits alongside the 40 GiB serving pod (50 <= 64), but a third
+        //    20 GiB model stays blocked (50 + 20 = 70 > 64) until the 40 GiB serving pod is swapped.
+        let mut m_dec = model("ple", 20, 1);
+        m_dec["spec"]["rollout"] = json!({"highAvailability": true});
+        m_dec["spec"]["hostMemoryBytes"] = json!(10 * GIB);
+        m_dec["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+            "ranks": [{"rank": 0, "node": "gpu-1", "pod": "ple-0-0", "instanceId": "id0"}],
+            "next": {"reason": "update", "startSeq": 2, "state": "pending", "ranks": []}
+        }]});
+        let serving_40g = pod_with_mem("ple-0-0", "ple", "gpu-1", 40 * GIB);
+        let mut nodes_dec2 = vec![make_node("gpu-1", "10.0.0.1", 40)];
+        let mut models_dec2 = vec![m_dec, extra.clone()];
+        run(&mut nodes_dec2, &mut models_dec2, &[], &[serving_40g]);
+        assert_eq!(
+            models_dec2[0]["status"]["replicas"][0]["next"]["ranks"][0]["node"],
+            "gpu-1"
+        );
+        assert_eq!(node_of(&models_dec2[1], 0, 0), None);
+
+        // Once the 10 GiB successor swaps in and replaces the 40 GiB serving pod, `other` fits.
+        let swapped_10g = pod_with_mem("ple-0-0-b", "ple", "gpu-1", 10 * GIB);
+        models_dec2[0]["status"]["replicas"][0] = json!({
+            "index": 0, "startSeq": 2, "state": "running", "endpoint": "10.1.1.2:8080",
+            "ranks": [{"rank": 0, "node": "gpu-1", "pod": "ple-0-0-b", "instanceId": "id0"}]
+        });
+        nodes_dec2[0]["status"]["live"]["hostAvailableBytes"] = json!(50 * GIB);
+        run(&mut nodes_dec2, &mut models_dec2, &[], &[swapped_10g]);
+        assert_eq!(node_of(&models_dec2[1], 0, 0).as_deref(), Some("gpu-1"));
+    }
+
+    #[test]
+    fn discrete_gpu_host_memory_below_one_gib_clamps_to_one_gib() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(crate::model_pod::discrete_host_memory_bytes(None), None);
+        assert_eq!(crate::model_pod::discrete_host_memory_bytes(Some(0)), None);
+        assert_eq!(
+            crate::model_pod::discrete_host_memory_bytes(Some(512 * MIB)),
+            Some(GIB)
+        );
+        assert_eq!(
+            crate::model_pod::discrete_host_memory_bytes(Some(2 * GIB)),
+            Some(2 * GIB)
+        );
+
+        let mut n = node("gpu-1", 100, "10.0.0.1");
+        n["status"]["inventory"]["hostMemoryBytes"] = json!(GIB);
+        n["status"]["live"]["hostAvailableBytes"] = json!(GIB);
+
+        // Two 512 MiB discrete-GPU models each normalize to 1 GiB (matching pod requests.memory),
+        // so only one fits on a 1 GiB host.
+        let mut a = model("ple-a", 10, 1);
+        a["spec"]["hostMemoryBytes"] = json!(512 * MIB);
+        let mut b = model("ple-b", 10, 1);
+        b["spec"]["hostMemoryBytes"] = json!(512 * MIB);
+        let mut nodes = vec![n.clone()];
+        let mut models = vec![a, b];
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("gpu-1"));
+        assert_eq!(node_of(&models[1], 0, 0), None);
+        assert!(
+            models[1]["status"]["replicas"][0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("need 1.00 GiB"),
+            "got {:?}",
+            models[1]["status"]["replicas"][0]["message"]
+        );
+
+        // Even once ple-a is running and hostAvailableBytes is 512 MiB, ple-b still does not fit.
+        models[0]["status"]["replicas"][0]["state"] = json!("running");
+        nodes[0]["status"]["live"]["hostAvailableBytes"] = json!(512 * MIB);
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(node_of(&models[1], 0, 0), None);
+
+        // Omitted and Some(0) hostMemoryBytes preserve legacy zero-tracking compatibility.
+        let legacy_a = model("legacy-a", 10, 1);
+        let mut legacy_b = model("legacy-b", 10, 1);
+        legacy_b["spec"]["hostMemoryBytes"] = json!(0);
+        let mut nodes_legacy = vec![n];
+        let mut models_legacy = vec![legacy_a, legacy_b];
+        run(&mut nodes_legacy, &mut models_legacy, &[], &[]);
+        assert_eq!(node_of(&models_legacy[0], 0, 0).as_deref(), Some("gpu-1"));
+        assert_eq!(node_of(&models_legacy[1], 0, 0).as_deref(), Some("gpu-1"));
+    }
+
+    #[test]
+    fn malformed_unicode_min_tesserax_truncates_without_panic() {
+        let mut c = cluster();
+        c["spec"]["engine"]["image"] = json!("ghcr.io/kindlingai/tessera:0.9.0");
+        let mut nodes = vec![node("a", 100, "10.0.0.1")];
+
+        for bad in ["é".repeat(200), "🚀".repeat(100)] {
+            let mut m = model("m", 40, 1);
+            m["metadata"]["annotations"] = json!({MIN_TESSERAX: bad});
+            let mut models = vec![m];
+            place(&c, &mut nodes, &mut models, &[], &[], NOW);
+            assert_eq!(node_of(&models[0], 0, 0), None);
+            let msg = models[0]["status"]["replicas"][0]["message"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(msg.contains("invalid min_tesserax"), "got {msg:?}");
+            assert!(msg.len() <= 260, "len {} > 260", msg.len());
+            assert!(msg.ends_with("..."), "got {msg:?}");
+        }
+    }
+
+    #[test]
+    fn digest_pinned_image_preserves_version_tag_for_min_tesserax() {
+        assert_eq!(
+            image_engine_version("tessera:0.8.2@sha256:abcdef"),
+            Some(semver::Version::new(0, 8, 2))
+        );
+        assert_eq!(
+            image_engine_version(
+                "registry.example.com:5000/kindlingai/tessera:0.8.2@sha256:abcdef"
+            ),
+            Some(semver::Version::new(0, 8, 2))
+        );
+        assert_eq!(
+            image_engine_version("registry.example.com:5000/kindlingai/tessera@sha256:abcdef"),
+            None
+        );
+
+        let mut c = cluster();
+        c["spec"]["engine"]["image"] = json!("tessera:0.8.2@sha256:abcdef");
+        let mut nodes = vec![node("a", 100, "10.0.0.1")];
+
+        // >=0.8.5 rejects tessera:0.8.2@sha256:abcdef in both place() and variant_matches_node().
+        let mut m_reject = model("m", 40, 1);
+        m_reject["metadata"]["annotations"] = json!({MIN_TESSERAX: ">=0.8.5"});
+        let mut models_reject = vec![m_reject];
+        place(&c, &mut nodes, &mut models_reject, &[], &[], NOW);
+        assert_eq!(node_of(&models_reject[0], 0, 0), None);
+        assert!(
+            models_reject[0]["status"]["replicas"][0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("engine 0.8.2 < required 0.8.5"),
+            "got {:?}",
+            models_reject[0]["status"]["replicas"][0]["message"]
+        );
+        assert!(!variant_matches_node(
+            &c,
+            &nodes[0],
+            &json!({"backend": "cuda"}),
+            Some(">=0.8.5"),
+        ));
+
+        // >=0.8.2 accepts tessera:0.8.2@sha256:abcdef.
+        let mut m_ok = model("m", 40, 1);
+        m_ok["metadata"]["annotations"] = json!({MIN_TESSERAX: ">=0.8.2"});
+        let mut models_ok = vec![m_ok];
+        place(&c, &mut nodes, &mut models_ok, &[], &[], NOW);
+        assert_eq!(node_of(&models_ok[0], 0, 0).as_deref(), Some("a"));
+        assert!(variant_matches_node(
+            &c,
+            &nodes[0],
+            &json!({"backend": "cuda"}),
+            Some(">=0.8.2"),
+        ));
+    }
+
+    #[test]
+    fn rebalance_skips_zero_host_budget_victims_when_only_host_ram_is_short() {
+        let mut gpu_a = node("gpu-a", 90, "10.0.0.1");
+        gpu_a["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        gpu_a["status"]["live"]["hostAvailableBytes"] = json!(34 * GIB);
+
+        let mut gpu_b = node("gpu-b", 25, "10.0.0.2");
+        gpu_b["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        gpu_b["status"]["live"]["hostAvailableBytes"] = json!(60 * GIB);
+
+        // `zero-host` has smaller VRAM (10 GiB) than `ple-small` (20 GiB) so it sorts first,
+        // has zero host budget, and cannot relocate to gpu-b (`failedNodes: ["gpu-b"]`).
+        let mut zero_host = model("zero-host", 10, 1);
+        zero_host["status"]["replicas"] = json!([{
+            "index": 0, "state": "running", "placedAt": rfc3339(NOW - 300),
+            "failedNodes": ["gpu-b"],
+            "ranks": [{"rank": 0, "node": "gpu-a", "pod": "zero-host-0-0", "instanceId": "z0"}]
+        }]);
+
+        // `ple-small` holds 30 GiB host RAM on gpu-a and CAN relocate to gpu-b.
+        let mut ple_small = model("ple-small", 20, 1);
+        ple_small["spec"]["hostMemoryBytes"] = json!(30 * GIB);
+        ple_small["status"]["replicas"] = json!([{
+            "index": 0, "state": "running", "placedAt": rfc3339(NOW - 300),
+            "ranks": [{"rank": 0, "node": "gpu-a", "pod": "ple-small-0-0", "instanceId": "s0"}]
+        }]);
+
+        // `ple-big` needs 30 GiB VRAM (already fits on gpu-a, too big for gpu-b) and 40 GiB host RAM.
+        let mut ple_big = model("ple-big", 30, 1);
+        ple_big["spec"]["hostMemoryBytes"] = json!(40 * GIB);
+
+        let mut nodes = vec![gpu_a, gpu_b];
+        let mut models = vec![zero_host, ple_small, ple_big];
+        run(&mut nodes, &mut models, &[], &[]);
+
+        // `zero-host` must NOT be evicted; only `ple-small` moves to gpu-b.
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("gpu-a"));
+        assert_eq!(node_of(&models[1], 0, 0).as_deref(), Some("gpu-b"));
+        assert_eq!(models[2]["status"]["replicas"][0]["reason"], "rebalancing");
+
+        // Once `ple-small` exits gpu-a and live hostAvailableBytes recovers, `ple-big` places on gpu-a.
+        nodes[0]["status"]["live"]["hostAvailableBytes"] = json!(60 * GIB);
+        run(&mut nodes, &mut models, &[], &[]);
+        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("gpu-a"));
+        assert_eq!(node_of(&models[1], 0, 0).as_deref(), Some("gpu-b"));
+        assert_eq!(node_of(&models[2], 0, 0).as_deref(), Some("gpu-a"));
     }
 }

@@ -67,6 +67,19 @@ impl<'a> EffectiveVariant<'a> {
     }
 }
 
+/// Minimum host memory request applied to discrete-GPU pods with an explicit positive
+/// `hostMemoryBytes` budget, matching the legacy `"1Gi"` default pod request.
+pub const MIN_DISCRETE_HOST_MEMORY_BYTES: u64 = 1 << 30;
+
+/// Normalizes an optional discrete-GPU `hostMemoryBytes` budget identically for placement
+/// accounting and Pod `resources.requests.memory`:
+/// - `None` or `Some(0)` -> `None` (preserves legacy `"1Gi"` pod request and zero host tracking)
+/// - `Some(b)` with `b > 0` -> `Some(b.max(1 GiB))`
+pub fn discrete_host_memory_bytes(raw: Option<u64>) -> Option<u64> {
+    raw.filter(|&b| b > 0)
+        .map(|b| b.max(MIN_DISCRETE_HOST_MEMORY_BYTES))
+}
+
 pub fn variant_of<'a>(model: &'a Value, replica: Option<&Value>) -> EffectiveVariant<'a> {
     if let Some(chosen) = replica
         .and_then(|r| r["variant"].as_str())
@@ -383,12 +396,12 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
             .pointer("/status/inventory/backend")
             .and_then(Value::as_str)
             .is_some_and(|b| b.eq_ignore_ascii_case("host"));
-    const ONE_GIB: u64 = 1 << 30;
     if let (Some(m), true) = (memory, shares_host) {
         requests.insert("memory".into(), json!(m.to_string()));
         limits.insert("memory".into(), json!((m + CGROUP_EXTRA_BYTES).to_string()));
-    } else if let (Some(h), false) = (v.host_memory_bytes, shares_host) {
-        requests.insert("memory".into(), json!(h.max(ONE_GIB).to_string()));
+    } else if let (Some(h), false) = (discrete_host_memory_bytes(v.host_memory_bytes), shares_host)
+    {
+        requests.insert("memory".into(), json!(h.to_string()));
     } else {
         requests.insert("memory".into(), json!("1Gi"));
     }
