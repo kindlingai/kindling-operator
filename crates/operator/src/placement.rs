@@ -1505,13 +1505,20 @@ struct Assignment {
 fn assignments(model: &Value) -> Vec<Assignment> {
     let model_name = name(model);
     let replicas = model["spec"]["replicas"].as_u64().unwrap_or(1) as usize;
+    let start_seq = model["spec"]["startSeq"].as_u64().unwrap_or(1);
     let auto = model["spec"]["placement"]["mode"].as_str() == Some("Auto");
     let mut out = vec![];
     for replica in 0..replicas {
         let entry = array(&model["status"]["replicas"])
             .iter()
             .find(|e| e["index"].as_u64() == Some(replica as u64));
-        if entry.is_some_and(|e| matches!(e["state"].as_str(), Some("failed" | "stopped"))) {
+        let restarting = entry.is_some_and(|e| {
+            e["state"].as_str() != Some("running")
+                && e["startSeq"].as_u64().is_some_and(|q| q != start_seq)
+        });
+        if entry.is_some_and(|e| {
+            matches!(e["state"].as_str(), Some("failed" | "stopped")) && !restarting
+        }) {
             continue;
         }
         let ranks = entry.map_or(&[][..], |e| array(&e["ranks"]));
@@ -1544,6 +1551,7 @@ fn assignments(model: &Value) -> Vec<Assignment> {
                 }
             }
             if let Some(e) = entry
+                && !restarting
                 && e["next"].is_object()
             {
                 let next_eff = crate::model_pod::variant_of(model, Some(&e["next"]));
@@ -5365,5 +5373,63 @@ mod tests {
             let cm = ms_10.iter().find(|m| name(m) == "comp-miss").unwrap();
             assert_eq!(node_of(cm, 0, 0), None);
         }
+
+        // 11. Restarting failed multi-rank replica (`startSeq` bump after `rank_exit`) is
+        //     included in placement accounting and host-memory validation:
+        //     (a) reserves capacity so a competing model cannot consume its nodes in the same pass;
+        //     (b) re-places off an undersized node instead of recreating on it.
+        let mut f0 = node("gpu-f0", 100, "10.0.5.1");
+        f0["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        f0["status"]["live"]["hostAvailableBytes"] = json!(60 * GIB);
+        let mut f1 = node("gpu-f1", 100, "10.0.5.2");
+        f1["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        f1["status"]["live"]["hostAvailableBytes"] = json!(60 * GIB);
+        let mut mr_fail = model("mr-fail", 20, 1);
+        mr_fail["spec"]["ranks"] = json!(2);
+        mr_fail["spec"]["startSeq"] = json!(2);
+        mr_fail["spec"]["hostMemoryBytes"] = json!(40 * GIB);
+        mr_fail["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "failed", "reason": "rank_exit",
+            "ranks": [
+                {"rank": 0, "node": "gpu-f0", "pod": "mr-fail-0-0", "instanceId": "f0"},
+                {"rank": 1, "node": "gpu-f1", "pod": "mr-fail-0-1", "instanceId": "f1"}
+            ]
+        }]});
+        let mut comp = model("comp", 20, 1);
+        comp["spec"]["hostMemoryBytes"] = json!(40 * GIB);
+        let mut ns_11a = vec![f0.clone(), f1.clone()];
+        let mut ms_11a = vec![mr_fail, comp];
+        run(&mut ns_11a, &mut ms_11a, &[], &[]);
+        assert_eq!(node_of(&ms_11a[0], 0, 0).as_deref(), Some("gpu-f0"));
+        assert_eq!(node_of(&ms_11a[0], 0, 1).as_deref(), Some("gpu-f1"));
+        assert_eq!(node_of(&ms_11a[1], 0, 0), None);
+
+        let mut f_small = node("gpu-small", 100, "10.0.5.3");
+        f_small["status"]["inventory"]["hostMemoryBytes"] = json!(20 * GIB);
+        f_small["status"]["live"]["hostAvailableBytes"] = json!(18 * GIB);
+        let mut mr_grow = model("mr-grow", 20, 1);
+        mr_grow["spec"]["ranks"] = json!(2);
+        mr_grow["spec"]["startSeq"] = json!(2);
+        mr_grow["spec"]["hostMemoryBytes"] = json!(40 * GIB);
+        mr_grow["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "failed", "reason": "rank_exit",
+            "ranks": [
+                {"rank": 0, "node": "gpu-f0", "pod": "mr-grow-0-0", "instanceId": "g0"},
+                {"rank": 1, "node": "gpu-small", "pod": "mr-grow-0-1", "instanceId": "g1"}
+            ]
+        }]});
+        let mut ns_11b = vec![f0, f_small, f1];
+        let mut ms_11b = vec![mr_grow];
+        run(&mut ns_11b, &mut ms_11b, &[], &[]);
+        let moved: HashSet<_> = [
+            node_of(&ms_11b[0], 0, 0).unwrap(),
+            node_of(&ms_11b[0], 0, 1).unwrap(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            moved,
+            HashSet::from(["gpu-f0".to_string(), "gpu-f1".to_string()])
+        );
     }
 }
