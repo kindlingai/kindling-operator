@@ -796,24 +796,34 @@ fn nodes_report(spec: &Value, nodes: &[Value], now: DateTime<Utc>) -> Vec<Value>
             } else {
                 raw_dev_mem
             };
+            let mut machine = json!({
+                "hostname": host,
+                "os": text(inv, "os"),
+                "arch": text(inv, "arch"),
+                "device": text(inv, "device"),
+                "backend": backend,
+                "device_arch": text(inv, "deviceArch"),
+                "driver": text(inv, "driver"),
+                "shares_host_memory": crate::shares_host_memory(inv),
+                "device_memory_bytes": dev_mem,
+                "host_memory_bytes": host_mem,
+            });
+            if let Some(c) = inv["class"].as_str().filter(|s| !s.is_empty()) {
+                machine["class"] = json!(c);
+            }
+            if let Some(step) = inv["ramStep"]
+                .as_u64()
+                .filter(|&s| s > 0 && s <= u64::from(u32::MAX))
+            {
+                machine["ram_step"] = json!(step);
+            }
             json!({
                 "name": name(n),
                 "class": n["status"]["nodeClass"],
                 "ready": ready(n),
                 "schedulable": n["spec"]["schedulable"] != false,
                 "tesserax_version": engine.as_deref().unwrap_or_else(|| text(inv, "tesseraxVersion")),
-                "machine": {
-                    "hostname": host,
-                    "os": text(inv, "os"),
-                    "arch": text(inv, "arch"),
-                    "device": text(inv, "device"),
-                    "backend": backend,
-                    "device_arch": text(inv, "deviceArch"),
-                    "driver": text(inv, "driver"),
-                    "shares_host_memory": inv["sharesHostMemory"] == true || is_host,
-                    "device_memory_bytes": dev_mem,
-                    "host_memory_bytes": host_mem,
-                },
+                "machine": machine,
                 "live": live_report(&n["status"], now),
                 "net": net_report(&n["status"]["net"]),
                 "encoder": crate::encoder::report(n),
@@ -1304,12 +1314,22 @@ fn render_knobs(k: &Value) -> Map<String, Value> {
     knobs
 }
 
-fn valid_variant_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && s.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+fn render_variant_match(m: &Value, prefix: &str) -> Result<Value, String> {
+    let mut out = without_nulls(m);
+    if let Some(obj) = out.as_object_mut() {
+        if let Some(v) = obj.remove("shares_host_memory") {
+            if !v.is_boolean() {
+                return Err(format!(
+                    "{prefix}match.shares_host_memory must be a boolean"
+                ));
+            }
+            obj.insert("sharesHostMemory".into(), v);
+        }
+        if obj.get("sharesHostMemory").is_some_and(|v| !v.is_boolean()) {
+            return Err(format!("{prefix}match.sharesHostMemory must be a boolean"));
+        }
+    }
+    Ok(out)
 }
 
 fn parse_host_memory_bytes(obj: &Value, prefix: &str) -> Result<Option<u64>, String> {
@@ -1352,7 +1372,7 @@ fn render_variants(d: &Value) -> Result<Option<Vec<Value>>, String> {
                 "variants[{idx}] lacks catalog_id, recipe_toml or budget_bytes"
             ));
         };
-        if !valid_variant_name(cid) {
+        if !crate::model_pod::valid_variant_name(cid) {
             return Err(format!("variants[{idx}].catalog_id `{cid}` is malformed"));
         }
         if !seen.insert(cid) {
@@ -1380,7 +1400,9 @@ fn render_variants(d: &Value) -> Result<Option<Vec<Value>>, String> {
         }
         match &v["match"] {
             Value::Null => {}
-            Value::Object(_) => item["match"] = without_nulls(&v["match"]),
+            Value::Object(_) => {
+                item["match"] = render_variant_match(&v["match"], &format!("variants[{idx}]."))?;
+            }
             _ => return Err(format!("variants[{idx}].match must be an object")),
         }
         match &v["min_tesserax"] {
@@ -2115,6 +2137,18 @@ mod tests {
         assert_eq!(cpu_rep["shares_host_memory"], true);
         assert_eq!(cpu_rep["device_memory_bytes"], 32);
         assert_eq!(cpu_rep["host_memory_bytes"], 32);
+        assert!(cpu_rep.get("class").is_none() && cpu_rep.get("ram_step").is_none());
+
+        // Metal normalizes shares_host_memory and forwards machine class + ram_step when present.
+        let mut mac = node();
+        mac["status"]["inventory"]["backend"] = json!("metal");
+        mac["status"]["inventory"]["sharesHostMemory"] = json!(false);
+        mac["status"]["inventory"]["class"] = json!("metal-apple9-128g");
+        mac["status"]["inventory"]["ramStep"] = json!(128);
+        let mac_rep = &nodes_report(&Value::Null, &[mac], now)[0]["machine"];
+        assert_eq!(mac_rep["shares_host_memory"], true);
+        assert_eq!(mac_rep["class"], "metal-apple9-128g");
+        assert_eq!(mac_rep["ram_step"], 128);
     }
 
     #[test]
@@ -2948,5 +2982,35 @@ mod tests {
         let mut bad = deployment("d1", "gemma");
         bad["host_bytes"] = json!("40Gi");
         assert!(render(&bad).is_err());
+
+        // Variant match maps `shares_host_memory` -> `sharesHostMemory` and accepts v2 IDs.
+        let mut dv = deployment("d1", "qwen");
+        dv["variants"] = json!([{
+            "catalog_id": "qwen/cuda-sm_121:exlr8",
+            "recipe_toml": "name = \"qwen\"\n",
+            "budget_bytes": 16_000_000_000u64,
+            "match": {"backend": "cuda", "shares_host_memory": true}
+        }]);
+        let want = render(&dv).unwrap();
+        assert_eq!(
+            want["spec"]["variants"][0]["name"],
+            "qwen/cuda-sm_121:exlr8"
+        );
+        assert_eq!(
+            want["spec"]["variants"][0]["match"]["sharesHostMemory"],
+            true
+        );
+        assert!(
+            want["spec"]["variants"][0]["match"]
+                .get("shares_host_memory")
+                .is_none()
+        );
+        let mut live = want.clone();
+        let typed: kindling_api::ModelSpec = serde_json::from_value(live["spec"].clone()).unwrap();
+        live["spec"] = serde_json::to_value(typed).unwrap();
+        assert!(!differs(&live, &want));
+
+        dv["variants"][0]["match"]["shares_host_memory"] = json!("yes");
+        assert!(render(&dv).is_err());
     }
 }

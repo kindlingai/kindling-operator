@@ -5,13 +5,16 @@ use std::collections::BTreeMap;
 pub struct ResolvedWeights<'a> {
     pub hf: Option<&'a str>,
     pub magnet: Option<&'a str>,
+    pub revision: Option<&'a str>,
     pub extra: BTreeMap<&'a str, &'a str>,
+    pub extra_magnets: BTreeMap<&'a str, &'a str>,
 }
 
-/// `hf`, `magnet`, and `extra` of `[weights]`, overlaid per key by `[profile.<profile>.weights]`.
+/// `hf`, `magnet`, `revision`, `extra`, and `extra_magnets` of `[weights]`, overlaid per key by
+/// `[profile.<profile>.weights]`.
 ///
-/// If a profile overrides `hf` to a different value without specifying its own `magnet`, the base
-/// `magnet` is not inherited (since it pins the base weights, not the overridden ones).
+/// If a profile overrides `hf` (or an `extra.<key>`) to a different value without specifying its
+/// own `magnet` (or `extra_magnets.<key>`), the base magnet is not inherited.
 pub fn resolve_weights<'a>(recipe: &'a toml::Table, profile: Option<&str>) -> ResolvedWeights<'a> {
     let base = recipe.get("weights");
     let over = profile.and_then(|p| recipe.get("profile")?.get(p)?.get("weights"));
@@ -31,18 +34,50 @@ pub fn resolve_weights<'a>(recipe: &'a toml::Table, profile: Option<&str>) -> Re
         None if over_hf.is_some() && over_hf != base_hf => None,
         None => base_magnet,
     };
-    let mut extra = BTreeMap::new();
-    for w in [base, over].into_iter().flatten() {
-        for (k, v) in w
-            .get("extra")
-            .and_then(|e| e.as_table())
+    let base_revision = base
+        .and_then(|w| w.get("revision")?.as_str())
+        .filter(|s| !s.is_empty());
+    let over_revision = over.and_then(|w| w.get("revision")?.as_str());
+    let revision = match over_revision {
+        Some(r) => (!r.is_empty()).then_some(r),
+        None => base_revision,
+    };
+    let table_map = |w: Option<&'a toml::Value>, key: &str| {
+        w.and_then(|t| t.get(key)?.as_table())
             .into_iter()
             .flatten()
-        {
-            extra.insert(k.as_str(), v.as_str().unwrap_or_default());
+            .map(|(k, v)| (k.as_str(), v.as_str().unwrap_or_default()))
+    };
+    let mut extra: BTreeMap<&'a str, &'a str> = BTreeMap::new();
+    let mut extra_magnets: BTreeMap<&'a str, &'a str> = BTreeMap::new();
+    for (k, v) in table_map(base, "extra") {
+        extra.insert(k, v);
+    }
+    for (k, v) in table_map(base, "extra_magnets") {
+        if !v.is_empty() {
+            extra_magnets.insert(k, v);
         }
     }
-    ResolvedWeights { hf, magnet, extra }
+    for (k, v) in table_map(over, "extra") {
+        if extra.get(k).copied() != Some(v) {
+            extra_magnets.remove(k);
+        }
+        extra.insert(k, v);
+    }
+    for (k, v) in table_map(over, "extra_magnets") {
+        if v.is_empty() {
+            extra_magnets.remove(k);
+        } else {
+            extra_magnets.insert(k, v);
+        }
+    }
+    ResolvedWeights {
+        hf,
+        magnet,
+        revision,
+        extra,
+        extra_magnets,
+    }
 }
 
 #[cfg(test)]
@@ -123,5 +158,50 @@ mod tests {
         let cleared = resolve_weights(&t, Some("clear_magnet"));
         assert_eq!(cleared.hf, base.hf);
         assert_eq!(cleared.magnet, None);
+    }
+
+    #[test]
+    fn revision_and_extra_magnets_resolve_with_profile_overrides() {
+        let m1 = format!("magnet:?xt=urn:btmh:1220{}", "1".repeat(64));
+        let m2 = format!("magnet:?xt=urn:btmh:1220{}", "2".repeat(64));
+        let m3 = format!("magnet:?xt=urn:btmh:1220{}", "3".repeat(64));
+        let t: toml::Table = format!(
+            r#"
+            [weights]
+            magnet = "{m1}"
+            revision = "r1"
+            [weights.extra]
+            asr = "org/asr1@0000000000000000000000000000000000000000"
+            [weights.extra_magnets]
+            asr = "{m2}"
+            tts = "{m3}"
+
+            [profile.rev_override.weights]
+            revision = "r2"
+            [profile.rev_override.weights.extra]
+            asr = "org/asr2@1111111111111111111111111111111111111111"
+
+            [profile.replace_magnet.weights.extra_magnets]
+            tts = "{m1}"
+            asr = ""
+            "#
+        )
+        .parse()
+        .unwrap();
+
+        let base = resolve_weights(&t, None);
+        assert_eq!(base.revision, Some("r1"));
+        assert_eq!(base.extra_magnets.get("asr").copied(), Some(m2.as_str()));
+        assert_eq!(base.extra_magnets.get("tts").copied(), Some(m3.as_str()));
+
+        let over = resolve_weights(&t, Some("rev_override"));
+        assert_eq!(over.revision, Some("r2"));
+        assert_eq!(over.extra_magnets.get("asr"), None);
+        assert_eq!(over.extra_magnets.get("tts").copied(), Some(m3.as_str()));
+
+        let repl = resolve_weights(&t, Some("replace_magnet"));
+        assert_eq!(repl.revision, Some("r1"));
+        assert_eq!(repl.extra_magnets.get("asr"), None);
+        assert_eq!(repl.extra_magnets.get("tts").copied(), Some(m1.as_str()));
     }
 }

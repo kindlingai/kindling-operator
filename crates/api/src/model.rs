@@ -116,6 +116,12 @@ pub struct VariantMatch {
     pub max_memory_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_host_memory_bytes: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "sharesHostMemory"
+    )]
+    pub shares_host_memory: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -431,19 +437,27 @@ mod tests {
                 {"name":"clef-spark","recipe":{"toml":"a"},"memoryBytes":1000,
                  "hostMemoryBytes":21474836480,
                  "profile":"fast","knobs":{"slots":4},
-                 "match":{"backend":"cuda","device_match":"GB10"},"minTesserax":"0.8.0"}
+                 "match":{"backend":"cuda","device_match":"GB10","sharesHostMemory":true},"minTesserax":"0.8.0"}
             ]}"#,
         )
         .unwrap();
         assert_eq!(m.host_memory_bytes, Some(42_949_672_960));
         assert_eq!(m.variants.len(), 1);
         assert_eq!(m.variants[0].host_memory_bytes, Some(21_474_836_480));
+        assert_eq!(
+            m.variants[0]
+                .r#match
+                .as_ref()
+                .and_then(|x| x.shares_host_memory),
+            Some(true)
+        );
         let v = serde_json::to_value(&m).unwrap();
         assert_eq!(v["hostMemoryBytes"], 42_949_672_960u64);
         assert_eq!(v["variants"][0]["name"], "clef-spark");
         assert_eq!(v["variants"][0]["memoryBytes"], 1000);
         assert_eq!(v["variants"][0]["hostMemoryBytes"], 21_474_836_480u64);
         assert_eq!(v["variants"][0]["match"]["device_match"], "GB10");
+        assert_eq!(v["variants"][0]["match"]["sharesHostMemory"], true);
         assert_eq!(v["variants"][0]["minTesserax"], "0.8.0");
 
         let st: ReplicaStatus =

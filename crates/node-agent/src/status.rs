@@ -67,6 +67,14 @@ pub fn inventory(
         "backendDetected": detected_backend,
         "tesseraxVersion": tesserax_version,
     });
+    if !probe.class.is_empty() {
+        v["class"] = json!(probe.class);
+    }
+    if probe.ram_step > 0
+        && let Ok(step) = u32::try_from(probe.ram_step)
+    {
+        v["ramStep"] = json!(step);
+    }
     if let Some(d) = disk {
         v["disk"] = d;
     }
@@ -209,21 +217,21 @@ mod tests {
     #[test]
     fn inventory_names_topology_runtime_and_disk() {
         let disk = json!({"path": "/store", "totalBytes": 9, "fsType": "xfs"});
-        let v = inventory(
-            &machine("cuda", true, 8),
-            "1",
-            "cuda",
-            Some(disk.clone()),
-            None,
-        );
+        let mut p = machine("cuda", true, 8);
+        p.class = "cuda-sm_121-128g".into();
+        p.ram_step = 128;
+        let v = inventory(&p, "1", "cuda", Some(disk.clone()), None);
         assert_eq!(v["memoryTopology"], "unified");
         assert_eq!(v["backendSupported"], true);
         assert_eq!(v["backendDetected"], "cuda");
         assert_eq!(v["hostname"], "h");
+        assert_eq!(v["class"], "cuda-sm_121-128g");
+        assert_eq!(v["ramStep"], 128);
         assert_eq!(v["disk"], disk);
         let v = inventory(&machine("rocm", false, 8), "1", "host", None, None);
         assert_eq!(v["memoryTopology"], "discrete");
         assert_eq!(v["backendDetected"], "host");
+        assert!(v.get("class").is_none() && v.get("ramStep").is_none());
         assert!(v.get("disk").is_none());
         // Metal is unified even if the probe forgot the flag; no GPU memory is `none`.
         assert_eq!(
