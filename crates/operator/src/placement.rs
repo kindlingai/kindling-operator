@@ -620,8 +620,11 @@ pub fn place(
         reqs.insert(mi, req);
     }
 
-    // Charge every assigned rank (non-successors first, then in-flight HA successors), Auto and Manual.
+    // Charge every assigned rank (running/live non-successors first, then pre-pod Auto replicas,
+    // then in-flight HA successors), Auto and Manual.
     let mut hosts: Hosts = HashMap::new();
+    let mut pending_auto: std::collections::BTreeMap<(usize, usize), Vec<Assignment>> =
+        std::collections::BTreeMap::new();
     let mut pending_successors: Vec<(usize, Assignment)> = vec![];
     for (mi, model) in models.iter().enumerate() {
         let ns = model["metadata"]["namespace"].as_str().unwrap_or_default();
@@ -632,14 +635,63 @@ pub fn place(
             }
             let Some(&i) = idx.get(&a.node) else { continue };
             let pod_key = format!("{ns}/{}", a.pod);
+            let live_pod = pod_host_mem.get(&(i, pod_key.clone())).copied();
+            if !a.successor && !a.running && live_pod.is_none() && reqs.contains_key(&mi) {
+                pending_auto.entry((mi, a.replica)).or_default().push(a);
+                continue;
+            }
             // Prefer the live Pod's explicit host-budget annotation when present (0 for legacy pods)
             // so in-flight HA serving pods retain their real reservation until replaced.
-            let host_budget = pod_host_mem
-                .get(&(i, pod_key.clone()))
-                .copied()
-                .unwrap_or(a.host_budget);
+            let host_budget = live_pod.unwrap_or(a.host_budget);
             infos[i].alloc += a.budget.unwrap_or(a.resident);
             infos[i].charge_host(host_budget, !a.running);
+            infos[i].pods.insert(pod_key);
+            add_host(&mut hosts, mi, i, a.replica);
+        }
+    }
+    for ((mi, rep_idx), group) in pending_auto {
+        let mut needed: HashMap<usize, u64> = HashMap::new();
+        for a in &group {
+            if let Some(&i) = idx.get(&a.node) {
+                *needed.entry(i).or_default() = needed
+                    .get(&i)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(a.host_budget);
+            }
+        }
+        let host_over = needed.iter().any(|(&i, &bytes)| !infos[i].host_fits(bytes));
+        if host_over {
+            if let Some(pos) = array(&models[mi]["status"]["replicas"])
+                .iter()
+                .position(|r| r["index"].as_u64() == Some(rep_idx as u64))
+            {
+                let entry = &mut models[mi]["status"]["replicas"][pos];
+                let prev_ids = array(&entry["ranks"])
+                    .iter()
+                    .map(|r| r["instanceId"].as_str().map(String::from))
+                    .collect();
+                entry["ranks"] = json!([]);
+                object(entry).remove("next");
+                unplaced(entry);
+                todo.push(Todo {
+                    model: mi,
+                    pos,
+                    index: rep_idx,
+                    prev_ids,
+                    successor: false,
+                });
+            }
+            continue;
+        }
+        let ns = models[mi]["metadata"]["namespace"]
+            .as_str()
+            .unwrap_or_default();
+        for a in group {
+            let Some(&i) = idx.get(&a.node) else { continue };
+            let pod_key = format!("{ns}/{}", a.pod);
+            infos[i].alloc += a.budget.unwrap_or(a.resident);
+            infos[i].charge_host(a.host_budget, true);
             infos[i].pods.insert(pod_key);
             add_host(&mut hosts, mi, i, a.replica);
         }
@@ -973,11 +1025,48 @@ fn sync_replicas(
         {
             object(&mut e).insert("variant".into(), vname.clone().into());
         }
+        let ns = model["metadata"]["namespace"].as_str().unwrap_or_default();
+        let next_pod_name = |next_val: &Value, cur_ranks: &[Value]| -> String {
+            let cur_pod = cur_ranks.first().and_then(|r| r["pod"].as_str());
+            array(&next_val["ranks"])
+                .first()
+                .and_then(|r| r["pod"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    crate::model_pod::alternate_pod_name(name(model), index as u32, 0, cur_pod)
+                })
+        };
+        let host_want = |replica_val: &Value| -> u64 {
+            crate::model_pod::discrete_host_memory_bytes(
+                crate::model_pod::variant_of(model, Some(replica_val)).host_memory_bytes,
+            )
+            .unwrap_or(0)
+        };
         let any_soft_move = !ranks.is_empty()
             && ranks.iter().any(|r| {
                 r["node"]
                     .as_str()
                     .is_some_and(|n| soft_move(n) || !variant_ok(&e, n))
+            });
+        let any_host_grew = !ranks.is_empty()
+            && ranks.iter().enumerate().any(|(rk, r)| {
+                r["node"]
+                    .as_str()
+                    .and_then(|n| idx.get(n).copied())
+                    .is_some_and(|ni| {
+                        let pod = r["pod"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .unwrap_or_else(|| {
+                                crate::model_pod::pod_name(name(model), index as u32, rk as u32)
+                            });
+                        let want = host_want(&e);
+                        pod_host_mem
+                            .get(&(ni, format!("{ns}/{pod}")))
+                            .is_some_and(|&live| want > live)
+                    })
             });
         let ha_serving = ha && want_ranks == 1 && e["state"] == "running" && ranks.len() == 1;
 
@@ -988,9 +1077,19 @@ fn sync_replicas(
             && !crashed
             && any_hard_lost
             && e["next"].is_object()
-            && e["next"]["ranks"][0]["node"]
-                .as_str()
-                .is_some_and(|n| !hard_lost(n) && !soft_move(n) && variant_ok(&e["next"], n))
+            && e["next"]["ranks"][0]["node"].as_str().is_some_and(|n| {
+                !hard_lost(n)
+                    && !soft_move(n)
+                    && variant_ok(&e["next"], n)
+                    && idx.get(n).copied().is_some_and(|ni| {
+                        let want = host_want(&e["next"]);
+                        let pod = next_pod_name(&e["next"], &ranks);
+                        match pod_host_mem.get(&(ni, format!("{ns}/{pod}"))) {
+                            Some(&live) => want <= live,
+                            None => infos[ni].host_fits(want),
+                        }
+                    })
+            })
         {
             let prev_id = ranks[0]["instanceId"].as_str().map(String::from);
             let mut promoted = e["next"]["ranks"][0].clone();
@@ -1044,7 +1143,11 @@ fn sync_replicas(
                 });
             }
         } else {
-            let moves = rank_count_changed || crashed || any_hard_lost || any_soft_move;
+            let moves = rank_count_changed
+                || crashed
+                || any_hard_lost
+                || any_soft_move
+                || (any_host_grew && !ha_serving);
             if moves {
                 e["ranks"] = json!([]);
                 object(&mut e).remove("next");
@@ -1076,25 +1179,8 @@ fn sync_replicas(
             let host_grew = next_node
                 .and_then(|n| idx.get(n).copied())
                 .is_some_and(|ni| {
-                    let ns = model["metadata"]["namespace"].as_str().unwrap_or_default();
-                    let cur_pod = ranks.first().and_then(|r| r["pod"].as_str());
-                    let next_pod = next_ranks
-                        .first()
-                        .and_then(|r| r["pod"].as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .unwrap_or_else(|| {
-                            crate::model_pod::alternate_pod_name(
-                                name(model),
-                                index as u32,
-                                0,
-                                cur_pod,
-                            )
-                        });
-                    let want = crate::model_pod::discrete_host_memory_bytes(
-                        crate::model_pod::variant_of(model, Some(&e["next"])).host_memory_bytes,
-                    )
-                    .unwrap_or(0);
+                    let next_pod = next_pod_name(&e["next"], &ranks);
+                    let want = host_want(&e["next"]);
                     pod_host_mem
                         .get(&(ni, format!("{ns}/{next_pod}")))
                         .is_some_and(|&live| want > live)
@@ -4454,5 +4540,119 @@ mod tests {
                 "expected invalid for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn hard_failover_revalidates_successor_host_capacity_for_live_and_pre_pod() {
+        let mut dead = node("gpu-dead", 100, "10.0.0.1");
+        dead["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        dead["status"]["conditions"] = json!([{
+            "type": "Ready",
+            "status": "False",
+            "lastTransitionTime": "2026-01-01T00:00:00Z"
+        }]);
+        let mut small = node("gpu-small", 100, "10.0.0.2");
+        small["status"]["inventory"]["hostMemoryBytes"] = json!(20 * GIB);
+        small["status"]["live"]["hostAvailableBytes"] = json!(15 * GIB);
+        let mut big = node("gpu-big", 100, "10.0.0.3");
+        big["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        big["status"]["live"]["hostAvailableBytes"] = json!(60 * GIB);
+
+        let succ_10g = json!({
+            "metadata": {
+                "name": "ple-0-0-b", "namespace": "ns", "labels": {MODEL_LABEL: "ple"},
+                "annotations": {crate::model_pod::ANN_HOST_MEMORY_BYTES: (10 * GIB).to_string()}
+            },
+            "spec": {"nodeName": "gpu-small", "containers": [{"name": "tessera", "resources": {"requests": {"memory": (10 * GIB).to_string()}}}]},
+            "status": {"phase": "Pending"}
+        });
+
+        let make_model = || {
+            let mut m = model("ple", 20, 1);
+            m["spec"]["rollout"] = json!({"highAvailability": true});
+            m["spec"]["hostMemoryBytes"] = json!(30 * GIB);
+            m["status"] = json!({"replicas": [{
+                "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+                "ranks": [{"rank": 0, "node": "gpu-dead", "pod": "ple-0-0", "instanceId": "id0"}],
+                "next": {
+                    "reason": "update", "startSeq": 2, "state": "pending",
+                    "ranks": [{"rank": 0, "node": "gpu-small", "pod": "ple-0-0-b", "instanceId": "id1"}]
+                }
+            }]});
+            m
+        };
+
+        // Live 10 GiB successor on 20 GiB node must not be promoted when spec grew to 30 GiB.
+        let mut nodes_live = vec![dead.clone(), small.clone(), big.clone()];
+        let mut models_live = vec![make_model()];
+        run(&mut nodes_live, &mut models_live, &[], &[succ_10g]);
+        assert_eq!(node_of(&models_live[0], 0, 0).as_deref(), Some("gpu-big"));
+        assert!(
+            models_live[0]["status"]["replicas"][0]
+                .get("next")
+                .is_none()
+        );
+
+        // Pre-pod successor on 20 GiB node must also not be promoted when spec grew to 30 GiB.
+        let mut nodes_pre = vec![dead, small, big];
+        let mut models_pre = vec![make_model()];
+        run(&mut nodes_pre, &mut models_pre, &[], &[]);
+        assert_eq!(node_of(&models_pre[0], 0, 0).as_deref(), Some("gpu-big"));
+        assert!(models_pre[0]["status"]["replicas"][0].get("next").is_none());
+    }
+
+    #[test]
+    fn non_ha_auto_revalidates_on_host_budget_growth_live_and_post_delete() {
+        let mut small = node("gpu-small", 100, "10.0.0.1");
+        small["status"]["inventory"]["hostMemoryBytes"] = json!(20 * GIB);
+        small["status"]["live"]["hostAvailableBytes"] = json!(18 * GIB);
+        let mut big = node("gpu-big", 100, "10.0.0.2");
+        big["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        big["status"]["live"]["hostAvailableBytes"] = json!(60 * GIB);
+
+        // Case A: unannotated legacy live pod on 20 GiB node, then spec grows to 30 GiB -> moves to gpu-big.
+        let legacy_pod = json!({
+            "metadata": {"name": "ple-0-0", "namespace": "ns", "labels": {MODEL_LABEL: "ple"}},
+            "spec": {"nodeName": "gpu-small", "containers": [{"name": "tessera", "resources": {"requests": {"memory": "1Gi"}}}]},
+            "status": {"phase": "Running"}
+        });
+        let mut m_live = model("ple", 20, 1);
+        m_live["spec"]["hostMemoryBytes"] = json!(30 * GIB);
+        m_live["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+            "ranks": [{"rank": 0, "node": "gpu-small", "pod": "ple-0-0", "instanceId": "id0"}]
+        }]});
+        let mut nodes_a = vec![small.clone(), big.clone()];
+        let mut models_a = vec![m_live];
+        run(&mut nodes_a, &mut models_a, &[], &[legacy_pod]);
+        assert_eq!(node_of(&models_a[0], 0, 0).as_deref(), Some("gpu-big"));
+
+        // Case B: pod already deleted (pending, no live pod) on undersized 20 GiB node -> moves to gpu-big.
+        let mut m_deleted = model("ple", 20, 1);
+        m_deleted["spec"]["hostMemoryBytes"] = json!(30 * GIB);
+        m_deleted["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "pending",
+            "ranks": [{"rank": 0, "node": "gpu-small", "pod": "ple-0-0", "instanceId": "id0"}]
+        }]});
+        let mut nodes_b = vec![small.clone(), big];
+        let mut models_b = vec![m_deleted];
+        run(&mut nodes_b, &mut models_b, &[], &[]);
+        assert_eq!(node_of(&models_b[0], 0, 0).as_deref(), Some("gpu-big"));
+
+        // Case C: genuinely legacy model (no hostMemoryBytes) with unannotated pod stays put with zero host cost.
+        let legacy_stay_pod = json!({
+            "metadata": {"name": "leg-0-0", "namespace": "ns", "labels": {MODEL_LABEL: "leg"}},
+            "spec": {"nodeName": "gpu-small", "containers": [{"name": "tessera", "resources": {"requests": {"memory": "1Gi"}}}]},
+            "status": {"phase": "Running"}
+        });
+        let mut m_leg = model("leg", 20, 1);
+        m_leg["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+            "ranks": [{"rank": 0, "node": "gpu-small", "pod": "leg-0-0", "instanceId": "id0"}]
+        }]});
+        let mut nodes_c = vec![small];
+        let mut models_c = vec![m_leg];
+        run(&mut nodes_c, &mut models_c, &[], &[legacy_stay_pod]);
+        assert_eq!(node_of(&models_c[0], 0, 0).as_deref(), Some("gpu-small"));
     }
 }
