@@ -792,8 +792,60 @@ pub fn place(
         ))
     };
 
-    // Sub-pass 2a: promote and charge eligible LIVE successors of missing primaries BEFORE reserving
-    // capacity for any missing primary (order-independent across models).
+    let charge_or_requeue_successor = |mi: usize,
+                                       a: Assignment,
+                                       models: &mut [Value],
+                                       infos: &mut [Node],
+                                       hosts: &mut Hosts,
+                                       todo: &mut Vec<Todo>| {
+        let Some(&i) = idx.get(&a.node) else { return };
+        let ns = models[mi]["metadata"]["namespace"]
+            .as_str()
+            .unwrap_or_default();
+        let pod_key = format!("{ns}/{}", a.pod);
+        let pod_present = live_pods.contains(&(i, pod_key.clone()));
+        let live_pod = pod_host_mem.get(&(i, pod_key.clone())).copied();
+        let host_budget = live_pod.unwrap_or(a.host_budget).max(a.host_budget);
+        let host_over = !a.running
+            && match live_pod {
+                Some(live) if a.host_budget <= live => {
+                    !infos[i].shares_host
+                        && host_budget > 0
+                        && infos[i].host.is_some_and(|total| {
+                            infos[i].host_alloc.saturating_add(host_budget) > total
+                        })
+                }
+                _ => !infos[i].host_fits(host_budget),
+            };
+        if host_over {
+            if let Some(pos) = array(&models[mi]["status"]["replicas"])
+                .iter()
+                .position(|r| r["index"].as_u64() == Some(a.replica as u64))
+            {
+                let next = object(&mut models[mi]["status"]["replicas"][pos]["next"]);
+                next.insert("ranks".into(), json!([]));
+                next.insert("state".into(), "pending".into());
+                next.remove("message");
+                next.remove("variant");
+                todo.push(Todo {
+                    model: mi,
+                    pos,
+                    index: a.replica,
+                    prev_ids: vec![],
+                    successor: true,
+                });
+            }
+            return;
+        }
+        infos[i].alloc += a.budget.unwrap_or(a.resident);
+        infos[i].charge_host(host_budget, !a.running || !pod_present);
+        infos[i].pods.insert(pod_key);
+        add_host(hosts, mi, i, a.replica);
+    };
+
+    // Sub-pass 2a: promote and charge eligible LIVE successors of missing primaries, then
+    // pre-charge retained LIVE successors whose primaries are serving, BEFORE Sub-pass 2b
+    // reserves capacity for any missing primary (order-independent across models).
     let mut remaining_auto = Vec::new();
     for ((mi, rep_idx), precharged, missing) in pending_auto {
         if let Some((si, pos, ni, next_pod_key, eff_host)) =
@@ -814,6 +866,23 @@ pub fn place(
             remaining_auto.push(((mi, rep_idx), precharged, missing));
         }
     }
+    let deferred_primaries: HashSet<(usize, usize)> =
+        remaining_auto.iter().map(|(k, _, _)| *k).collect();
+    let mut remaining_successors = Vec::new();
+    for (mi, a) in pending_successors {
+        let ns = models[mi]["metadata"]["namespace"]
+            .as_str()
+            .unwrap_or_default();
+        let is_live = idx
+            .get(&a.node)
+            .is_some_and(|&i| live_pods.contains(&(i, format!("{ns}/{}", a.pod))));
+        if is_live && !deferred_primaries.contains(&(mi, a.replica)) {
+            charge_or_requeue_successor(mi, a, models, &mut infos, &mut hosts, &mut todo);
+        } else {
+            remaining_successors.push((mi, a));
+        }
+    }
+    let mut pending_successors = remaining_successors;
 
     // Sub-pass 2b: validate remaining missing primaries atomically across all missing ranks,
     // rolling back any pre-charged live ranks if the replica fails host fit or promotes a successor.
@@ -893,49 +962,7 @@ pub fn place(
         }
     }
     for (mi, a) in pending_successors {
-        let Some(&i) = idx.get(&a.node) else { continue };
-        let ns = models[mi]["metadata"]["namespace"]
-            .as_str()
-            .unwrap_or_default();
-        let pod_key = format!("{ns}/{}", a.pod);
-        let pod_present = live_pods.contains(&(i, pod_key.clone()));
-        let live_pod = pod_host_mem.get(&(i, pod_key.clone())).copied();
-        let host_budget = live_pod.unwrap_or(a.host_budget).max(a.host_budget);
-        let host_over = !a.running
-            && match live_pod {
-                None => !infos[i].host_fits(host_budget),
-                Some(_) => {
-                    !infos[i].shares_host
-                        && host_budget > 0
-                        && infos[i].host.is_some_and(|total| {
-                            infos[i].host_alloc.saturating_add(host_budget) > total
-                        })
-                }
-            };
-        if host_over {
-            if let Some(pos) = array(&models[mi]["status"]["replicas"])
-                .iter()
-                .position(|r| r["index"].as_u64() == Some(a.replica as u64))
-            {
-                let next = object(&mut models[mi]["status"]["replicas"][pos]["next"]);
-                next.insert("ranks".into(), json!([]));
-                next.insert("state".into(), "pending".into());
-                next.remove("message");
-                next.remove("variant");
-                todo.push(Todo {
-                    model: mi,
-                    pos,
-                    index: a.replica,
-                    prev_ids: vec![],
-                    successor: true,
-                });
-            }
-            continue;
-        }
-        infos[i].alloc += a.budget.unwrap_or(a.resident);
-        infos[i].charge_host(host_budget, !a.running || !pod_present);
-        infos[i].pods.insert(pod_key);
-        add_host(&mut hosts, mi, i, a.replica);
+        charge_or_requeue_successor(mi, a, models, &mut infos, &mut hosts, &mut todo);
     }
 
     todo.sort_by(|a, b| {
@@ -5277,5 +5304,66 @@ mod tests {
         run(&mut ns_reb, &mut ms_reb, &[], &[]);
         assert_eq!(node_of(&ms_reb[0], 0, 0).as_deref(), Some("reb-b"));
         assert_eq!(node_of(&ms_reb[1], 0, 0).as_deref(), Some("reb-a"));
+
+        // 10. A live, loading HA successor whose primary is still serving is pre-charged BEFORE
+        //     Sub-pass 2b validates competing missing primaries, preventing oversubscription of
+        //     hostAvailableBytes (30 GiB loading successor + 30 GiB missing primary > 50 GiB avail)
+        //     in BOTH model orders.
+        let mut spark_srv = node("spark-srv", 10, "10.0.4.1");
+        spark_srv["status"]["inventory"]["sharesHostMemory"] = json!(true);
+        let mut gpu_tight = node("gpu-tight", 100, "10.0.4.2");
+        gpu_tight["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        gpu_tight["status"]["live"]["hostAvailableBytes"] = json!(50 * GIB);
+        let srv_pod = json!({
+            "metadata": {"name": "live-ha-0-0", "namespace": "ns", "labels": {MODEL_LABEL: "live-ha"}},
+            "spec": {"nodeName": "spark-srv", "containers": [{"name": "tessera", "resources": {"requests": {"memory": "1Gi"}}}]},
+            "status": {"phase": "Running"}
+        });
+        let loading_succ_pod = json!({
+            "metadata": {
+                "name": "live-ha-0-0-b", "namespace": "ns", "labels": {MODEL_LABEL: "live-ha"},
+                "annotations": {crate::model_pod::ANN_HOST_MEMORY_BYTES: (30 * GIB).to_string()}
+            },
+            "spec": {"nodeName": "gpu-tight", "containers": [{"name": "tessera", "resources": {"requests": {"memory": (30 * GIB).to_string()}}}]},
+            "status": {"phase": "Running"}
+        });
+        let mut m_live_ha = model("live-ha", 20, 1);
+        m_live_ha["spec"]["rollout"] = json!({"highAvailability": true});
+        m_live_ha["spec"]["hostMemoryBytes"] = json!(30 * GIB);
+        m_live_ha["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.4.1:8080",
+            "ranks": [{"rank": 0, "node": "spark-srv", "pod": "live-ha-0-0", "instanceId": "lh0"}],
+            "next": {
+                "reason": "update", "startSeq": 2, "state": "starting",
+                "ranks": [{"rank": 0, "node": "gpu-tight", "pod": "live-ha-0-0-b", "instanceId": "lh1"}]
+            }
+        }]});
+        let mut m_comp_miss = model("comp-miss", 20, 1);
+        m_comp_miss["spec"]["hostMemoryBytes"] = json!(30 * GIB);
+        m_comp_miss["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.4.2:8080",
+            "ranks": [{"rank": 0, "node": "gpu-tight", "pod": "comp-miss-0-0", "instanceId": "cm0"}]
+        }]});
+        for order in [
+            vec![m_comp_miss.clone(), m_live_ha.clone()],
+            vec![m_live_ha, m_comp_miss],
+        ] {
+            let mut ns_10 = vec![spark_srv.clone(), gpu_tight.clone()];
+            let mut ms_10 = order;
+            run(
+                &mut ns_10,
+                &mut ms_10,
+                &[],
+                &[srv_pod.clone(), loading_succ_pod.clone()],
+            );
+            let lh = ms_10.iter().find(|m| name(m) == "live-ha").unwrap();
+            assert_eq!(lh["status"]["replicas"][0]["ranks"][0]["node"], "spark-srv");
+            assert_eq!(
+                lh["status"]["replicas"][0]["next"]["ranks"][0]["node"],
+                "gpu-tight"
+            );
+            let cm = ms_10.iter().find(|m| name(m) == "comp-miss").unwrap();
+            assert_eq!(node_of(cm, 0, 0), None);
+        }
     }
 }
