@@ -23,6 +23,61 @@ fn is_p2p_only_source(source: &Value) -> bool {
         && source["url"].as_str().is_none_or(str::is_empty)
 }
 
+fn strip_magnet(mut record: Value) -> Value {
+    if let Some(src) = record.get_mut("source").and_then(Value::as_object_mut) {
+        src.remove("magnet");
+    }
+    record
+}
+
+/// Normalizes a catalog entry for the cluster's peer-to-peer setting:
+/// - `allow_p2p == true`: keeps the entry unchanged.
+/// - `allow_p2p == false`: drops P2P-only entries (`None`) and strips `magnet` from dual-source
+///   entries so they retain their HF fallback cleanly.
+fn normalize_for_p2p(record: Value, allow_p2p: bool) -> Option<Value> {
+    if allow_p2p {
+        return Some(record);
+    }
+    if is_p2p_only_source(&record["source"]) {
+        return None;
+    }
+    Some(strip_magnet(record))
+}
+
+/// Merges two catalog `source` objects for the same `(name, revision)`.
+///
+/// Identical sources stay unchanged; an HF-only source and a dual-source (`huggingface` + `magnet`)
+/// for the same `repo` merge into the dual-source entry. Any genuinely incompatible source
+/// (different types, repos, URLs, or differing magnets for the same revision) returns `Err(())`.
+fn merge_source(existing: &Value, incoming: &Value) -> Result<Value, ()> {
+    if existing == incoming {
+        return Ok(existing.clone());
+    }
+    if existing["type"] == "huggingface"
+        && incoming["type"] == "huggingface"
+        && existing["repo"] == incoming["repo"]
+    {
+        let m1 = existing["magnet"].as_str().filter(|s| !s.is_empty());
+        let m2 = incoming["magnet"].as_str().filter(|s| !s.is_empty());
+        return match (m1, m2) {
+            (Some(a), Some(b)) if a != b => Err(()),
+            (None, Some(_)) => Ok(incoming.clone()),
+            _ => Ok(existing.clone()),
+        };
+    }
+    Err(())
+}
+
+fn merge_catalog_entry(map: &mut BTreeMap<Key, Value>, key: Key, record: Value) -> Result<(), ()> {
+    if let Some(existing) = map.get_mut(&key) {
+        let merged = merge_source(&existing["source"], &record["source"])?;
+        existing["source"] = merged;
+    } else {
+        map.insert(key, record);
+    }
+    Ok(())
+}
+
 pub fn entry(s: &Value, id: &str) -> Option<(Key, Value)> {
     let revision = s["revision"].as_str()?;
     let src = &s["source"];
@@ -90,10 +145,10 @@ fn resolve_weights_entry(
     let Some((key, record)) = entry(spec, id) else {
         return Err("");
     };
-    if is_p2p_only_source(&record["source"]) && !p2p_enabled(cluster) {
+    let Some(normalized) = normalize_for_p2p(record, p2p_enabled(cluster)) else {
         return Err(P2P_DISABLED_MSG);
-    }
-    Ok((key, record))
+    };
+    Ok((key, normalized))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,43 +184,10 @@ fn p2p_revision(explicit: Option<&str>, magnet: &str) -> Option<String> {
         .or_else(|| kindling_api::magnet_primary_hash(magnet))
 }
 
-fn merge_pin(pins: &mut Vec<RecipePin>, pin: RecipePin) {
-    match pin {
-        RecipePin::HuggingFace {
-            repo,
-            revision,
-            magnet,
-        } => {
-            if let Some(RecipePin::HuggingFace {
-                magnet: existing, ..
-            }) = pins.iter_mut().find(|p| {
-                matches!(
-                    p,
-                    RecipePin::HuggingFace { repo: r, revision: v, .. }
-                        if *r == repo && *v == revision
-                )
-            }) {
-                if existing.is_none() && magnet.is_some() {
-                    *existing = magnet;
-                }
-            } else {
-                pins.push(RecipePin::HuggingFace {
-                    repo,
-                    revision,
-                    magnet,
-                });
-            }
-        }
-        p2p @ RecipePin::P2p { .. } => {
-            if !pins.contains(&p2p) {
-                pins.push(p2p);
-            }
-        }
-    }
-}
-
 fn pins_for_profile(recipe: &toml::Table, profile: Option<&str>, id: &str) -> Vec<RecipePin> {
+    let base = resolve_weights(recipe, None);
     let resolved = resolve_weights(recipe, profile);
+    let over = profile.and_then(|p| recipe.get("profile")?.get(p)?.get("weights"));
     let recipe_name = recipe
         .get("name")
         .and_then(|v| v.as_str())
@@ -177,25 +199,32 @@ fn pins_for_profile(recipe: &toml::Table, profile: Option<&str>, id: &str) -> Ve
         && let Some((repo, rev)) = kindling_core::recipe::parse_pinned_hf_parts(hf)
     {
         // HF-paired magnet always retains the pinned HF commit, never `[weights].revision`.
-        merge_pin(
-            &mut pins,
-            RecipePin::HuggingFace {
-                repo: repo.to_string(),
-                revision: rev.to_string(),
-                magnet: primary_magnet,
-            },
-        );
-    } else if let Some(magnet) = primary_magnet
-        && let Some(revision) = p2p_revision(resolved.revision, &magnet)
-    {
-        merge_pin(
-            &mut pins,
-            RecipePin::P2p {
+        pins.push(RecipePin::HuggingFace {
+            repo: repo.to_string(),
+            revision: rev.to_string(),
+            magnet: primary_magnet,
+        });
+    } else if let Some(magnet) = primary_magnet {
+        // Only a profile that actually changes the primary magnet adopts its overridden revision;
+        // an inherited unchanged magnet retains the base `[weights].revision` (or info-hash).
+        let over_magnet = over
+            .and_then(|w| w.get("magnet")?.as_str())
+            .filter(|s| !s.is_empty());
+        let primary_changed = profile.is_some()
+            && over_magnet.is_some()
+            && valid_recipe_magnet(over_magnet) != valid_recipe_magnet(base.magnet);
+        let effective_rev = if primary_changed {
+            resolved.revision
+        } else {
+            base.revision
+        };
+        if let Some(revision) = p2p_revision(effective_rev, &magnet) {
+            pins.push(RecipePin::P2p {
                 name: recipe_name.map(str::to_owned),
                 revision,
                 magnet,
-            },
-        );
+            });
+        }
     }
 
     let mut extra_keys: BTreeSet<&str> = BTreeSet::new();
@@ -207,30 +236,39 @@ fn pins_for_profile(recipe: &toml::Table, profile: Option<&str>, id: &str) -> Ve
         if let Some(spec) = extra_hf
             && let Some((repo, rev)) = kindling_core::recipe::parse_pinned_hf_parts(spec)
         {
-            merge_pin(
-                &mut pins,
-                RecipePin::HuggingFace {
-                    repo: repo.to_string(),
-                    revision: rev.to_string(),
-                    magnet: extra_magnet,
-                },
-            );
-        } else if let Some(magnet) = extra_magnet
-            && let Some(revision) = p2p_revision(resolved.revision, &magnet)
-        {
-            let base = recipe_name.or_else(|| (!id.is_empty()).then_some(id));
-            let extra_name = match base {
-                Some(b) => format!("{b}-{k}"),
-                None => k.to_string(),
+            pins.push(RecipePin::HuggingFace {
+                repo: repo.to_string(),
+                revision: rev.to_string(),
+                magnet: extra_magnet,
+            });
+        } else if let Some(magnet) = extra_magnet {
+            // Do not re-publish an unchanged inherited companion magnet under a profile's
+            // overridden `revision`; companions are loaded without a revision and ambiguous
+            // duplicate revisions are rejected by Tessera.
+            let over_extra_mag = over
+                .and_then(|w| w.get("extra_magnets")?.as_table()?.get(k)?.as_str())
+                .filter(|s| !s.is_empty());
+            let base_extra_mag = valid_recipe_magnet(base.extra_magnets.get(k).copied());
+            let extra_changed = profile.is_some()
+                && over_extra_mag.is_some()
+                && valid_recipe_magnet(over_extra_mag) != base_extra_mag;
+            let effective_rev = if extra_changed {
+                resolved.revision
+            } else {
+                base.revision
             };
-            merge_pin(
-                &mut pins,
-                RecipePin::P2p {
+            if let Some(revision) = p2p_revision(effective_rev, &magnet) {
+                let base_name = recipe_name.or_else(|| (!id.is_empty()).then_some(id));
+                let extra_name = match base_name {
+                    Some(b) => format!("{b}-{k}"),
+                    None => k.to_string(),
+                };
+                pins.push(RecipePin::P2p {
                     name: Some(extra_name),
                     revision,
                     magnet,
-                },
-            );
+                });
+            }
         }
     }
     pins
@@ -239,7 +277,7 @@ fn pins_for_profile(recipe: &toml::Table, profile: Option<&str>, id: &str) -> Ve
 /// Weights a recipe needs. An explicit `profile` narrows to the pins the recipe resolves to for
 /// that profile: its primary `hf` / `magnet` and `extra` / `extra_magnets` overlaid per key by
 /// the profile. Without one, any profile may be picked at start, so the base and every profile's
-/// resolved pins are merged (with any fallback `all` HF pins preserved).
+/// resolved pins are collected (with any fallback `all` HF pins preserved).
 fn needed_pins_of(
     toml: &str,
     profile: Option<&str>,
@@ -267,22 +305,45 @@ fn needed_pins_of(
             profiles.extend(table.keys().map(|k| Some(k.as_str())));
         }
         for p in profiles {
-            for pin in pins_for_profile(&recipe, p, id) {
-                merge_pin(&mut pins, pin);
-            }
+            pins.extend(pins_for_profile(&recipe, p, id));
         }
     }
     for (repo, revision) in all {
-        merge_pin(
-            &mut pins,
-            RecipePin::HuggingFace {
-                repo,
-                revision,
-                magnet: None,
-            },
-        );
+        pins.push(RecipePin::HuggingFace {
+            repo,
+            revision,
+            magnet: None,
+        });
     }
     pins
+}
+
+/// Whether `toml` (for `profile`, or across all profiles when `None`) requires any P2P-only
+/// primary or companion weight (has `magnet` with no `hf` fallback).
+pub fn recipe_requires_p2p(toml: &str, profile: Option<&str>, id: &str) -> bool {
+    needed_pins_of(toml, profile, id, vec![])
+        .iter()
+        .any(|p| matches!(p, RecipePin::P2p { .. }))
+}
+
+/// Returns an error message when peer-to-peer downloads are disabled on `cluster` and `model` has
+/// no runnable recipe/variant without P2P-only weights.
+pub fn p2p_error(model: &Value, cluster: &Value) -> Option<String> {
+    if p2p_enabled(cluster) {
+        return None;
+    }
+    let variants = array(&model["spec"]["variants"]);
+    if variants.is_empty() {
+        let v = crate::model_pod::variant_of(model, None);
+        return recipe_requires_p2p(v.toml(), v.profile, name(model))
+            .then(|| P2P_DISABLED_MSG.to_string());
+    }
+    let all_need_p2p = variants.iter().all(|var| {
+        let rep = json!({"variant": var["name"]});
+        let v = crate::model_pod::variant_of(model, Some(&rep));
+        recipe_requires_p2p(v.toml(), v.profile, name(model))
+    });
+    all_need_p2p.then(|| P2P_DISABLED_MSG.to_string())
 }
 
 fn pin_entry(pin: RecipePin, id: &str) -> Option<(Key, Value)> {
@@ -384,11 +445,31 @@ pub fn dependency_error(model: &Value) -> Option<String> {
     None
 }
 
-fn variant_entries(
+fn entries_from_pins(
+    pins: Vec<RecipePin>,
+    id: &str,
+    allow_p2p: bool,
+) -> Result<BTreeMap<Key, Value>, ()> {
+    let mut out = BTreeMap::new();
+    for pin in pins {
+        let Some((k, rec)) = pin_entry(pin, id) else {
+            continue;
+        };
+        let Some(rec) = normalize_for_p2p(rec, allow_p2p) else {
+            continue;
+        };
+        merge_catalog_entry(&mut out, k, rec)?;
+    }
+    Ok(out)
+}
+
+fn variant_entries_map(
     model: &Value,
+    cluster: &Value,
     replica: Option<&Value>,
     all: Option<Vec<(String, String)>>,
-) -> Vec<(Key, Value)> {
+) -> Result<BTreeMap<Key, Value>, ()> {
+    let allow_p2p = p2p_enabled(cluster);
     let v = crate::model_pod::variant_of(model, replica);
     let all = all.unwrap_or_else(|| {
         kindling_core::recipe::validate_recipe(v.toml())
@@ -396,27 +477,48 @@ fn variant_entries(
             .map(|r| r.pinned_repos)
             .unwrap_or_default()
     });
-    needed_pins_of(v.toml(), v.profile, name(model), all)
-        .into_iter()
-        .filter_map(|pin| pin_entry(pin, name(model)))
-        .collect()
+    let pins = needed_pins_of(v.toml(), v.profile, name(model), all);
+    if !allow_p2p && pins.iter().any(|p| matches!(p, RecipePin::P2p { .. })) {
+        return Ok(BTreeMap::new());
+    }
+    entries_from_pins(pins, name(model), allow_p2p)
 }
 
-fn model_entries(model: &Value, all: Vec<(String, String)>) -> Vec<(Key, Value)> {
+fn model_entries_map(
+    model: &Value,
+    cluster: &Value,
+    all: Vec<(String, String)>,
+) -> Result<BTreeMap<Key, Value>, ()> {
     let variants = array(&model["spec"]["variants"]);
     if variants.is_empty() {
-        return variant_entries(model, None, Some(all));
+        return variant_entries_map(model, cluster, None, Some(all));
     }
-    let mut out: Vec<(Key, Value)> = Vec::new();
+    let mut out = BTreeMap::new();
     for var in variants {
         let rep = json!({"variant": var["name"]});
-        for item in variant_entries(model, Some(&rep), None) {
-            if !out.iter().any(|(k, _)| *k == item.0) {
-                out.push(item);
-            }
+        for (k, e) in variant_entries_map(model, cluster, Some(&rep), None)? {
+            merge_catalog_entry(&mut out, k, e)?;
         }
     }
-    out
+    Ok(out)
+}
+
+#[cfg(test)]
+fn model_entries(model: &Value, cluster: &Value, all: Vec<(String, String)>) -> Vec<(Key, Value)> {
+    model_entries_map(model, cluster, all)
+        .map(|m| m.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// Whether `model`'s profiles or variants define genuinely conflicting sources for the same
+/// catalog `(name, revision)` key (e.g., two different magnets for one HF commit).
+pub fn has_internal_conflict(model: &Value, cluster: &Value) -> bool {
+    let top = crate::model_pod::variant_of(model, None);
+    let all = kindling_core::recipe::validate_recipe(top.toml())
+        .ok()
+        .map(|r| r.pinned_repos)
+        .unwrap_or_default();
+    model_entries_map(model, cluster, all).is_err()
 }
 
 /// One weights repo revision a model needs in the loader catalog.
@@ -427,7 +529,7 @@ pub struct Pin {
     pub hash: String,
 }
 
-fn pins_from_entries(entries: Vec<(Key, Value)>) -> Vec<Pin> {
+fn pins_from_entries(entries: impl IntoIterator<Item = (Key, Value)>) -> Vec<Pin> {
     entries
         .into_iter()
         .map(|(_, e)| {
@@ -453,13 +555,58 @@ fn pins_from_entries(entries: Vec<(Key, Value)>) -> Vec<Pin> {
 }
 
 /// The pins `model` needs (see `needed_pins_of`), with the hash of the entry written to the catalog.
-pub fn pins(model: &Value, all: Vec<(String, String)>) -> Vec<Pin> {
-    pins_from_entries(model_entries(model, all))
+#[cfg(test)]
+pub fn pins(model: &Value, cluster: &Value, all: Vec<(String, String)>) -> Vec<Pin> {
+    pins_with_sources(model, cluster, all, None)
 }
 
-/// The pins needed by one replica's effective variant (falls back to top-level spec).
-pub fn variant_pins(model: &Value, replica: Option<&Value>) -> Vec<Pin> {
-    pins_from_entries(variant_entries(model, replica, None))
+/// The pins `model` needs, resolved against the published cluster catalog `sources` when present.
+pub fn pins_with_sources(
+    model: &Value,
+    cluster: &Value,
+    all: Vec<(String, String)>,
+    sources: Option<&BTreeMap<Key, Value>>,
+) -> Vec<Pin> {
+    let entries = model_entries_map(model, cluster, all).unwrap_or_default();
+    let resolved = entries.into_iter().map(|(k, e)| {
+        let entry = sources.and_then(|s| s.get(&k)).cloned().unwrap_or(e);
+        (k, entry)
+    });
+    pins_from_entries(resolved)
+}
+
+/// The pins needed by one replica's effective variant (falls back to top-level spec), resolved
+/// against the model's merged catalog entries so variants sharing one `(name, revision)` agree on
+/// the published source hash.
+#[cfg(test)]
+pub fn variant_pins(model: &Value, cluster: &Value, replica: Option<&Value>) -> Vec<Pin> {
+    variant_pins_with_sources(model, cluster, replica, None)
+}
+
+/// The pins needed by one replica's effective variant, resolved against `sources` (when available)
+/// and the model's merged catalog entries.
+pub fn variant_pins_with_sources(
+    model: &Value,
+    cluster: &Value,
+    replica: Option<&Value>,
+    sources: Option<&BTreeMap<Key, Value>>,
+) -> Vec<Pin> {
+    let needed = variant_entries_map(model, cluster, replica, None).unwrap_or_default();
+    let top = crate::model_pod::variant_of(model, None);
+    let top_all = kindling_core::recipe::validate_recipe(top.toml())
+        .ok()
+        .map(|r| r.pinned_repos)
+        .unwrap_or_default();
+    let merged = model_entries_map(model, cluster, top_all).unwrap_or_default();
+    let resolved = needed.into_iter().map(|(k, e)| {
+        let entry = sources
+            .and_then(|s| s.get(&k))
+            .or_else(|| merged.get(&k))
+            .cloned()
+            .unwrap_or(e);
+        (k, entry)
+    });
+    pins_from_entries(resolved)
 }
 
 /// Weights that recipes and portal `prewarm` items need, with the repo each comes from: what
@@ -470,11 +617,12 @@ pub fn consumers(
     models: &[Value],
     desired: &Value,
 ) -> HashMap<Key, String> {
+    let allow_p2p = p2p_enabled(cluster);
     let mut out = HashMap::new();
     let repo = |e: &Value| e["source"]["repo"].as_str().map(str::to_owned);
     for m in models {
         if let Ok(recipe) = models::validate(m, cluster, nodes, desired) {
-            for (k, e) in model_entries(m, recipe.pinned_repos) {
+            for (k, e) in model_entries_map(m, cluster, recipe.pinned_repos).unwrap_or_default() {
                 out.extend(repo(&e).map(|r| (k, r)));
             }
         }
@@ -482,14 +630,15 @@ pub fn consumers(
     for p in array(&desired["prewarm"]) {
         let variants = array(&p["variants"]);
         if variants.is_empty() {
-            for (k, e) in prewarm_entries(p).into_iter().flatten() {
+            for (k, e) in prewarm_entries(p, allow_p2p).into_iter().flatten() {
                 out.extend(repo(&e).map(|r| (k, r)));
             }
         } else {
             for node_name in array(&p["nodes"]).iter().filter_map(Value::as_str) {
-                for (k, e) in prewarm_entries_for_node(cluster, nodes, variants, p, node_name)
-                    .into_iter()
-                    .flatten()
+                for (k, e) in
+                    prewarm_entries_for_node(cluster, nodes, variants, p, node_name, allow_p2p)
+                        .into_iter()
+                        .flatten()
                 {
                     out.extend(repo(&e).map(|r| (k, r)));
                 }
@@ -503,6 +652,7 @@ fn prewarm_recipe_entries(
     id: &str,
     toml: &str,
     profile: Option<&str>,
+    allow_p2p: bool,
 ) -> Option<Vec<(Key, Value)>> {
     let all = kindling_core::recipe::validate_recipe(toml)
         .ok()?
@@ -517,19 +667,23 @@ fn prewarm_recipe_entries(
     if dependency_error_of(toml, profile).is_some() {
         return None;
     }
+    let pins = needed_pins_of(toml, profile, id, all);
+    if !allow_p2p && pins.iter().any(|p| matches!(p, RecipePin::P2p { .. })) {
+        return None;
+    }
     Some(
-        needed_pins_of(toml, profile, id, all)
+        entries_from_pins(pins, id, allow_p2p)
+            .ok()?
             .into_iter()
-            .filter_map(|pin| pin_entry(pin, id))
             .collect(),
     )
 }
 
 /// Catalog entries of one portal `prewarm` item, or `None` when its recipe is not one the
 /// operator would run: invalid, an undefined profile, or a missing Qwen3-TTS codec pin.
-fn prewarm_entries(p: &Value) -> Option<Vec<(Key, Value)>> {
+fn prewarm_entries(p: &Value, allow_p2p: bool) -> Option<Vec<(Key, Value)>> {
     let (id, toml) = (p["deployment_id"].as_str()?, p["recipe_toml"].as_str()?);
-    prewarm_recipe_entries(id, toml, p["profile"].as_str())
+    prewarm_recipe_entries(id, toml, p["profile"].as_str(), allow_p2p)
 }
 
 fn prewarm_entries_for_node(
@@ -538,18 +692,27 @@ fn prewarm_entries_for_node(
     variants: &[Value],
     p: &Value,
     node_name: &str,
+    allow_p2p: bool,
 ) -> Option<Vec<(Key, Value)>> {
     let id = p["deployment_id"].as_str()?;
     let node = nodes.iter().find(|n| name(n) == node_name)?;
     let v = variants.iter().find(|v| {
-        crate::placement::variant_matches_node(
-            cluster,
-            node,
-            &v["match"],
-            v["min_tesserax"].as_str(),
-        )
+        let v_toml = v["recipe_toml"].as_str().unwrap_or_default();
+        let v_profile = v["profile"].as_str().filter(|s| !s.is_empty());
+        (allow_p2p || !recipe_requires_p2p(v_toml, v_profile, id))
+            && crate::placement::variant_matches_node(
+                cluster,
+                node,
+                &v["match"],
+                v["min_tesserax"].as_str(),
+            )
     })?;
-    prewarm_recipe_entries(id, v["recipe_toml"].as_str()?, v["profile"].as_str())
+    prewarm_recipe_entries(
+        id,
+        v["recipe_toml"].as_str()?,
+        v["profile"].as_str(),
+        allow_p2p,
+    )
 }
 
 fn add_prewarm_entries(
@@ -560,12 +723,12 @@ fn add_prewarm_entries(
     selections: &mut BTreeMap<&str, Vec<Value>>,
 ) {
     for (key, e) in entries {
-        if !allow_p2p && is_p2p_only_source(&e["source"]) {
+        let Some(e) = normalize_for_p2p(e, allow_p2p) else {
             continue;
-        }
+        };
         if sources
             .get(&key)
-            .is_some_and(|s| s["source"] != e["source"])
+            .is_some_and(|s| merge_source(&s["source"], &e["source"]).is_err())
         {
             continue;
         }
@@ -575,7 +738,7 @@ fn add_prewarm_entries(
             .any(|s| s["model"] == key.0 && s["revision"] == key.1)
         {
             list.push(json!({"model":key.0,"revision":key.1,"include":[],"exclude":[]}));
-            sources.entry(key).or_insert(e);
+            let _ = merge_catalog_entry(sources, key, e);
         }
     }
 }
@@ -605,7 +768,7 @@ fn prewarm(
         }
         let variants = array(&p["variants"]);
         if variants.is_empty() {
-            let Some(entries) = prewarm_entries(p) else {
+            let Some(entries) = prewarm_entries(p, allow_p2p) else {
                 continue;
             };
             for node in target_nodes {
@@ -613,12 +776,19 @@ fn prewarm(
             }
         } else {
             for node in target_nodes {
-                if let Some(entries) = prewarm_entries_for_node(cluster, nodes, variants, p, node) {
+                if let Some(entries) =
+                    prewarm_entries_for_node(cluster, nodes, variants, p, node, allow_p2p)
+                {
                     add_prewarm_entries(node, entries, allow_p2p, sources, selections);
                 }
             }
         }
     }
+}
+
+pub struct SyncResult {
+    pub root: downloads::Root,
+    pub sources: BTreeMap<Key, Value>,
 }
 
 fn status_for(node: &str, loader: Option<&Value>, key: &Key) -> Value {
@@ -632,8 +802,8 @@ fn status_for(node: &str, loader: Option<&Value>, key: &Key) -> Value {
     json!({"name":node,"state":model["state"].as_str().unwrap_or("unknown"),"bytesDone":model["bytes_done"].as_u64().unwrap_or_default(),"bytesTotal":model["bytes_total"].as_u64().unwrap_or_default(),"error":model["error"].as_str().unwrap_or_default()})
 }
 
-/// Writes the catalog and the selections. Returns what the root loader must select and purge,
-/// which the caller renders into the root selection.
+/// Writes the catalog and the selections. Returns what the root loader must select and purge
+/// together with the final published catalog sources.
 #[allow(clippy::too_many_arguments)]
 pub async fn sync(
     ctx: &Context,
@@ -645,7 +815,7 @@ pub async fn sync(
     loaders: &HashMap<String, Value>,
     root: Option<&Value>,
     purge: bool,
-) -> Result<downloads::Root> {
+) -> Result<SyncResult> {
     let weights = ctx.list("KindlingWeights").await?;
     let pins = downloads::parse(desired).unwrap_or_default();
     let removing = downloads::removing_ids(&pins);
@@ -675,16 +845,19 @@ pub async fn sync(
             let Ok(recipe) = models::validate(obj, cluster, nodes, desired) else {
                 continue;
             };
-            let entries = model_entries(obj, recipe.pinned_repos);
+            let Ok(entries) = model_entries_map(obj, cluster, recipe.pinned_repos) else {
+                conflicts.push(name(obj).to_string());
+                continue;
+            };
             if entries.iter().any(|(k, e)| {
-                sources
-                    .get(k)
-                    .is_some_and(|prev: &Value| prev["source"] != e["source"])
+                sources.get(k).is_some_and(|prev: &Value| {
+                    merge_source(&prev["source"], &e["source"]).is_err()
+                })
             }) {
                 conflicts.push(name(obj).to_string());
             } else {
                 for (k, e) in entries {
-                    sources.entry(k).or_insert(e);
+                    let _ = merge_catalog_entry(&mut sources, k, e);
                 }
             }
             continue;
@@ -700,8 +873,7 @@ pub async fn sync(
                 continue;
             }
         };
-        let conflict =
-            sources.entry(key.clone()).or_insert(record.clone())["source"] != record["source"];
+        let conflict = merge_catalog_entry(&mut sources, key.clone(), record).is_err();
         let mut statuses = vec![];
         if !conflict {
             if root_selects && downloads::mine(obj, cluster) {
@@ -765,7 +937,8 @@ pub async fn sync(
         }
     }
     prewarm(cluster, nodes, desired, &mut sources, &mut selections);
-    let catalog = toml::to_string(&json!({"models":sources.into_values().collect::<Vec<_>>()}))?;
+    let catalog =
+        toml::to_string(&json!({"models":sources.values().cloned().collect::<Vec<_>>()}))?;
     let mut data = json!({});
     // Loaders that predate download control reject the field: only ones that report it get it.
     if downloads::seed_configured(cluster) {
@@ -789,7 +962,10 @@ pub async fn sync(
         )
         .await?;
     }
-    Ok(control)
+    Ok(SyncResult {
+        root: control,
+        sources,
+    })
 }
 
 #[cfg(test)]
@@ -817,7 +993,7 @@ mod tests {
             let nodes = [json!({"metadata":{"name":"a"}})];
             let all = validate_recipe(&recipe).unwrap().pinned_repos;
             assert!(crate::models::validate(&model, &cluster, &nodes, &Value::Null).is_ok());
-            let mut r: Vec<_> = model_entries(&model, all)
+            let mut r: Vec<_> = model_entries(&model, &cluster, all)
                 .into_iter()
                 .map(|((n, _), _)| n.chars().last().unwrap())
                 .collect();
@@ -890,7 +1066,7 @@ mod tests {
         let all = validate_recipe(&recipe).unwrap().pinned_repos;
         let repos = |profile: Value| {
             let model = json!({"metadata":{"name":"l"},"spec":{"recipe":{"toml":recipe},"profile":profile}});
-            let mut r: Vec<_> = model_entries(&model, all.clone())
+            let mut r: Vec<_> = model_entries(&model, &Value::Null, all.clone())
                 .into_iter()
                 .map(|((n, _), _)| n.chars().last().unwrap())
                 .collect();
@@ -952,7 +1128,7 @@ mod tests {
         );
         let m = json!({"metadata":{"name":"m"},"spec":{"recipe":{"toml":recipe}}});
         let all = validate_recipe(&recipe).unwrap().pinned_repos;
-        let p = pins(&m, all);
+        let p = pins(&m, &Value::Null, all);
         assert_eq!(p.len(), 1);
         assert_eq!((p[0].repo.as_str(), p[0].revision.len()), ("org/w", 40));
         assert_eq!(
@@ -1166,9 +1342,9 @@ mod tests {
             }
         });
         let all = validate_recipe(&spark_recipe).unwrap().pinned_repos;
-        let entries = model_entries(&m, all);
+        let entries = model_entries(&m, &Value::Null, all);
         assert_eq!(entries.len(), 2);
-        let p_strix = variant_pins(&m, Some(&json!({"variant": "clef-strix"})));
+        let p_strix = variant_pins(&m, &Value::Null, Some(&json!({"variant": "clef-strix"})));
         assert_eq!(p_strix.len(), 1);
         assert_eq!(p_strix[0].repo, "org/b");
     }
@@ -1255,7 +1431,7 @@ mod tests {
 
         // No explicit profile: every pin keeps its own magnet (none for hfonly).
         let m_all = json!({"metadata":{"name":"m"},"spec":{"recipe":{"toml":recipe}}});
-        let entries = model_entries(&m_all, all.clone());
+        let entries = model_entries(&m_all, &Value::Null, all.clone());
         assert_eq!(entries.len(), 3);
         let by_name: HashMap<_, _> = entries
             .iter()
@@ -1274,7 +1450,7 @@ mod tests {
             json!({"type":"huggingface","repo":"org/c"})
         );
 
-        let all_pins = pins(&m_all, all.clone());
+        let all_pins = pins(&m_all, &Value::Null, all.clone());
         assert_eq!(
             all_pins[0].hash,
             kindling_api::catalog_source_pin_hash(
@@ -1293,7 +1469,7 @@ mod tests {
         // Explicit profile narrows to that profile's hf and magnet.
         let m_alt =
             json!({"metadata":{"name":"m"},"spec":{"recipe":{"toml":recipe},"profile":"alt"}});
-        let alt_pins = pins(&m_alt, all.clone());
+        let alt_pins = pins(&m_alt, &Value::Null, all.clone());
         assert_eq!(alt_pins.len(), 1);
         assert_eq!(
             alt_pins[0].hash,
@@ -1308,7 +1484,7 @@ mod tests {
 
         let m_hfonly =
             json!({"metadata":{"name":"m"},"spec":{"recipe":{"toml":recipe},"profile":"hfonly"}});
-        let hfonly_pins = pins(&m_hfonly, all);
+        let hfonly_pins = pins(&m_hfonly, &Value::Null, all);
         assert_eq!(hfonly_pins.len(), 1);
         assert_eq!(
             hfonly_pins[0].hash,
@@ -1356,7 +1532,7 @@ mod tests {
             "metadata": {"name": "talk-live"},
             "spec": {"recipe": {"toml": live_recipe}, "profile": "fast"}
         });
-        let live_entries = model_entries(&live_model, all_live);
+        let live_entries = model_entries(&live_model, &Value::Null, all_live);
         let by_key: HashMap<Key, Value> = live_entries.into_iter().collect();
         // Primary HF + magnet retains 40-hex HF commit, not `[weights].revision`.
         assert_eq!(
@@ -1403,7 +1579,11 @@ mod tests {
                 ]
             }
         });
-        let p2p_pins = variant_pins(&p2p_model, Some(&json!({"variant": "cuda.sm_121/p2p:k4"})));
+        let p2p_pins = variant_pins(
+            &p2p_model,
+            &Value::Null,
+            Some(&json!({"variant": "cuda.sm_121/p2p:k4"})),
+        );
         assert_eq!(p2p_pins.len(), 2);
         assert!(p2p_pins.iter().any(|p| p.repo == "p2p-model"
             && p.revision == hash_p2p
@@ -1473,6 +1653,293 @@ mod tests {
         assert_eq!(
             dependency_error(&json!({"spec": {"recipe": {"toml": qwen_p2p_codec}}})),
             None
+        );
+    }
+
+    #[test]
+    fn p2p_disabled_strips_dual_source_magnets_and_blocks_p2p_only_models() {
+        let rev = "a".repeat(40);
+        let rev_asr = "b".repeat(40);
+        let mag_primary = format!("magnet:?xt=urn:btmh:1220{}", "1".repeat(64));
+        let mag_asr = format!("magnet:?xt=urn:btmh:1220{}", "2".repeat(64));
+        let mag_vad = format!("magnet:?xt=urn:btmh:1220{}", "3".repeat(64));
+
+        let p2p_on = json!({"spec": {}});
+        let p2p_off = json!({"spec": {"modelStore": {"p2p": {"enabled": false}}}});
+
+        // Dual-source KindlingWeights strips magnet on p2p_off.
+        let dual_weights = json!({
+            "source": {"huggingFace": {"repo": "org/w"}, "p2p": {"magnet": mag_primary}},
+            "revision": rev
+        });
+        let (_, rec_off) = resolve_weights_entry(&dual_weights, "w", &p2p_off).unwrap();
+        assert_eq!(
+            rec_off["source"],
+            json!({"type": "huggingface", "repo": "org/w"})
+        );
+
+        // Dual-source model strips magnet identically in catalog publication and replica pin hashes.
+        let dual_recipe = format!(
+            "name = \"dual\"\n[weights]\nhf = \"org/llm@{rev}\"\nmagnet = \"{mag_primary}\"\n\
+             [weights.extra]\ndraft = \"org/draft@{rev_asr}\"\n\
+             [weights.extra_magnets]\ndraft = \"{mag_asr}\"\n"
+        );
+        let dual_model =
+            json!({"metadata": {"name": "dual"}, "spec": {"recipe": {"toml": dual_recipe}}});
+        assert_eq!(p2p_error(&dual_model, &p2p_off), None);
+        let all_dual = validate_recipe(&dual_recipe).unwrap().pinned_repos;
+        let entries_off = model_entries(&dual_model, &p2p_off, all_dual.clone());
+        assert_eq!(entries_off.len(), 2);
+        for (_, rec) in &entries_off {
+            assert!(
+                rec["source"].get("magnet").is_none(),
+                "expected magnet stripped: {rec}"
+            );
+        }
+        let pins_off = pins(&dual_model, &p2p_off, all_dual);
+        assert!(pins_off.iter().any(|p| p.hash
+            == kindling_api::catalog_pin_hash("org--llm", &rev, "huggingface", "org/llm")));
+        assert!(pins_off.iter().any(|p| p.hash
+            == kindling_api::catalog_pin_hash("org--draft", &rev_asr, "huggingface", "org/draft")));
+
+        // P2P-only primary or P2P-only companion model is rejected and never published on p2p_off.
+        let p2p_companion_recipe = format!(
+            "name = \"talk\"\n[weights]\nhf = \"org/llm@{rev}\"\n\
+             [weights.extra_magnets]\nvad = \"{mag_vad}\"\n"
+        );
+        let p2p_companion_model = json!({
+            "metadata": {"name": "talk"},
+            "spec": {"recipe": {"toml": p2p_companion_recipe}}
+        });
+        assert_eq!(p2p_error(&p2p_companion_model, &p2p_on), None);
+        assert_eq!(
+            p2p_error(&p2p_companion_model, &p2p_off).as_deref(),
+            Some(P2P_DISABLED_MSG)
+        );
+        assert!(model_entries(&p2p_companion_model, &p2p_off, vec![]).is_empty());
+
+        // Floating model mixing one P2P-only variant and one dual-source variant:
+        // on p2p_off, only the dual-source variant is published (with magnet stripped) and no
+        // P2P-only pin enters the catalog.
+        let p2p_only_recipe = format!("name = \"p2p\"\n[weights]\nmagnet = \"{mag_vad}\"\n");
+        let mixed_float = json!({
+            "metadata": {"name": "mixed"},
+            "spec": {
+                "recipe": {"toml": dual_recipe},
+                "variants": [
+                    {"name": "cuda/p2p:k4", "recipe": {"toml": p2p_only_recipe}, "memoryBytes": 1000},
+                    {"name": "cuda/dual:k4", "recipe": {"toml": dual_recipe}, "memoryBytes": 1000},
+                ]
+            }
+        });
+        assert_eq!(p2p_error(&mixed_float, &p2p_off), None);
+        let mixed_entries = model_entries(&mixed_float, &p2p_off, vec![]);
+        assert_eq!(mixed_entries.len(), 2);
+        assert!(
+            mixed_entries
+                .iter()
+                .all(|(_, rec)| rec["source"]["type"] == "huggingface"
+                    && rec["source"].get("magnet").is_none())
+        );
+        let dual_var_pins = variant_pins(
+            &mixed_float,
+            &p2p_off,
+            Some(&json!({"variant": "cuda/dual:k4"})),
+        );
+        assert!(dual_var_pins.iter().any(|p| p.hash
+            == kindling_api::catalog_pin_hash("org--llm", &rev, "huggingface", "org/llm")));
+
+        // Floating model where EVERY variant requires P2P-only weights is rejected on p2p_off.
+        let all_p2p_float = json!({
+            "metadata": {"name": "all-p2p"},
+            "spec": {
+                "recipe": {"toml": p2p_only_recipe},
+                "variants": [
+                    {"name": "cuda/p2p:a", "recipe": {"toml": p2p_only_recipe}, "memoryBytes": 1000},
+                    {"name": "rocm/p2p:b", "recipe": {"toml": p2p_companion_recipe}, "memoryBytes": 1000},
+                ]
+            }
+        });
+        assert_eq!(
+            p2p_error(&all_p2p_float, &p2p_off).as_deref(),
+            Some(P2P_DISABLED_MSG)
+        );
+        assert!(model_entries(&all_p2p_float, &p2p_off, vec![]).is_empty());
+
+        // Prewarm strips magnet from dual-source entries on p2p_off.
+        let mut sources = BTreeMap::new();
+        let mut sel: BTreeMap<&str, Vec<Value>> = [("n1", vec![])].into();
+        let desired = json!({
+            "prewarm": [{"deployment_id": "d1", "recipe_toml": dual_recipe, "nodes": ["n1"]}]
+        });
+        prewarm(&p2p_off, &[], &desired, &mut sources, &mut sel);
+        assert_eq!(sources.len(), 2);
+        assert!(
+            sources
+                .values()
+                .all(|v| v["source"].get("magnet").is_none())
+        );
+    }
+
+    #[test]
+    fn shared_hf_commit_across_hf_only_and_dual_source_variants_agrees_on_pin_hash() {
+        let rev = "a".repeat(40);
+        let mag1 = format!("magnet:?xt=urn:btmh:1220{}", "1".repeat(64));
+        let mag2 = format!("magnet:?xt=urn:btmh:1220{}", "2".repeat(64));
+        let hf_only = format!("name = \"m\"\n[weights]\nhf = \"org/shared@{rev}\"\n");
+        let dual_1 =
+            format!("name = \"m\"\n[weights]\nhf = \"org/shared@{rev}\"\nmagnet = \"{mag1}\"\n");
+        let dual_2 =
+            format!("name = \"m\"\n[weights]\nhf = \"org/shared@{rev}\"\nmagnet = \"{mag2}\"\n");
+
+        let p2p_on = json!({"spec": {}});
+        let p2p_off = json!({"spec": {"modelStore": {"p2p": {"enabled": false}}}});
+
+        // Both orderings (HF-only first AND dual-source first) merge cleanly to one dual-source
+        // catalog entry when P2P is enabled, and both variants compute the exact same pin hash!
+        let expected_dual_hash = kindling_api::catalog_source_pin_hash(
+            "org--shared",
+            &rev,
+            Some("org/shared"),
+            None,
+            Some(&mag1),
+        );
+        let expected_hf_hash =
+            kindling_api::catalog_pin_hash("org--shared", &rev, "huggingface", "org/shared");
+
+        for variants in [
+            json!([
+                {"name": "v-hf", "recipe": {"toml": hf_only}, "memoryBytes": 1000},
+                {"name": "v-dual", "recipe": {"toml": dual_1}, "memoryBytes": 1000},
+            ]),
+            json!([
+                {"name": "v-dual", "recipe": {"toml": dual_1}, "memoryBytes": 1000},
+                {"name": "v-hf", "recipe": {"toml": hf_only}, "memoryBytes": 1000},
+            ]),
+        ] {
+            let m = json!({
+                "metadata": {"name": "m"},
+                "spec": {"recipe": {"toml": hf_only}, "variants": variants}
+            });
+            assert!(!has_internal_conflict(&m, &p2p_on));
+            let entries = model_entries(&m, &p2p_on, vec![]);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(
+                entries[0].1["source"],
+                json!({"type": "huggingface", "repo": "org/shared", "magnet": mag1})
+            );
+            let p_hf = variant_pins(&m, &p2p_on, Some(&json!({"variant": "v-hf"})));
+            let p_dual = variant_pins(&m, &p2p_on, Some(&json!({"variant": "v-dual"})));
+            assert_eq!(p_hf.len(), 1);
+            assert_eq!(p_dual.len(), 1);
+            assert_eq!(p_hf[0].hash, expected_dual_hash);
+            assert_eq!(p_dual[0].hash, expected_dual_hash);
+
+            // When P2P is disabled, both variants agree on the stripped HF-only hash.
+            let p_hf_off = variant_pins(&m, &p2p_off, Some(&json!({"variant": "v-hf"})));
+            let p_dual_off = variant_pins(&m, &p2p_off, Some(&json!({"variant": "v-dual"})));
+            assert_eq!(p_hf_off[0].hash, expected_hf_hash);
+            assert_eq!(p_dual_off[0].hash, expected_hf_hash);
+        }
+
+        // Genuinely conflicting magnets for the same HF commit are flagged explicitly.
+        let conflicting = json!({
+            "metadata": {"name": "m"},
+            "spec": {
+                "recipe": {"toml": dual_1},
+                "variants": [
+                    {"name": "v1", "recipe": {"toml": dual_1}, "memoryBytes": 1000},
+                    {"name": "v2", "recipe": {"toml": dual_2}, "memoryBytes": 1000},
+                ]
+            }
+        });
+        assert!(has_internal_conflict(&conflicting, &p2p_on));
+    }
+
+    #[test]
+    fn inherited_magnets_do_not_create_duplicate_revisions_under_profile_overrides() {
+        let m1 = format!("magnet:?xt=urn:btmh:1220{}", "1".repeat(64));
+        let m2 = format!("magnet:?xt=urn:btmh:1220{}", "2".repeat(64));
+        let m_asr = format!("magnet:?xt=urn:btmh:1220{}", "3".repeat(64));
+        let m_asr2 = format!("magnet:?xt=urn:btmh:1220{}", "4".repeat(64));
+
+        // Base defines primary magnet + companion `asr` under revision `v1`.
+        // - `fast` changes primary magnet to `m2` and `revision = "v2"`, inheriting `asr` unchanged.
+        // - `retag` sets `revision = "v3"` without changing primary or companion magnets.
+        let recipe = format!(
+            "name = \"talk\"\n\
+             [weights]\n\
+             magnet = \"{m1}\"\n\
+             revision = \"v1\"\n\
+             [weights.extra_magnets]\n\
+             asr = \"{m_asr}\"\n\
+             [profile.fast.weights]\n\
+             magnet = \"{m2}\"\n\
+             revision = \"v2\"\n\
+             [profile.retag.weights]\n\
+             revision = \"v3\"\n"
+        );
+        let p2p_on = json!({"spec": {}});
+
+        // Without explicit profile: base `talk@v1`, changed `fast` `talk@v2`, and ONE `talk-asr@v1`.
+        // Must NOT emit duplicate `talk-asr@v2`, `talk-asr@v3`, or `talk@v3`.
+        let m_all = json!({"metadata": {"name": "talk"}, "spec": {"recipe": {"toml": recipe}}});
+        let entries = model_entries(&m_all, &p2p_on, vec![]);
+        let keys: BTreeSet<Key> = entries.iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from([
+                ("talk".into(), "v1".into()),
+                ("talk".into(), "v2".into()),
+                ("talk-asr".into(), "v1".into()),
+            ])
+        );
+
+        // Explicit `profile = "fast"`: uses `talk@v2` for the changed primary and keeps `talk-asr@v1`
+        // for the unchanged inherited companion.
+        let m_fast = json!({
+            "metadata": {"name": "talk"},
+            "spec": {"recipe": {"toml": recipe}, "profile": "fast"}
+        });
+        let fast_keys: BTreeSet<Key> = model_entries(&m_fast, &p2p_on, vec![])
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            fast_keys,
+            BTreeSet::from([
+                ("talk".into(), "v2".into()),
+                ("talk-asr".into(), "v1".into()),
+            ])
+        );
+
+        // When a profile DOES change a companion magnet, it emits under that profile's revision.
+        let changed_companion = format!(
+            "name = \"talk\"\n\
+             [weights]\n\
+             magnet = \"{m1}\"\n\
+             revision = \"v1\"\n\
+             [weights.extra_magnets]\n\
+             asr = \"{m_asr}\"\n\
+             [profile.alt.weights]\n\
+             revision = \"v2\"\n\
+             [profile.alt.weights.extra_magnets]\n\
+             asr = \"{m_asr2}\"\n"
+        );
+        let m_changed = json!({
+            "metadata": {"name": "talk"},
+            "spec": {"recipe": {"toml": changed_companion}, "profile": "alt"}
+        });
+        let changed_keys: BTreeSet<Key> = model_entries(&m_changed, &p2p_on, vec![])
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            changed_keys,
+            BTreeSet::from([
+                ("talk".into(), "v1".into()),
+                ("talk-asr".into(), "v2".into()),
+            ])
         );
     }
 }

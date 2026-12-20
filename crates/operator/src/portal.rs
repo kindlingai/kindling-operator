@@ -804,7 +804,7 @@ fn nodes_report(spec: &Value, nodes: &[Value], now: DateTime<Utc>) -> Vec<Value>
                 "backend": backend,
                 "device_arch": text(inv, "deviceArch"),
                 "driver": text(inv, "driver"),
-                "shares_host_memory": inv["sharesHostMemory"] == true || is_host,
+                "shares_host_memory": crate::shares_host_memory(inv),
                 "device_memory_bytes": dev_mem,
                 "host_memory_bytes": host_mem,
             });
@@ -960,6 +960,7 @@ fn replicas_report(
                         *s,
                         "invalid_recipe"
                             | "missing_speech_codec"
+                            | "p2p_disabled"
                             | "storage_unavailable"
                             | "name_conflict"
                             | "catalog_conflict"
@@ -3082,5 +3083,30 @@ mod tests {
             bad_d["variants"] = json!([bad_var]);
             assert!(render(&bad_d).is_err(), "{bad_var}");
         }
+    }
+
+    #[test]
+    fn metal_nodes_report_shares_host_memory_consistently() {
+        let metal = json!({
+            "metadata": {"name": "mac-1"},
+            "spec": {"schedulable": true},
+            "status": {
+                "nodeClass": "apple",
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "inventory": {
+                    "hostname": "mac-1",
+                    "os": "darwin",
+                    "arch": "arm64",
+                    "device": "Apple M4 Max",
+                    "backend": "metal",
+                    "sharesHostMemory": false,
+                    "deviceMemoryBytes": 96_000_000_000u64,
+                    "hostMemoryBytes": 128_000_000_000u64,
+                }
+            }
+        });
+        let report = nodes_report(&json!({}), &[metal], Utc::now());
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0]["machine"]["shares_host_memory"], true);
     }
 }

@@ -6,7 +6,7 @@
 //! it is unit-tested without a cluster. Placement owns `ranks[].{rank,node}` of `Auto` models;
 //! everything else in a replica status is written here.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -240,12 +240,45 @@ fn live(model: &Value, cluster: &Value, recipe: &ValidatedRecipe) -> Result<(), 
     Ok(())
 }
 
+fn validate_variant_match(raw: &Value, idx: usize) -> Result<(), Reject> {
+    if raw.is_null() {
+        return Ok(());
+    }
+    let Some(obj) = raw.as_object() else {
+        return Err(invalid(format!("variants[{idx}].match must be an object")));
+    };
+    let mut shares: Option<bool> = None;
+    for key in ["sharesHostMemory", "shares_host_memory", "integrated"] {
+        let Some(val) = obj.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Some(b) = val.as_bool() else {
+            return Err(invalid(format!(
+                "variants[{idx}].match.{key} must be a boolean"
+            )));
+        };
+        if let Some(prev) = shares
+            && prev != b
+        {
+            return Err(invalid(format!(
+                "variants[{idx}].match has conflicting sharesHostMemory/shares_host_memory/integrated values"
+            )));
+        }
+        shares = Some(b);
+    }
+    Ok(())
+}
+
 fn validate_variants(model: &Value, workload: &str, ranks: u64) -> Result<(), Reject> {
     let variants = array(&model["spec"]["variants"]);
     if variants.is_empty() {
         return Ok(());
     }
+    if !auto(model) {
+        return Err(invalid("variants require placement.mode Auto"));
+    }
     let mut seen = BTreeSet::new();
+    let mut seen_keys = BTreeSet::new();
     for (idx, v) in variants.iter().enumerate() {
         let Some(vname) = s(v, "/name") else {
             return Err(invalid(format!("variants[{idx}] has no name")));
@@ -258,6 +291,12 @@ fn validate_variants(model: &Value, workload: &str, ranks: u64) -> Result<(), Re
         if !seen.insert(vname) {
             return Err(invalid(format!("variant `{vname}` is listed twice")));
         }
+        if !seen_keys.insert(mp::recipe_key(vname)) {
+            return Err(invalid(format!(
+                "variant `{vname}` collides with another variant's recipe key"
+            )));
+        }
+        validate_variant_match(&v["match"], idx)?;
         let v_toml = s(v, "/recipe/toml").unwrap_or_default();
         let v_recipe = validate_recipe(v_toml).map_err(|e| invalid(e.message))?;
         validate_knobs(&InstanceKnobs {
@@ -301,6 +340,9 @@ fn check(
     nodes: &[Value],
     desired: &Value,
 ) -> Result<ValidatedRecipe, Reject> {
+    if let Some(err) = s(model, "/specError") {
+        return Err(invalid(err));
+    }
     authorize(model, cluster, desired)?;
     let recipe = validate_recipe(s(model, "/spec/recipe/toml").unwrap_or_default())
         .map_err(|e| invalid(e.message))?;
@@ -341,6 +383,15 @@ fn check(
     validate_variants(model, workload, ranks)?;
     if let Some(msg) = catalog::dependency_error(model) {
         return Err(("missing_speech_codec", msg));
+    }
+    if let Some(msg) = catalog::p2p_error(model, cluster) {
+        return Err(("p2p_disabled", msg));
+    }
+    if catalog::has_internal_conflict(model, cluster) {
+        return Err((
+            "catalog_conflict",
+            "variants or profiles define the same catalog entry differently".into(),
+        ));
     }
     if ranks > 1 {
         if cluster
@@ -2038,6 +2089,8 @@ fn multi(
         };
     }
 
+    let group_ok =
+        !auto(run.model) || crate::placement::replica_group_ok(run.cluster, run.model, &nodes, r);
     if keep.is_empty() {
         if parse_ts(r, "/retryAt").is_some_and(|t| t > now) {
             return verdict("pending");
@@ -2049,6 +2102,13 @@ fn multi(
                 ..verdict("pending")
             };
         }
+        if !group_ok {
+            return Verdict {
+                reason: Some("no_fit"),
+                message: Some("waiting for compatible nodes".into()),
+                ..verdict("pending")
+            };
+        }
         del(r, &["retryAt"]);
         // All ranks start together or none does: a rank created alone would be lost to its peers.
         // Ranks that already exist are completed regardless, so none is orphaned.
@@ -2057,8 +2117,13 @@ fn multi(
             return waiting(gaps);
         }
     }
-    for k in (0..ranks).filter(|k| by_rank[*k].is_none()) {
-        out.create.push(render(k, attempts));
+    // Never complete a partial multi-rank group whose existing live pods disagree with the desired
+    // recipe/variant/pod hashes (e.g. during a deferred rollout or catalog wait) or whose nodes
+    // no longer form a valid homogeneous rank group.
+    if !hash_changed && group_ok {
+        for k in (0..ranks).filter(|k| by_rank[*k].is_none()) {
+            out.create.push(render(k, attempts));
+        }
     }
     let head = by_rank[0];
     let mut v = match head {
@@ -2300,6 +2365,7 @@ pub async fn reconcile(
     nodes: &[Value],
     models: &mut [Value],
     desired: &Value,
+    catalog_sources: &BTreeMap<catalog::Key, Value>,
 ) -> anyhow::Result<()> {
     let now = Utc::now().timestamp();
     let pods: Vec<Value> = ctx
@@ -2385,7 +2451,15 @@ pub async fn reconcile(
                     .filter_map(|v| {
                         let vname = v["name"].as_str().filter(|s| !s.is_empty())?;
                         let rep = json!({"variant": vname});
-                        Some((vname.to_string(), catalog::variant_pins(model, Some(&rep))))
+                        Some((
+                            vname.to_string(),
+                            catalog::variant_pins_with_sources(
+                                model,
+                                cluster,
+                                Some(&rep),
+                                Some(catalog_sources),
+                            ),
+                        ))
                     })
                     .collect();
                 let run = Run {
@@ -2393,7 +2467,12 @@ pub async fn reconcile(
                     cluster,
                     nodes,
                     model,
-                    pins: catalog::pins(model, recipe.pinned_repos.clone()),
+                    pins: catalog::pins_with_sources(
+                        model,
+                        cluster,
+                        recipe.pinned_repos.clone(),
+                        Some(catalog_sources),
+                    ),
                     variant_pins,
                     now,
                     rollout_busy,
@@ -5191,34 +5270,51 @@ mod tests {
                 "match": {"backend": "rocm"},
             }
         ]);
-        let ok = model(json!({"variants": variants}));
-        assert_eq!(
-            validate(&ok, &cluster(), &nodes(), &Value::Null).err(),
-            None
-        );
+        let desired = json!({"deployments": [{"deployment_id": "d1"}]});
+        let auto_model = |patch: Value| {
+            let mut m = model(json!({
+                "memoryBytes": 20_000_000_000u64,
+                "placement": {"mode": "Auto"},
+            }));
+            m["metadata"]["labels"] = json!({LABEL_OWNER: OWNER_PORTAL, LABEL_DEPLOYMENT_ID: "d1"});
+            m["metadata"]["ownerReferences"] = json!([{"controller": true, "uid": "cluster"}]);
+            for (k, v) in patch.as_object().unwrap() {
+                m["spec"][k] = v.clone();
+            }
+            m
+        };
 
-        // Multi-rank floating models are now valid for non-live workloads.
-        let multi = model(json!({
-            "ranks": 2,
-            "placement": {"nodes": [["a", "b"]]},
+        let ok = auto_model(json!({"variants": variants}));
+        assert_eq!(validate(&ok, &cluster(), &nodes(), &desired).err(), None);
+
+        // Manual placement with non-empty `spec.variants` is explicitly rejected so it never
+        // silently falls back to the top-level recipe.
+        let manual_with_variants = model(json!({
+            "memoryBytes": 20_000_000_000u64,
             "variants": variants,
         }));
         assert_eq!(
-            validate(&multi, &cluster(), &nodes(), &Value::Null).err(),
-            None
+            validate(&manual_with_variants, &cluster(), &nodes(), &Value::Null).err(),
+            Some("invalid_recipe")
         );
 
-        // Single-rank floating live models are valid.
+        // Multi-rank floating models are valid for Auto non-live workloads.
+        let multi = auto_model(json!({
+            "ranks": 2,
+            "variants": variants,
+        }));
+        assert_eq!(validate(&multi, &cluster(), &nodes(), &desired).err(), None);
+
+        // Single-rank floating live models are valid for Auto placement.
         let live_recipe = format!(
             "name = \"talk\"\n[weights]\nhf = \"org/llm@{}\"\n[weights.extra]\nasr = \"org/asr@{}\"\n[serve]\ntask = \"live\"\n",
             "a".repeat(40),
             "b".repeat(40)
         );
-        let live_m = model(json!({
+        let live_m = auto_model(json!({
             "workload": "live",
             "realtime": true,
             "image": "tessera:0.8.0",
-            "memoryBytes": 20_000_000_000u64,
             "recipe": {"toml": live_recipe},
             "variants": [{
                 "name": "talk/spark:live",
@@ -5227,18 +5323,16 @@ mod tests {
             }],
         }));
         assert_eq!(
-            validate(&live_m, &cluster(), &nodes(), &Value::Null).err(),
+            validate(&live_m, &cluster(), &nodes(), &desired).err(),
             None
         );
 
         // Multi-rank floating live models are still rejected (live runs on one node).
-        let live_multi = model(json!({
+        let live_multi = auto_model(json!({
             "workload": "live",
             "realtime": true,
             "ranks": 2,
-            "placement": {"nodes": [["a", "b"]]},
             "image": "tessera:0.8.0",
-            "memoryBytes": 20_000_000_000u64,
             "recipe": {"toml": live_recipe},
             "variants": [{
                 "name": "talk/spark:live",
@@ -5247,13 +5341,13 @@ mod tests {
             }],
         }));
         assert_eq!(
-            validate(&live_multi, &cluster(), &nodes(), &Value::Null).err(),
+            validate(&live_multi, &cluster(), &nodes(), &desired).err(),
             Some("invalid_recipe")
         );
 
         // Invalid variant identifiers (traversal, whitespace, control) are rejected.
         for bad_name in ["../escape", "bad name", "bad\nline", "trailing/"] {
-            let bad = model(json!({
+            let bad = auto_model(json!({
                 "variants": [{
                     "name": bad_name,
                     "recipe": {"toml": RECIPE},
@@ -5261,11 +5355,190 @@ mod tests {
                 }]
             }));
             assert_eq!(
-                validate(&bad, &cluster(), &nodes(), &Value::Null).err(),
+                validate(&bad, &cluster(), &nodes(), &desired).err(),
                 Some("invalid_recipe"),
                 "{bad_name:?} should fail"
             );
         }
+
+        // Malformed direct CRD variant matchers (non-boolean / conflicting aliases) fail per-model.
+        for bad_match in [
+            json!({"integrated": "yes"}),
+            json!({"sharesHostMemory": true, "integrated": false}),
+            json!("not-an-object"),
+        ] {
+            let bad = auto_model(json!({
+                "variants": [{
+                    "name": "v1",
+                    "recipe": {"toml": RECIPE},
+                    "memoryBytes": 20_000_000_000u64,
+                    "match": bad_match,
+                }]
+            }));
+            assert_eq!(
+                validate(&bad, &cluster(), &nodes(), &desired).err(),
+                Some("invalid_recipe")
+            );
+        }
+
+        // P2P-only models are rejected cleanly when peer-to-peer downloads are disabled.
+        let mag = format!("magnet:?xt=urn:btmh:1220{}", "1".repeat(64));
+        let mag2 = format!("magnet:?xt=urn:btmh:1220{}", "2".repeat(64));
+        let p2p_recipe = format!("name = \"p2p\"\n[weights]\nmagnet = \"{mag}\"\n");
+        let mut c_p2p_off = cluster();
+        c_p2p_off["spec"]["modelStore"] = json!({"p2p": {"enabled": false}});
+        let p2p_m = model(json!({"recipe": {"toml": p2p_recipe}}));
+        assert_eq!(
+            validate(&p2p_m, &c_p2p_off, &nodes(), &Value::Null).err(),
+            Some("p2p_disabled")
+        );
+        assert_eq!(
+            validate(&p2p_m, &cluster(), &nodes(), &Value::Null).err(),
+            None
+        );
+
+        // Variants with genuinely conflicting magnets for the same HF commit fail as catalog_conflict.
+        let rev = "a".repeat(40);
+        let conflict_m = auto_model(json!({
+            "variants": [
+                {"name": "v1", "recipe": {"toml": format!("name = \"m\"\n[weights]\nhf = \"org/x@{rev}\"\nmagnet = \"{mag}\"\n")}, "memoryBytes": 20_000_000_000u64},
+                {"name": "v2", "recipe": {"toml": format!("name = \"m\"\n[weights]\nhf = \"org/x@{rev}\"\nmagnet = \"{mag2}\"\n")}, "memoryBytes": 20_000_000_000u64},
+            ]
+        }));
+        assert_eq!(
+            validate(&conflict_m, &cluster(), &nodes(), &desired).err(),
+            Some("catalog_conflict")
+        );
+    }
+
+    #[test]
+    fn partial_multi_rank_never_mixes_old_and_new_variants_or_diverged_groups() {
+        let mut c = cluster();
+        c["spec"]["nodeClasses"] = json!([
+            {"name": "c", "gpu": {"resourceName": "nvidia.com/gpu"}},
+            {"name": "c2", "gpu": {"resourceName": "nvidia.com/gpu"}},
+        ]);
+        let rev_a = "a".repeat(40);
+        let rev_b = "b".repeat(40);
+        let recipe_v1 = format!("name = \"big\"\n[weights]\nhf = \"org/a@{rev_a}\"\n");
+        let recipe_v2 = format!("name = \"big\"\n[weights]\nhf = \"org/b@{rev_b}\"\n");
+
+        let mk_node = |n: &str, ip: &str, cls: &str| {
+            json!({
+                "metadata": {"name": n},
+                "status": {
+                    "nodeClass": cls,
+                    "address": ip,
+                    "inventory": {"deviceMemoryBytes": 128u64 << 30, "backend": "cuda", "sharesHostMemory": true},
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                    "catalog": {
+                        "observedAt": ts(NOW),
+                        "pins": [kindling_api::catalog_pin_hash("org--a", &rev_a, "huggingface", "org/a")]
+                    }
+                }
+            })
+        };
+        let ns = vec![mk_node("a", "10.0.0.1", "c"), mk_node("b", "10.0.0.2", "c")];
+
+        // 1. Partial startup grace period: rank 0 was created 5s ago with recipe_v1, rank 1 does
+        //    not exist yet. Now variant updates to recipe_v2 while catalog pins for recipe_v2 are
+        //    missing (rollout deferred): must NOT create rank 1 from recipe_v2!
+        let mut m = json!({
+            "metadata": {"name": "big", "namespace": "ns", "labels": {}},
+            "spec": {
+                "recipe": {"toml": recipe_v1},
+                "memoryBytes": 20_000_000_000u64,
+                "replicas": 1,
+                "ranks": 2,
+                "startSeq": 1,
+                "placement": {"mode": "Auto"},
+                "variants": [{
+                    "name": "cuda.2x/k4:bf16",
+                    "recipe": {"toml": recipe_v1},
+                    "memoryBytes": 20_000_000_000u64,
+                    "match": {"backend": "cuda"}
+                }]
+            },
+            "status": {
+                "replicas": [{
+                    "index": 0,
+                    "startSeq": 1,
+                    "state": "fetching",
+                    "peerPort": 29500,
+                    "variant": "cuda.2x/k4:bf16",
+                    "ranks": [
+                        {"rank": 0, "node": "a", "pod": "big-0-0", "instanceId": "id0"},
+                        {"rank": 1, "node": "b", "instanceId": "id1"}
+                    ]
+                }]
+            }
+        });
+        let r_old = run(&m, &c, &ns, NOW);
+        let old_hash = r_old.recipe_hash(Some(&m["status"]["replicas"][0]));
+        let mut rank0_old = mp::pod(&r_old.input(
+            &ns[0],
+            Some(&m["status"]["replicas"][0]),
+            &old_hash,
+            0,
+            0,
+            2,
+            0,
+            29500,
+            "10.0.0.1",
+        ));
+        rank0_old["metadata"]["creationTimestamp"] = json!(ts(NOW - 5));
+        rank0_old["status"] = json!({"phase": "Pending"});
+
+        // Update the variant recipe to v2, whose pin is NOT in the node catalog yet.
+        m["spec"]["variants"][0]["recipe"]["toml"] = json!(recipe_v2);
+        let mut r_new = run(&m, &c, &ns, NOW);
+        r_new.variant_pins.insert(
+            "cuda.2x/k4:bf16".into(),
+            catalog::variant_pins(&m, &c, Some(&json!({"variant": "cuda.2x/k4:bf16"}))),
+        );
+        let out = adv(&r_new, &[rank0_old.clone()], &HashMap::new());
+        assert!(
+            out.create.is_empty(),
+            "must not create rank 1 from new variant alongside old rank 0"
+        );
+        assert!(
+            out.delete.is_empty(),
+            "deferred rollout retains existing pod"
+        );
+        assert!(
+            out.replicas[0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("update held")
+        );
+
+        // Also when rollout is deferred by a closed maintenance window (even with catalog ready):
+        let mut c_closed = c.clone();
+        c_closed["spec"]["_maintenanceOpen"] = json!(false);
+        let r_closed = run(&m, &c_closed, &ns, NOW);
+        let out_closed = adv(&r_closed, &[rank0_old], &HashMap::new());
+        assert!(
+            out_closed.create.is_empty(),
+            "must not mix old and new variants while maintenance window is closed"
+        );
+
+        // 2. Diverged multi-rank group before pod creation: node b moved to class `c2`, so
+        //    `multi()` must refuse to create split pods across incompatible classes.
+        let ns_diverged = vec![
+            mk_node("a", "10.0.0.1", "c"),
+            mk_node("b", "10.0.0.2", "c2"),
+        ];
+        m["status"]["replicas"][0]["ranks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("pod");
+        let r_div = run(&m, &c, &ns_diverged, NOW);
+        let out_div = adv(&r_div, &[], &HashMap::new());
+        assert!(
+            out_div.create.is_empty(),
+            "must not create multi-rank pods across diverged node classes"
+        );
+        assert_eq!(out_div.replicas[0]["reason"], "no_fit");
     }
 
     #[test]

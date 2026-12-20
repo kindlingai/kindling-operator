@@ -119,8 +119,6 @@ pub struct VariantMatch {
     #[serde(
         default,
         rename = "sharesHostMemory",
-        alias = "shares_host_memory",
-        alias = "integrated",
         skip_serializing_if = "Option::is_none"
     )]
     pub shares_host_memory: Option<bool>,
@@ -495,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn variant_match_shares_host_memory_round_trips_and_accepts_aliases() {
+    fn variant_match_shares_host_memory_is_strictly_typed_without_alias_hazard() {
         let plain: VariantMatch = serde_json::from_str(r#"{"backend":"cuda"}"#).unwrap();
         assert_eq!(plain.shares_host_memory, None);
         assert!(
@@ -505,22 +503,31 @@ mod tests {
                 .is_none()
         );
 
-        for raw in [
-            r#"{"sharesHostMemory":true}"#,
-            r#"{"shares_host_memory":true}"#,
-            r#"{"integrated":true}"#,
-        ] {
-            let vm: VariantMatch = serde_json::from_str(raw).unwrap();
-            assert_eq!(vm.shares_host_memory, Some(true), "{raw}");
-            assert_eq!(serde_json::to_value(&vm).unwrap()["sharesHostMemory"], true);
-        }
+        let unified: VariantMatch = serde_json::from_str(r#"{"sharesHostMemory":true}"#).unwrap();
+        assert_eq!(unified.shares_host_memory, Some(true));
+        assert_eq!(
+            serde_json::to_value(&unified).unwrap()["sharesHostMemory"],
+            true
+        );
 
-        let discrete: VariantMatch = serde_json::from_str(r#"{"integrated":false}"#).unwrap();
+        let discrete: VariantMatch = serde_json::from_str(r#"{"sharesHostMemory":false}"#).unwrap();
         assert_eq!(discrete.shares_host_memory, Some(false));
         assert_eq!(
             serde_json::to_value(&discrete).unwrap()["sharesHostMemory"],
             false
         );
+
+        // Unknown/duplicate/non-boolean legacy alias fields on directly submitted CRDs must NOT
+        // fail serde deserialization (which would break reflector/reconcile for the whole cluster).
+        for raw in [
+            r#"{"sharesHostMemory":true,"shares_host_memory":true}"#,
+            r#"{"sharesHostMemory":true,"integrated":"yes"}"#,
+            r#"{"integrated":"yes","shares_host_memory":123}"#,
+        ] {
+            let vm: VariantMatch = serde_json::from_str(raw).unwrap();
+            let expected = raw.contains(r#""sharesHostMemory":true"#).then_some(true);
+            assert_eq!(vm.shares_host_memory, expected, "{raw}");
+        }
     }
 
     #[test]

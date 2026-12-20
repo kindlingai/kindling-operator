@@ -28,6 +28,75 @@ use std::{collections::HashSet, time::Duration};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+/// Whether a node's inventory represents unified host+device memory (`sharesHostMemory`, `host`,
+/// or Apple `metal`). Shared across placement, pod rendering, and portal node reporting.
+pub fn shares_host_memory(inventory: &Value) -> bool {
+    inventory["sharesHostMemory"].as_bool().unwrap_or(false)
+        || inventory["backend"]
+            .as_str()
+            .is_some_and(|b| b.eq_ignore_ascii_case("host") || b.eq_ignore_ascii_case("metal"))
+}
+
+/// Validates and normalizes one `KindlingModel`'s `spec` in place, filling `ModelSpec` defaults.
+///
+/// Malformed directly-submitted CRDs (e.g., non-boolean or conflicting `VariantMatch` alias
+/// fields, or invalid `ModelSpec` fields) record a per-model `specError` instead of aborting the
+/// cluster reconciliation pass.
+fn normalize_model_spec(m: &mut Value) {
+    if let Some(variants) = m
+        .pointer_mut("/spec/variants")
+        .and_then(Value::as_array_mut)
+    {
+        for (idx, v) in variants.iter_mut().enumerate() {
+            let Some(raw_match) = v.get_mut("match").filter(|val| !val.is_null()) else {
+                continue;
+            };
+            let Some(obj) = raw_match.as_object_mut() else {
+                m["specError"] = json!(format!("variants[{idx}].match must be an object"));
+                return;
+            };
+            let mut shares: Option<bool> = None;
+            for key in ["sharesHostMemory", "shares_host_memory", "integrated"] {
+                let Some(val) = obj.get(key).filter(|val| !val.is_null()) else {
+                    continue;
+                };
+                let Some(b) = val.as_bool() else {
+                    m["specError"] =
+                        json!(format!("variants[{idx}].match.{key} must be a boolean"));
+                    return;
+                };
+                if let Some(prev) = shares
+                    && prev != b
+                {
+                    m["specError"] = json!(format!(
+                        "variants[{idx}].match has conflicting sharesHostMemory/shares_host_memory/integrated values"
+                    ));
+                    return;
+                }
+                shares = Some(b);
+            }
+            obj.remove("shares_host_memory");
+            obj.remove("integrated");
+            if let Some(b) = shares {
+                obj.insert("sharesHostMemory".into(), json!(b));
+            }
+        }
+    }
+    match serde_json::from_value::<ModelSpec>(m["spec"].clone()) {
+        Ok(parsed) => match serde_json::to_value(parsed) {
+            Ok(val) => m["spec"] = val,
+            Err(e) => {
+                warn!(model = name(m), error = %e, "failed to serialize KindlingModel spec");
+                m["specError"] = json!(format!("invalid spec: {e}"));
+            }
+        },
+        Err(e) => {
+            warn!(model = name(m), error = %e, "ignoring malformed KindlingModel spec");
+            m["specError"] = json!(format!("invalid spec: {e}"));
+        }
+    }
+}
+
 async fn infrastructure(
     ctx: &Context,
     cluster: &Value,
@@ -237,9 +306,9 @@ async fn reconcile(
     models.retain(|m| m["metadata"]["deletionTimestamp"].is_null());
     let desired = portal.desired();
     for m in &mut models {
-        m["spec"] = serde_json::to_value(serde_json::from_value::<ModelSpec>(m["spec"].take())?)?;
+        normalize_model_spec(m);
     }
-    let root = catalog::sync(
+    let synced = catalog::sync(
         ctx,
         cluster,
         &nodes,
@@ -252,7 +321,16 @@ async fn reconcile(
         portal.purge_allowed() && surface.is_some(),
     )
     .await?;
-    infrastructure(ctx, cluster, &mut nodes, &kube_nodes, &pods, desired, &root).await?;
+    infrastructure(
+        ctx,
+        cluster,
+        &mut nodes,
+        &kube_nodes,
+        &pods,
+        desired,
+        &synced.root,
+    )
+    .await?;
     gateway::reconcile(ctx, cluster, desired, surface.as_deref()).await?;
     encoder::reconcile(ctx, cluster, &mut nodes, &models, &pods, portal).await?;
     lend::reconcile(ctx, cluster, &mut nodes, &pods, desired, tunnels).await?;
@@ -282,7 +360,7 @@ async fn reconcile(
         &slots,
         chrono::Utc::now().timestamp(),
     );
-    models::reconcile(ctx, cluster, &nodes, &mut models, desired).await?;
+    models::reconcile(ctx, cluster, &nodes, &mut models, desired, &synced.sources).await?;
     nodes::save(ctx, &nodes).await?;
     let count = nodes.iter().filter(|n| ready(n)).count();
     let store = nodes
@@ -449,5 +527,84 @@ mod tests {
         }
         assert_eq!(models[4]["haEligible"], json!(true));
         assert!(models[5].get("haEligible").is_none());
+    }
+
+    #[test]
+    fn normalize_model_spec_isolates_malformed_match_and_spec_errors_per_model() {
+        let mut models = vec![
+            // Healthy model must still normalize cleanly alongside malformed siblings.
+            json!({
+                "metadata": {"name": "healthy"},
+                "spec": {
+                    "recipe": {"toml": "name = \"ok\"\n"},
+                    "placement": {"mode": "Auto"},
+                    "variants": [{
+                        "name": "cuda/ok:k4",
+                        "recipe": {"toml": "name = \"ok\"\n"},
+                        "memoryBytes": 1000,
+                        "match": {"backend": "cuda", "sharesHostMemory": true, "shares_host_memory": true}
+                    }]
+                }
+            }),
+            // Direct CRD with non-boolean legacy alias fails per-model instead of aborting.
+            json!({
+                "metadata": {"name": "bad-alias-type"},
+                "spec": {
+                    "recipe": {"toml": "name = \"bad\"\n"},
+                    "placement": {"mode": "Auto"},
+                    "variants": [{
+                        "name": "v1",
+                        "recipe": {"toml": "name = \"bad\"\n"},
+                        "memoryBytes": 1000,
+                        "match": {"integrated": "yes"}
+                    }]
+                }
+            }),
+            // Direct CRD with conflicting alias values fails per-model.
+            json!({
+                "metadata": {"name": "bad-alias-conflict"},
+                "spec": {
+                    "recipe": {"toml": "name = \"bad\"\n"},
+                    "placement": {"mode": "Auto"},
+                    "variants": [{
+                        "name": "v1",
+                        "recipe": {"toml": "name = \"bad\"\n"},
+                        "memoryBytes": 1000,
+                        "match": {"sharesHostMemory": true, "integrated": false}
+                    }]
+                }
+            }),
+            // Direct CRD with invalid ModelSpec field type fails per-model without aborting.
+            json!({
+                "metadata": {"name": "bad-spec"},
+                "spec": {"recipe": {"toml": "name = \"bad\"\n"}, "replicas": "not-a-number"}
+            }),
+        ];
+
+        for m in &mut models {
+            normalize_model_spec(m);
+        }
+
+        assert!(models[0].get("specError").is_none());
+        assert_eq!(models[0]["spec"]["replicas"], 1);
+        assert_eq!(
+            models[0]["spec"]["variants"][0]["match"],
+            json!({"backend": "cuda", "sharesHostMemory": true})
+        );
+        assert!(
+            models[1]["specError"]
+                .as_str()
+                .is_some_and(|e| e.contains("integrated"))
+        );
+        assert!(
+            models[2]["specError"]
+                .as_str()
+                .is_some_and(|e| e.contains("conflicting"))
+        );
+        assert!(
+            models[3]["specError"]
+                .as_str()
+                .is_some_and(|e| e.contains("invalid spec"))
+        );
     }
 }

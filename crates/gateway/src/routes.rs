@@ -178,7 +178,28 @@ impl KubeRouteTable {
                 sticky: r.sticky,
             });
         }
-        out
+        // `GET /v1/models` and `GET /v1/models/{id}` take the first upstream per model name, while
+        // request routing checks each upstream's own card. Preferring speech-/diarize-capable
+        // replicas first within each model advertises full model capabilities without misrouting
+        // requests to less-capable replicas.
+        let mut first_pos: HashMap<String, usize> = HashMap::new();
+        for (idx, ep) in out.iter().enumerate() {
+            first_pos.entry(ep.model_name.clone()).or_insert(idx);
+        }
+        let mut order: Vec<usize> = (0..out.len()).collect();
+        order.sort_by_key(|&idx| {
+            let ep = &out[idx];
+            (
+                first_pos[&ep.model_name],
+                !card_has_extra_capability(ep.model_card.as_ref()),
+                idx,
+            )
+        });
+        let mut slots: Vec<Option<Upstream>> = out.into_iter().map(Some).collect();
+        order
+            .into_iter()
+            .filter_map(|idx| slots[idx].take())
+            .collect()
     }
 
     fn keys(&self) -> Vec<DecodedApiKey> {
@@ -267,6 +288,14 @@ fn routable(m: &KindlingModel) -> Option<&ModelStatus> {
     (portal && internal_key && !blocked).then_some(status)
 }
 
+fn card_has_extra_capability(card: Option<&serde_json::Value>) -> bool {
+    let Some(card) = card else {
+        return false;
+    };
+    card.get("speech").and_then(serde_json::Value::as_bool) == Some(true)
+        || card.get("diarize").and_then(serde_json::Value::as_bool) == Some(true)
+}
+
 /// The card of a streaming model, from its recipe (or the chosen variant's recipe when floating):
 /// transcription may add a diarizer, live voice is a conversation and speaks when it has a speech
 /// model. File-only models have none.
@@ -285,12 +314,31 @@ fn realtime_card(m: &KindlingModel, variant: Option<&str>) -> Option<serde_json:
         .map(|v| (v.recipe.toml.as_str(), v.profile.as_deref()))
         .unwrap_or((m.spec.recipe.toml.as_str(), m.spec.profile.as_deref()));
     let recipe = toml_str.parse::<toml::Table>().ok()?;
-    let profile = explicit_profile
-        .filter(|p| !p.is_empty())
-        .or_else(|| recipe.get("default_profile")?.as_str());
-    let resolved = resolve_weights(&recipe, profile);
-    let has_companion =
-        |k: &str| resolved.extra.contains_key(k) || resolved.extra_magnets.contains_key(k);
+    let selected_profile = explicit_profile.filter(|p| !p.is_empty()).or_else(|| {
+        recipe
+            .get("default_profile")
+            .and_then(|v| v.as_str())
+            .filter(|p| !p.is_empty())
+    });
+    // Without an explicit or default profile, tesserax picks one of `[profile.*]` by hardware;
+    // check those profiles so companions supplied by hardware profiles are not lost.
+    let picks: Vec<Option<&str>> = if let Some(p) = selected_profile {
+        vec![Some(p)]
+    } else if let Some(table) = recipe
+        .get("profile")
+        .and_then(|p| p.as_table())
+        .filter(|t| !t.is_empty())
+    {
+        table.keys().map(|k| Some(k.as_str())).collect()
+    } else {
+        vec![None]
+    };
+    let has_companion = |k: &str| {
+        picks.iter().any(|&p| {
+            let resolved = resolve_weights(&recipe, p);
+            resolved.extra.contains_key(k) || resolved.extra_magnets.contains_key(k)
+        })
+    };
     let mut card = serde_json::json!({"object": "model", "owned_by": "kindling", "realtime": true});
     if workload == kindling_api::Workload::LIVE {
         card["conversation"] = true.into();
@@ -1045,5 +1093,141 @@ mod tests {
         assert_eq!(cards["live-text-0"]["speech"], false);
         assert_eq!(cards["live-voice-1"]["conversation"], true);
         assert_eq!(cards["live-voice-1"]["speech"], true);
+    }
+
+    #[tokio::test]
+    async fn gateway_discovery_prefers_capable_replica_and_checks_hardware_profiles() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::{Method, Request, StatusCode};
+        use kindling_core::{idle::IdleTracker, metrics::MetricsStore};
+        use kindling_proxy::{ProxyContext, handle_request};
+
+        let (addr_text, hits_text, pod_text) = mock_pod("text-replica").await;
+        let (addr_voice, hits_voice, pod_voice) = mock_pod("voice-replica").await;
+
+        let text_only = format!(
+            "{RECIPE}[weights.extra]\nasr = \"demo/asr@0123456789abcdef0123456789abcdef01234567\"\n[serve]\ntask = \"live\"\n"
+        );
+        // Hardware-selected profiles supply `tts` without a `default_profile` or `spec.profile`.
+        let profile_speech = format!(
+            "{RECIPE}[weights.extra]\nasr = \"demo/asr@0123456789abcdef0123456789abcdef01234567\"\n\
+             [serve]\ntask = \"live\"\n\
+             [profile.cuda.weights.extra]\ntts = \"demo/tts@0123456789abcdef0123456789abcdef01234567\"\n\
+             [profile.rocm.weights.extra]\ntts = \"demo/tts@0123456789abcdef0123456789abcdef01234567\"\n"
+        );
+
+        let m = model(
+            "talk-mixed",
+            json!({
+                "spec": {
+                    "workload": "live",
+                    "realtime": true,
+                    "servedModelName": "talk-mixed",
+                    "recipe": {"toml": text_only},
+                    "variants": [
+                        {"name": "talk/text:v2", "recipe": {"toml": text_only}, "memoryBytes": 1000},
+                        {"name": "talk/voice:v2", "recipe": {"toml": profile_speech}, "memoryBytes": 2000}
+                    ]
+                },
+                "status": {
+                    "replicas": [
+                        {
+                            "index": 0, "state": "running", "endpoint": addr_text.to_string(),
+                            "variant": "talk/text:v2",
+                            "ranks": [{"rank": 0, "instanceId": "mixed-text-0"}]
+                        },
+                        {
+                            "index": 1, "state": "running", "endpoint": addr_voice.to_string(),
+                            "variant": "talk/voice:v2",
+                            "ranks": [{"rank": 0, "instanceId": "mixed-voice-1"}]
+                        }
+                    ]
+                }
+            }),
+        );
+
+        // Also check a transcribe model whose `diarizer` lives only in hardware profiles.
+        let asr_profile_diarize = format!(
+            "{RECIPE}[profile.cuda.weights.extra]\ndiarizer = \"demo/diar@0123456789abcdef0123456789abcdef01234567\"\n"
+        );
+        let asr_m = model(
+            "asr-profile",
+            json!({
+                "spec": {
+                    "workload": "transcribe",
+                    "realtime": true,
+                    "servedModelName": "asr-profile",
+                    "recipe": {"toml": asr_profile_diarize},
+                },
+                "status": {
+                    "replicas": [{
+                        "index": 0, "state": "running", "endpoint": addr_voice.to_string(),
+                        "ranks": [{"rank": 0, "instanceId": "asr-0"}]
+                    }]
+                }
+            }),
+        );
+
+        let t = Arc::new(table(vec![m, asr_m]));
+        t.settings.send_modify(|s| s.bind = "127.0.0.1".into());
+        let ctx = ProxyContext::with_route_table(
+            Arc::clone(&t) as Arc<dyn RouteTable>,
+            None,
+            MetricsStore::new(),
+            IdleTracker::new(),
+        );
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+
+        let get_json = |uri: &str| {
+            let ctx = ctx.clone();
+            let uri = uri.to_owned();
+            async move {
+                let req = Request::builder()
+                    .method(Method::GET)
+                    .uri(&uri)
+                    .body(Full::new(Bytes::new()).map_err(|e| match e {}).boxed())
+                    .unwrap();
+                let resp = handle_request(ctx, peer, req).await;
+                let code = resp.status();
+                let body: Value =
+                    serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                        .unwrap_or_default();
+                (code, body)
+            }
+        };
+
+        // GET /v1/models and GET /v1/models/talk-mixed both advertise speech: true (from the
+        // capable hardware-profile replica), and asr-profile advertises diarize: true.
+        let (code, list) = get_json("/v1/models").await;
+        assert_eq!(code, StatusCode::OK);
+        let talk_card = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "talk-mixed")
+            .unwrap();
+        assert_eq!(talk_card["speech"], true);
+        let asr_card = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "asr-profile")
+            .unwrap();
+        assert_eq!(asr_card["diarize"], true);
+
+        let (code, single_card) = get_json("/v1/models/talk-mixed").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(single_card["speech"], true);
+
+        // GET /v1/audio/voices routes ONLY to the speech-capable replica, never the text-only one!
+        let (code, voices) = get_json("/v1/audio/voices?model=talk-mixed").await;
+        assert_eq!(code, StatusCode::OK, "{voices}");
+        assert_eq!(voices["model"], "voice-replica");
+        assert_eq!(hits_voice.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_text.load(Ordering::SeqCst), 0);
+
+        pod_text.abort();
+        pod_voice.abort();
     }
 }

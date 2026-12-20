@@ -67,8 +67,7 @@ impl Node {
         let cls = class(spec, node);
         let backend = inv["backend"].as_str().unwrap_or_default().to_lowercase();
         let is_host = backend == "host";
-        let shares =
-            inv["sharesHostMemory"].as_bool().unwrap_or(false) || is_host || backend == "metal";
+        let shares = crate::shares_host_memory(inv);
         let host = inv["hostMemoryBytes"].as_u64().filter(|h| *h > 0);
         let total = inv["deviceMemoryBytes"]
             .as_u64()
@@ -269,6 +268,8 @@ struct Variant {
     host_budget: u64,
     matcher: Value,
     min_tesserax: MinTesserax,
+    /// True when the variant's recipe requires any P2P-only weight (magnet without HF fallback).
+    requires_p2p: bool,
 }
 
 /// What one model asks of a node, per rank.
@@ -277,6 +278,7 @@ struct Req {
     ns: String,
     ranks: usize,
     rdma: bool,
+    p2p_enabled: bool,
     /// Exact `KindlingNode` class; `None` accepts every class.
     node_class: Option<String>,
     engine: Option<semver::Version>,
@@ -361,20 +363,29 @@ fn hardware_mismatch(
             return Some(format!("arch mismatch (need {want})"));
         }
     }
-    let shares_val = ["sharesHostMemory", "shares_host_memory", "integrated"]
-        .into_iter()
-        .find_map(|k| m.get(k).filter(|v| !v.is_null()));
-    if let Some(v) = shares_val {
-        let Some(want_shares) = v.as_bool() else {
+    let mut want_shares: Option<bool> = None;
+    for k in ["sharesHostMemory", "shares_host_memory", "integrated"] {
+        let Some(v) = m.get(k).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Some(b) = v.as_bool() else {
             return Some("invalid sharesHostMemory matcher".into());
         };
-        if n.shares_host != want_shares {
-            return Some(if want_shares {
-                "requires unified memory".into()
-            } else {
-                "requires discrete memory".into()
-            });
+        if let Some(prev) = want_shares
+            && prev != b
+        {
+            return Some("conflicting sharesHostMemory matcher".into());
         }
+        want_shares = Some(b);
+    }
+    if let Some(want_shares) = want_shares
+        && n.shares_host != want_shares
+    {
+        return Some(if want_shares {
+            "requires unified memory".into()
+        } else {
+            "requires discrete memory".into()
+        });
     }
     let Some(total) = n.total else {
         return Some("memory unknown".into());
@@ -422,12 +433,24 @@ pub fn variant_matches_node(
 
 /// Whether `replica`'s recorded variant is still valid for `model` on `node`.
 pub fn replica_variant_ok(cluster: &Value, model: &Value, node: &Value, replica: &Value) -> bool {
-    let spec = &cluster["spec"];
-    let Some(req) = Req::new(spec, model) else {
+    let Some(req) = Req::new(cluster, model) else {
         return true;
     };
-    let info = Node::new(spec, node, &[]);
+    let info = Node::new(&cluster["spec"], node, &[]);
     req.variant_ok(replica, &info)
+}
+
+/// Whether `replica`'s entire rank group (`nodes`, in rank order) is valid together for `model`:
+/// every rank matches the same selected variant, satisfies `nodeClass`, and (when `ranks > 1`)
+/// belongs to the same `(class, rdma_net)` homogeneity group as `choose`.
+pub fn replica_group_ok(cluster: &Value, model: &Value, nodes: &[&Value], replica: &Value) -> bool {
+    let Some(req) = Req::new(cluster, model) else {
+        return true;
+    };
+    let spec = &cluster["spec"];
+    let infos: Vec<Node> = nodes.iter().map(|n| Node::new(spec, n, &[])).collect();
+    let refs: Vec<&Node> = infos.iter().collect();
+    req.rank_group_ok(replica, &refs)
 }
 
 fn normalized_knobs(v: &Value) -> BTreeMap<&str, &Value> {
@@ -456,15 +479,19 @@ fn variant_matches_top_level(model: &Value, v: &Value) -> bool {
 }
 
 impl Req {
-    fn new(spec: &Value, model: &Value) -> Option<Self> {
+    fn new(cluster: &Value, model: &Value) -> Option<Self> {
+        let spec = &cluster["spec"];
         let ann = |k: &str| model["metadata"]["annotations"][k].as_str();
         let image = Some(model["spec"]["image"].as_str().unwrap_or_default())
             .filter(|i| !i.is_empty())
             .or(spec["engine"]["image"].as_str())
             .unwrap_or_default();
+        let model_name = name(model);
         let raw_variants = array(&model["spec"]["variants"]);
         let variants = if raw_variants.is_empty() {
             let budget = model["spec"]["memoryBytes"].as_u64().filter(|b| *b > 0)?;
+            let toml = model["spec"]["recipe"]["toml"].as_str().unwrap_or_default();
+            let profile = model["spec"]["profile"].as_str().filter(|p| !p.is_empty());
             vec![Variant {
                 name: None,
                 budget,
@@ -476,12 +503,15 @@ impl Req {
                     .and_then(|m| serde_json::from_str(m).ok())
                     .unwrap_or(Value::Null),
                 min_tesserax: parse_min_tesserax(ann(MIN_TESSERAX)),
+                requires_p2p: crate::catalog::recipe_requires_p2p(toml, profile, model_name),
             }]
         } else {
             let mut list = Vec::with_capacity(raw_variants.len());
             for v in raw_variants {
                 let vname = v["name"].as_str().filter(|s| !s.is_empty())?;
                 let budget = v["memoryBytes"].as_u64().filter(|b| *b > 0)?;
+                let toml = v["recipe"]["toml"].as_str().unwrap_or_default();
+                let profile = v["profile"].as_str().filter(|p| !p.is_empty());
                 list.push(Variant {
                     name: Some(vname.to_string()),
                     budget,
@@ -491,18 +521,20 @@ impl Req {
                     .unwrap_or(0),
                     matcher: v["match"].clone(),
                     min_tesserax: parse_min_tesserax(v["minTesserax"].as_str()),
+                    requires_p2p: crate::catalog::recipe_requires_p2p(toml, profile, model_name),
                 });
             }
             list
         };
         Some(Self {
-            model: name(model).to_string(),
+            model: model_name.to_string(),
             ns: model["metadata"]["namespace"]
                 .as_str()
                 .unwrap_or_default()
                 .to_string(),
             ranks: model["spec"]["ranks"].as_u64().unwrap_or(1).max(1) as usize,
             rdma: ann(REQUIRES_RDMA) == Some("true"),
+            p2p_enabled: crate::catalog::p2p_enabled(cluster),
             node_class: model["spec"]["placement"]["nodeClass"]
                 .as_str()
                 .filter(|c| !c.is_empty())
@@ -529,7 +561,33 @@ impl Req {
         self.node_class.as_deref().is_none_or(|c| c == class)
     }
 
+    /// Homogeneity grouping key matching `choose`: all ranks of a multi-rank replica must share
+    /// the same `(class, rdma_net)` group (with `rdma_net` required when `self.rdma` is set).
+    fn group_key<'a>(&self, n: &'a Node) -> Option<(&'a str, &'a str)> {
+        if self.rdma {
+            let net = n.rdma_net.as_deref()?;
+            Some((&n.class, net))
+        } else {
+            Some((&n.class, ""))
+        }
+    }
+
+    fn group_homogeneous(&self, rank_nodes: &[&Node]) -> bool {
+        if self.ranks <= 1 {
+            return true;
+        }
+        let Some(first) = rank_nodes.first().and_then(|n| self.group_key(n)) else {
+            return false;
+        };
+        rank_nodes[1..]
+            .iter()
+            .all(|n| self.group_key(n) == Some(first))
+    }
+
     fn variant_hardware_mismatch(&self, v: &Variant, n: &Node) -> Option<String> {
+        if !self.p2p_enabled && v.requires_p2p {
+            return Some(crate::catalog::P2P_DISABLED_MSG.into());
+        }
         hardware_mismatch(
             &v.matcher,
             &v.min_tesserax,
@@ -545,7 +603,8 @@ impl Req {
         if !self.has_variants() {
             return recorded.is_none()
                 && self.variants.first().is_some_and(|v| {
-                    min_tesserax_mismatch(&v.min_tesserax, self.engine.as_ref()).is_none()
+                    (self.p2p_enabled || !v.requires_p2p)
+                        && min_tesserax_mismatch(&v.min_tesserax, self.engine.as_ref()).is_none()
                 });
         }
         let Some(vname) = recorded else {
@@ -555,6 +614,22 @@ impl Req {
             .iter()
             .find(|v| v.name.as_deref() == Some(vname))
             .is_some_and(|v| self.variant_hardware_mismatch(v, n).is_none())
+    }
+
+    /// Validates an entire rank group together: every rank satisfies `nodeClass` and the same
+    /// selected variant, and multi-rank assignments stay on one homogeneous `(class, rdma_net)`
+    /// group.
+    fn rank_group_ok(&self, holder: &Value, rank_nodes: &[&Node]) -> bool {
+        if rank_nodes.len() != self.ranks {
+            return false;
+        }
+        if !rank_nodes
+            .iter()
+            .all(|n| self.class_ok(&n.class) && self.variant_ok(holder, n))
+        {
+            return false;
+        }
+        self.group_homogeneous(rank_nodes)
     }
 }
 
@@ -661,7 +736,7 @@ pub fn place(
         if model["spec"]["placement"]["mode"].as_str() != Some("Auto") {
             continue;
         }
-        let Some(req) = Req::new(spec, model) else {
+        let Some(req) = Req::new(cluster, model) else {
             continue;
         };
         let ha = crate::maintenance::ha_eligible(cluster, model);
@@ -1315,20 +1390,29 @@ fn sync_replicas(
             && ranks
                 .iter()
                 .any(|r| r["node"].as_str().is_none_or(hard_lost));
+        let rank_nodes: Option<Vec<&Node>> = ranks
+            .iter()
+            .map(|r| {
+                r["node"]
+                    .as_str()
+                    .and_then(|n| idx.get(n))
+                    .map(|&i| &infos[i])
+            })
+            .collect();
         // A pinned replica whose model just gained `variants` adopts the first matching variant in
-        // place only when every rank matches it and its recipe, profile and knobs equal top-level.
+        // place only when every rank matches it, shares one homogeneous `(class, rdma_net)` group,
+        // and its recipe, profile and knobs equal top-level.
         if has_variants
             && !ranks.is_empty()
             && !rank_count_changed
             && !crashed
             && !any_hard_lost
             && e["variant"].as_str().is_none_or(str::is_empty)
+            && let Some(ref rnodes) = rank_nodes
+            && req.group_homogeneous(rnodes)
             && let Some((vi, v)) = req.variants.iter().enumerate().find(|(_, v)| {
-                ranks.iter().all(|r| {
-                    r["node"]
-                        .as_str()
-                        .and_then(|n| idx.get(n))
-                        .is_some_and(|&i| req.variant_hardware_mismatch(v, &infos[i]).is_none())
+                rnodes.iter().all(|n| {
+                    req.class_ok(&n.class) && req.variant_hardware_mismatch(v, n).is_none()
                 })
             })
             && variant_matches_top_level(model, &array(&model["spec"]["variants"])[vi])
@@ -1354,12 +1438,14 @@ fn sync_replicas(
             )
             .unwrap_or(0)
         };
+        let group_ok = rank_nodes
+            .as_deref()
+            .is_some_and(|rnodes| req.rank_group_ok(&e, rnodes));
         let any_soft_move = !ranks.is_empty()
-            && ranks.iter().any(|r| {
-                r["node"]
-                    .as_str()
-                    .is_some_and(|n| soft_move(n) || !variant_ok(&e, n))
-            });
+            && (ranks
+                .iter()
+                .any(|r| r["node"].as_str().is_some_and(soft_move))
+                || !group_ok);
         let any_host_grew = !ranks.is_empty()
             && ranks.iter().enumerate().any(|(rk, r)| {
                 r["node"]
@@ -5850,5 +5936,145 @@ mod tests {
             ms_reb[1]["status"]["replicas"][0]["reason"] == "rebalancing"
                 || ms_reb[1]["status"]["replicas"][0]["variant"] == "cuda.a100.2x/k4:fp8"
         );
+    }
+
+    #[test]
+    fn multi_rank_adoption_and_revalidation_enforce_group_homogeneity() {
+        let with_rdma = |mut n: Value, cls: &str, ip: &str| {
+            n["status"]["nodeClass"] = json!(cls);
+            n["status"]["net"] = json!({"interfaces": [{"name": "ib0", "addrs": [format!("{ip}/24")], "rdma": ["mlx5_0"]}]});
+            n
+        };
+        let mut c = cluster();
+        c["spec"]["nodeClasses"] = json!([
+            {"name": "c1", "gpu": {"access": "Runtime"}, "headroomBytes": 0},
+            {"name": "c2", "gpu": {"access": "Runtime"}, "headroomBytes": 0},
+        ]);
+
+        let n1 = with_rdma(node("n1", 100, "10.0.0.1"), "c1", "10.1.0.1");
+        let n2_diff_cls = with_rdma(node("n2", 100, "10.0.0.2"), "c2", "10.1.0.2");
+        let n3_c1 = with_rdma(node("n3", 100, "10.0.0.3"), "c1", "10.1.0.3");
+        let n4_c1_other_rdma = with_rdma(node("n4", 100, "10.0.0.4"), "c1", "10.2.0.4");
+
+        let recipe = "name = \"big\"\n[weights]\nhf = \"org/big@0123456789abcdef0123456789abcdef01234567\"\n";
+        let mut m = model("big", 40, 1);
+        m["spec"]["ranks"] = json!(2);
+        m["spec"]["recipe"] = json!({"toml": recipe});
+        m["metadata"]["annotations"] = json!({REQUIRES_RDMA: "true"});
+        m["spec"]["variants"] = json!([
+            {
+                "name": "cuda.gb10.2x/k4:bf16",
+                "recipe": {"toml": recipe},
+                "memoryBytes": 40 * GIB,
+                "match": {"backend": "cuda"}
+            }
+        ]);
+
+        // 1. Adoption: a pinned 2-rank replica spanning two different classes (c1 + c2) must NOT
+        //    adopt the variant in place; it must be re-placed onto homogeneous (c1, 10.1.0.0/24).
+        let mut adopt_m = m.clone();
+        adopt_m["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running",
+            "ranks": [
+                {"rank": 0, "node": "n1", "instanceId": "r0"},
+                {"rank": 1, "node": "n2", "instanceId": "r1"},
+            ]
+        }]});
+        let mut ns = vec![n1.clone(), n2_diff_cls.clone(), n3_c1.clone()];
+        let mut ms = vec![adopt_m];
+        place(&c, &mut ns, &mut ms, &[], &[], NOW);
+        assert_eq!(node_of(&ms[0], 0, 0).as_deref(), Some("n1"));
+        assert_eq!(node_of(&ms[0], 0, 1).as_deref(), Some("n3"));
+        assert_eq!(
+            ms[0]["status"]["replicas"][0]["variant"],
+            "cuda.gb10.2x/k4:bf16"
+        );
+
+        // 2. Revalidation: an existing 2-rank replica whose rank 1 drifted to a different RDMA
+        //    network (`10.2.0.0/24`) must be re-placed onto a homogeneous RDMA group.
+        let mut diverged = m.clone();
+        diverged["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running",
+            "variant": "cuda.gb10.2x/k4:bf16",
+            "ranks": [
+                {"rank": 0, "node": "n1", "instanceId": "r0"},
+                {"rank": 1, "node": "n4", "instanceId": "r1"},
+            ]
+        }]});
+        assert!(!replica_group_ok(
+            &c,
+            &diverged,
+            &[&n1, &n4_c1_other_rdma],
+            &diverged["status"]["replicas"][0]
+        ));
+        assert!(replica_group_ok(
+            &c,
+            &diverged,
+            &[&n1, &n3_c1],
+            &diverged["status"]["replicas"][0]
+        ));
+        let mut ns2 = vec![n1, n4_c1_other_rdma, n3_c1];
+        let mut ms2 = vec![diverged];
+        place(&c, &mut ns2, &mut ms2, &[], &[], NOW);
+        assert_eq!(node_of(&ms2[0], 0, 0).as_deref(), Some("n1"));
+        assert_eq!(node_of(&ms2[0], 0, 1).as_deref(), Some("n3"));
+    }
+
+    #[test]
+    fn p2p_disabled_cluster_never_schedules_or_retains_p2p_only_variants() {
+        let mag = format!("magnet:?xt=urn:btmh:1220{}", "1".repeat(64));
+        let p2p_only = format!("name = \"m\"\n[weights]\nmagnet = \"{mag}\"\n");
+        let dual = format!(
+            "name = \"m\"\n[weights]\nhf = \"org/m@{}\"\nmagnet = \"{mag}\"\n",
+            "a".repeat(40)
+        );
+        let mut c_off = cluster();
+        c_off["spec"]["modelStore"] = json!({"p2p": {"enabled": false}});
+
+        let mut m = model("m", 40, 1);
+        m["spec"]["variants"] = json!([
+            {
+                "name": "cuda/p2p-only:k4",
+                "recipe": {"toml": p2p_only},
+                "memoryBytes": 40 * GIB,
+                "match": {"backend": "cuda"}
+            },
+            {
+                "name": "cuda/dual:k4",
+                "recipe": {"toml": dual},
+                "memoryBytes": 40 * GIB,
+                "match": {"backend": "cuda"}
+            }
+        ]);
+
+        // Skips P2P-only first variant and schedules the dual-source variant on P2P-disabled cluster.
+        let mut ns = vec![node("n1", 100, "10.0.0.1")];
+        let mut ms = vec![m.clone()];
+        place(&c_off, &mut ns, &mut ms, &[], &[], NOW);
+        assert_eq!(node_of(&ms[0], 0, 0).as_deref(), Some("n1"));
+        assert_eq!(ms[0]["status"]["replicas"][0]["variant"], "cuda/dual:k4");
+
+        // An existing replica pinned to a P2P-only variant gets moved off it when P2P is disabled.
+        let mut existing = m;
+        existing["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running",
+            "variant": "cuda/p2p-only:k4",
+            "ranks": [{"rank": 0, "node": "n1", "instanceId": "r0"}]
+        }]});
+        let mut ns2 = vec![node("n1", 100, "10.0.0.1")];
+        let mut ms2 = vec![existing];
+        place(&c_off, &mut ns2, &mut ms2, &[], &[], NOW);
+        assert_eq!(ms2[0]["status"]["replicas"][0]["variant"], "cuda/dual:k4");
+
+        // Metal node with sharesHostMemory: false still satisfies sharesHostMemory: true matcher.
+        let mut mac = node("mac-1", 100, "10.0.0.2");
+        mac["status"]["inventory"]["backend"] = json!("metal");
+        mac["status"]["inventory"]["sharesHostMemory"] = json!(false);
+        assert!(variant_matches_node(
+            &cluster(),
+            &mac,
+            &json!({"backend": "metal", "sharesHostMemory": true}),
+            None,
+        ));
     }
 }

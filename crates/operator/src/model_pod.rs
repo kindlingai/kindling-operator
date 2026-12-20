@@ -50,8 +50,9 @@ pub fn recipe_name(model: &str) -> String {
 /// ConfigMap data key for one variant's recipe TOML.
 ///
 /// Legacy variant names (`[A-Za-z0-9._-]+`) keep `variant-<name>.toml` so existing pods and hashes
-/// do not change. Canonical v2 identifiers containing `/` or `:` are sanitized to valid Kubernetes
-/// ConfigMap key characters with a deterministic SHA-256 suffix so distinct names never collide.
+/// do not change. Canonical v2 identifiers containing `/` or `:` use the disjoint `v2-` prefix
+/// (`v2-<sanitized>-<sha256_16>.toml`) so they can never collide with `recipe.toml` or any legacy
+/// `variant-<name>.toml` key.
 pub fn recipe_key(variant: &str) -> String {
     if variant
         .bytes()
@@ -71,7 +72,7 @@ pub fn recipe_key(variant: &str) -> String {
         .take(64)
         .collect();
     let digest = hex::encode(Sha256::digest(variant.as_bytes()));
-    format!("variant-{sanitized}-{}.toml", &digest[..16])
+    format!("v2-{sanitized}-{}.toml", &digest[..16])
 }
 
 /// Cgroup memory cushion above `TESSERA_MEMORY` for unified-memory pods: at least `CGROUP_EXTRA_BYTES`
@@ -417,15 +418,7 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
         mounts.push(json!({"name": "dev", "mountPath": "/dev"}));
     }
     let mut requests = Map::new();
-    let shares_host = i
-        .node
-        .pointer("/status/inventory/sharesHostMemory")
-        .and_then(Value::as_bool)
-        == Some(true)
-        || i.node
-            .pointer("/status/inventory/backend")
-            .and_then(Value::as_str)
-            .is_some_and(|b| b.eq_ignore_ascii_case("host"));
+    let shares_host = crate::shares_host_memory(&i.node["status"]["inventory"]);
     let mut explicit_host_mem = None;
     if let (Some(m), true) = (memory, shares_host) {
         requests.insert("memory".into(), json!(m.to_string()));
@@ -1220,8 +1213,27 @@ mod tests {
 
         // Legacy names keep the exact `variant-<name>.toml` format.
         assert_eq!(k_alt, format!("variant-{v_alt}.toml"));
-        // Canonical names with `/` or `:` become valid K8s ConfigMap keys and never collide.
-        for k in [&k_slash, &k_colon] {
+        // Canonical names with `/` or `:` use the disjoint `v2-` prefix and never collide with
+        // legacy `variant-<name>.toml` keys, even if a legacy name mimics the sanitized+hash text.
+        assert!(k_slash.starts_with("v2-"));
+        assert!(k_colon.starts_with("v2-"));
+        let canonical = "a/b";
+        let k_canonical = recipe_key(canonical);
+        let digest = hex::encode(Sha256::digest(canonical.as_bytes()));
+        let mimicked_legacy = format!("a_b-{}", &digest[..16]);
+        let mimicked_v2_legacy = format!("v2-a_b-{}", &digest[..16]);
+        assert_ne!(k_canonical, recipe_key(&mimicked_legacy));
+        assert_ne!(k_canonical, recipe_key(&mimicked_v2_legacy));
+        assert_eq!(
+            recipe_key(&mimicked_legacy),
+            format!("variant-{mimicked_legacy}.toml")
+        );
+        assert_eq!(
+            recipe_key(&mimicked_v2_legacy),
+            format!("variant-{mimicked_v2_legacy}.toml")
+        );
+
+        for k in [&k_slash, &k_colon, &k_canonical] {
             assert!(k.len() <= 253);
             assert!(
                 k.bytes()
@@ -1290,6 +1302,20 @@ mod tests {
         assert_eq!(
             p_large["spec"]["containers"][0]["resources"]["limits"]["memory"],
             (105 * GIB).to_string()
+        );
+
+        // Metal nodes treat memory as unified even when `sharesHostMemory` is false/absent,
+        // matching placement and portal reporting instead of falling back to discrete `1Gi`.
+        let metal = json!({"metadata": {"name": "mac-1"}, "status": {"address": "10.0.0.2",
+            "inventory": {"backend": "metal", "sharesHostMemory": false}}});
+        let p_metal = pod(&input(&small, &c, &cl, &metal, 0, 1));
+        assert_eq!(
+            p_metal["spec"]["containers"][0]["resources"]["requests"]["memory"],
+            (20 * GIB).to_string()
+        );
+        assert_eq!(
+            p_metal["spec"]["containers"][0]["resources"]["limits"]["memory"],
+            (20 * GIB + CGROUP_EXTRA_BYTES).to_string()
         );
     }
 }
