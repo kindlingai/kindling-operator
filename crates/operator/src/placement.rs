@@ -644,15 +644,18 @@ pub fn place(
             }
             let Some(&i) = idx.get(&a.node) else { continue };
             let pod_key = format!("{ns}/{}", a.pod);
+            let pod_present = live_pods.contains(&(i, pod_key.clone()));
             let live_pod = pod_host_mem.get(&(i, pod_key.clone())).copied();
             let host_budget = live_pod.unwrap_or(a.host_budget);
             infos[i].alloc += a.budget.unwrap_or(a.resident);
-            infos[i].charge_host(host_budget, !a.running);
+            infos[i].charge_host(host_budget, !a.running || !pod_present);
             infos[i].pods.insert(pod_key);
             add_host(&mut hosts, mi, i, a.replica);
         }
     }
-    let mut pending_auto: Vec<((usize, usize), Vec<Assignment>)> = Vec::new();
+    type PrechargedRank = (usize, u64, u64, bool, String);
+    type PendingAutoGroup = ((usize, usize), Vec<PrechargedRank>, Vec<Assignment>);
+    let mut pending_auto: Vec<PendingAutoGroup> = Vec::new();
     for ((mi, rep_idx), group) in auto_groups {
         let ns = models[mi]["metadata"]["namespace"]
             .as_str()
@@ -677,22 +680,57 @@ pub fn place(
                         .is_some_and(|&ni| live_pods.contains(&(ni, format!("{ns}/{}", sa.pod))))
                 });
         if needs_host_check || has_live_succ {
-            pending_auto.push(((mi, rep_idx), group));
+            // Preserve LIVE rank reservations immediately so no earlier missing primary can
+            // oversubscribe a node holding a live rank of a partial replica; if validation fails
+            // or a successor replaces this replica, roll these pre-charges back atomically.
+            let mut precharged = Vec::new();
+            let mut missing = Vec::new();
+            for a in group {
+                let Some(&i) = idx.get(&a.node) else { continue };
+                let pod_key = format!("{ns}/{}", a.pod);
+                if live_pods.contains(&(i, pod_key.clone())) {
+                    let live_pod = pod_host_mem.get(&(i, pod_key.clone())).copied();
+                    let host_budget = live_pod.unwrap_or(a.host_budget);
+                    let mem = a.budget.unwrap_or(a.resident);
+                    let fresh_host = !a.running;
+                    infos[i].alloc += mem;
+                    infos[i].charge_host(host_budget, fresh_host);
+                    infos[i].pods.insert(pod_key.clone());
+                    add_host(&mut hosts, mi, i, a.replica);
+                    precharged.push((i, mem, host_budget, fresh_host, pod_key));
+                } else {
+                    missing.push(a);
+                }
+            }
+            pending_auto.push(((mi, rep_idx), precharged, missing));
             continue;
         }
         for a in group {
             let Some(&i) = idx.get(&a.node) else { continue };
             let pod_key = format!("{ns}/{}", a.pod);
+            let pod_present = live_pods.contains(&(i, pod_key.clone()));
             let live_pod = pod_host_mem.get(&(i, pod_key.clone())).copied();
             // Prefer the live Pod's explicit host-budget annotation when present (0 for legacy pods)
             // so in-flight HA serving pods retain their real reservation until replaced.
             let host_budget = live_pod.unwrap_or(a.host_budget);
             infos[i].alloc += a.budget.unwrap_or(a.resident);
-            infos[i].charge_host(host_budget, !a.running);
+            infos[i].charge_host(host_budget, !a.running || !pod_present);
             infos[i].pods.insert(pod_key);
             add_host(&mut hosts, mi, i, a.replica);
         }
     }
+    let rollback_precharged = |mi: usize,
+                               rep_idx: usize,
+                               precharged: &[PrechargedRank],
+                               infos: &mut [Node],
+                               hosts: &mut Hosts| {
+        for (i, mem, host_budget, fresh_host, pod_key) in precharged {
+            infos[*i].alloc = infos[*i].alloc.saturating_sub(*mem);
+            infos[*i].release_host(*host_budget, *fresh_host);
+            infos[*i].pods.remove(pod_key);
+            remove_host(hosts, mi, *i, rep_idx);
+        }
+    };
     // Check if an in-flight HA successor for `(mi, rep_idx)` is eligible to replace a missing primary.
     let eval_succ = |mi: usize,
                      rep_idx: usize,
@@ -757,10 +795,11 @@ pub fn place(
     // Sub-pass 2a: promote and charge eligible LIVE successors of missing primaries BEFORE reserving
     // capacity for any missing primary (order-independent across models).
     let mut remaining_auto = Vec::new();
-    for ((mi, rep_idx), group) in pending_auto {
+    for ((mi, rep_idx), precharged, missing) in pending_auto {
         if let Some((si, pos, ni, next_pod_key, eff_host)) =
             eval_succ(mi, rep_idx, true, models, &infos, &pending_successors)
         {
+            rollback_precharged(mi, rep_idx, &precharged, &mut infos, &mut hosts);
             let sa = pending_successors.remove(si).1;
             let req = &reqs[&mi];
             let start_seq = models[mi]["spec"]["startSeq"].as_u64().unwrap_or(0);
@@ -772,21 +811,20 @@ pub fn place(
             infos[ni].pods.insert(next_pod_key);
             add_host(&mut hosts, mi, ni, rep_idx);
         } else {
-            remaining_auto.push(((mi, rep_idx), group));
+            remaining_auto.push(((mi, rep_idx), precharged, missing));
         }
     }
 
-    // Sub-pass 2b: validate remaining missing primaries atomically across all ranks, promoting
-    // eligible pre-pod successors on host_over.
-    for ((mi, rep_idx), group) in remaining_auto {
+    // Sub-pass 2b: validate remaining missing primaries atomically across all missing ranks,
+    // rolling back any pre-charged live ranks if the replica fails host fit or promotes a successor.
+    for ((mi, rep_idx), precharged, missing) in remaining_auto {
         let ns = models[mi]["metadata"]["namespace"]
             .as_str()
             .unwrap_or_default()
             .to_string();
         let mut needed: HashMap<usize, u64> = HashMap::new();
-        for a in &group {
+        for a in &missing {
             if let Some(&i) = idx.get(&a.node)
-                && !live_pods.contains(&(i, format!("{ns}/{}", a.pod)))
                 && !infos[i].shares_host
                 && a.host_budget > 0
             {
@@ -799,6 +837,7 @@ pub fn place(
         }
         let host_over = needed.iter().any(|(&i, &bytes)| !infos[i].host_fits(bytes));
         if host_over {
+            rollback_precharged(mi, rep_idx, &precharged, &mut infos, &mut hosts);
             if let Some((si, pos, ni, next_pod_key, eff_host)) =
                 eval_succ(mi, rep_idx, false, models, &infos, &pending_successors)
             {
@@ -808,8 +847,9 @@ pub fn place(
                 let entry = &mut models[mi]["status"]["replicas"][pos];
                 promote_next(entry, start_seq, req.has_variants(), now);
                 todo.retain(|t| !(t.model == mi && t.index == rep_idx && t.successor));
+                let succ_present = live_pods.contains(&(ni, next_pod_key.clone()));
                 infos[ni].alloc += sa.budget.unwrap_or(sa.resident);
-                infos[ni].charge_host(eff_host, !sa.running);
+                infos[ni].charge_host(eff_host, !sa.running || !succ_present);
                 infos[ni].pods.insert(next_pod_key);
                 add_host(&mut hosts, mi, ni, rep_idx);
                 continue;
@@ -843,14 +883,11 @@ pub fn place(
             }
             continue;
         }
-        for a in group {
+        for a in missing {
             let Some(&i) = idx.get(&a.node) else { continue };
             let pod_key = format!("{ns}/{}", a.pod);
-            let pod_present = live_pods.contains(&(i, pod_key.clone()));
-            let live_pod = pod_host_mem.get(&(i, pod_key.clone())).copied();
-            let host_budget = live_pod.unwrap_or(a.host_budget);
             infos[i].alloc += a.budget.unwrap_or(a.resident);
-            infos[i].charge_host(host_budget, !a.running || !pod_present);
+            infos[i].charge_host(a.host_budget, true);
             infos[i].pods.insert(pod_key);
             add_host(&mut hosts, mi, i, a.replica);
         }
@@ -861,6 +898,7 @@ pub fn place(
             .as_str()
             .unwrap_or_default();
         let pod_key = format!("{ns}/{}", a.pod);
+        let pod_present = live_pods.contains(&(i, pod_key.clone()));
         let live_pod = pod_host_mem.get(&(i, pod_key.clone())).copied();
         let host_budget = live_pod.unwrap_or(a.host_budget).max(a.host_budget);
         let host_over = !a.running
@@ -895,7 +933,7 @@ pub fn place(
             continue;
         }
         infos[i].alloc += a.budget.unwrap_or(a.resident);
-        infos[i].charge_host(host_budget, !a.running);
+        infos[i].charge_host(host_budget, !a.running || !pod_present);
         infos[i].pods.insert(pod_key);
         add_host(&mut hosts, mi, i, a.replica);
     }
@@ -989,6 +1027,7 @@ pub fn place(
                     &eligible,
                     &reqs,
                     &pod_host_mem,
+                    &live_pods,
                     models,
                     &mut infos,
                     &mut hosts,
@@ -1619,7 +1658,7 @@ struct Victim {
     node: usize,
     budget: u64,
     host_budget: u64,
-    running: bool,
+    fresh_host: bool,
     failed: Vec<String>,
     pod_key: String,
 }
@@ -1629,11 +1668,13 @@ enum RebalanceOutcome {
     Waiting(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_victims(
     cluster: &Value,
     target_model: usize,
     reqs: &HashMap<usize, Req>,
     pod_host_mem: &HashMap<(usize, String), u64>,
+    live_pods: &HashSet<(usize, String)>,
     models: &[Value],
     idx: &HashMap<String, usize>,
     now: i64,
@@ -1687,6 +1728,7 @@ fn collect_victims(
                     crate::model_pod::discrete_host_memory_bytes(eff.host_memory_bytes).unwrap_or(0)
                 });
             let running = r["state"].as_str() == Some("running");
+            let fresh_host = !running || !live_pods.contains(&(node_i, pod_key.clone()));
             victims.push(Victim {
                 model: mi,
                 pos,
@@ -1694,7 +1736,7 @@ fn collect_victims(
                 node: node_i,
                 budget,
                 host_budget,
-                running,
+                fresh_host,
                 failed,
                 pod_key,
             });
@@ -1761,6 +1803,7 @@ fn try_rebalance(
     eligible: &[usize],
     reqs: &HashMap<usize, Req>,
     pod_host_mem: &HashMap<(usize, String), u64>,
+    live_pods: &HashSet<(usize, String)>,
     models: &mut [Value],
     infos: &mut [Node],
     hosts: &mut Hosts,
@@ -1771,7 +1814,16 @@ fn try_rebalance(
         .enumerate()
         .map(|(i, n)| (n.name.clone(), i))
         .collect();
-    let victims = collect_victims(cluster, t.model, reqs, pod_host_mem, models, &idx, now);
+    let victims = collect_victims(
+        cluster,
+        t.model,
+        reqs,
+        pod_host_mem,
+        live_pods,
+        models,
+        &idx,
+        now,
+    );
     if victims.is_empty() {
         return None;
     }
@@ -1838,7 +1890,7 @@ fn try_rebalance(
                 picked.push(vi);
                 freed_bytes = freed_bytes.saturating_add(v.budget);
                 freed_host_bytes = freed_host_bytes.saturating_add(v.host_budget);
-                if !v.running {
+                if v.fresh_host {
                     freed_host_fresh = freed_host_fresh.saturating_add(v.host_budget);
                 }
                 freed_slots += 1;
@@ -1956,7 +2008,7 @@ fn try_rebalance(
                 };
                 let dest_var = &vreq.variants[dest_vi];
                 sim_infos[src].alloc = sim_infos[src].alloc.saturating_sub(v.budget);
-                sim_infos[src].release_host(v.host_budget, !v.running);
+                sim_infos[src].release_host(v.host_budget, v.fresh_host);
                 sim_infos[src].pods.remove(&v.pod_key);
                 remove_host(&mut sim_hosts, v.model, src, v.index);
 
@@ -2024,7 +2076,7 @@ fn try_rebalance(
         o.insert("ranks".into(), json!([r]));
 
         infos[src].alloc = infos[src].alloc.saturating_sub(v.budget);
-        infos[src].release_host(v.host_budget, !v.running);
+        infos[src].release_host(v.host_budget, v.fresh_host);
         infos[src].pods.remove(&v.pod_key);
         remove_host(hosts, v.model, src, v.index);
 
@@ -5161,5 +5213,69 @@ mod tests {
         );
         // Exact allocatedBytes on gpu-r0 (20 GiB, NOT double-counted as 40 GiB!).
         assert_eq!(ns_mr[0]["status"]["allocatedBytes"], json!(20 * GIB));
+
+        // 8. Partial multi-rank replica live rank prevents oversubscription by an earlier missing
+        //    primary on the same 64 GiB host (40 GiB missing + 30 GiB live rank 0 = 70 > 64 GiB).
+        let mut ga = node("gpu-a", 100, "10.0.2.1");
+        ga["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        ga["status"]["live"]["hostAvailableBytes"] = json!(60 * GIB);
+        let mut gb = node("gpu-b", 100, "10.0.2.2");
+        gb["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        gb["status"]["live"]["hostAvailableBytes"] = json!(60 * GIB);
+        let partial_r0_pod = json!({
+            "metadata": {
+                "name": "partial-0-0", "namespace": "ns", "labels": {MODEL_LABEL: "partial"},
+                "annotations": {crate::model_pod::ANN_HOST_MEMORY_BYTES: (30 * GIB).to_string()}
+            },
+            "spec": {"nodeName": "gpu-a", "containers": [{"name": "tessera", "resources": {"requests": {"memory": (30 * GIB).to_string()}}}]},
+            "status": {"phase": "Running"}
+        });
+        let mut early_miss = model("early-miss", 20, 1);
+        early_miss["spec"]["hostMemoryBytes"] = json!(40 * GIB);
+        early_miss["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running",
+            "ranks": [{"rank": 0, "node": "gpu-a", "pod": "early-miss-0-0", "instanceId": "em0"}]
+        }]});
+        let mut partial = model("partial", 20, 1);
+        partial["spec"]["ranks"] = json!(2);
+        partial["spec"]["hostMemoryBytes"] = json!(30 * GIB);
+        partial["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running",
+            "ranks": [
+                {"rank": 0, "node": "gpu-a", "pod": "partial-0-0", "instanceId": "p0"},
+                {"rank": 1, "node": "gpu-b", "pod": "partial-0-1", "instanceId": "p1"}
+            ]
+        }]});
+        let mut ns_ov = vec![ga, gb];
+        let mut ms_ov = vec![early_miss, partial];
+        run(&mut ns_ov, &mut ms_ov, &[], &[partial_r0_pod]);
+        // `partial` keeps both ranks; `early-miss` cannot stay on gpu-a (40+30 > 64) or gpu-b (40+30 > 64).
+        assert_eq!(node_of(&ms_ov[1], 0, 0).as_deref(), Some("gpu-a"));
+        assert_eq!(node_of(&ms_ov[1], 0, 1).as_deref(), Some("gpu-b"));
+        assert_eq!(node_of(&ms_ov[0], 0, 0), None);
+
+        // 9. Rebalancing a missing victim with stale `running` status releases its `host_fresh`
+        //    reservation so the incoming target fits on the freed host in the same pass.
+        let mut ra = node("reb-a", 100, "10.0.3.1");
+        ra["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        ra["status"]["live"]["hostAvailableBytes"] = json!(35 * GIB);
+        let mut rb = node("reb-b", 25, "10.0.3.2");
+        rb["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        rb["status"]["live"]["hostAvailableBytes"] = json!(60 * GIB);
+        let mut vic = model("vic", 20, 1);
+        vic["spec"]["hostMemoryBytes"] = json!(20 * GIB);
+        vic["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "placedAt": rfc3339(NOW - 10_000),
+            "ranks": [{"rank": 0, "node": "reb-a", "pod": "vic-0-0", "instanceId": "v0"}]
+        }]});
+        let mut big = model("big", 30, 1);
+        big["spec"]["hostMemoryBytes"] = json!(30 * GIB);
+        let mut ns_reb = vec![ra, rb];
+        let mut ms_reb = vec![vic, big];
+        // No live pod for `vic`: Pass 2b charges 20 GiB as `host_fresh` on reb-a.
+        // Rebalance must release that `host_fresh` when relocating `vic` to reb-b so `big` (30 GiB <= 35 GiB) fits!
+        run(&mut ns_reb, &mut ms_reb, &[], &[]);
+        assert_eq!(node_of(&ms_reb[0], 0, 0).as_deref(), Some("reb-b"));
+        assert_eq!(node_of(&ms_reb[1], 0, 0).as_deref(), Some("reb-a"));
     }
 }
