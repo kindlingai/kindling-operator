@@ -58,6 +58,7 @@ pub struct EffectiveVariant<'a> {
     pub profile: Option<&'a str>,
     pub knobs: &'a Value,
     pub memory_bytes: Option<u64>,
+    pub host_memory_bytes: Option<u64>,
 }
 
 impl<'a> EffectiveVariant<'a> {
@@ -80,6 +81,7 @@ pub fn variant_of<'a>(model: &'a Value, replica: Option<&Value>) -> EffectiveVar
             profile: v["profile"].as_str().filter(|p| !p.is_empty()),
             knobs: &v["knobs"],
             memory_bytes: v["memoryBytes"].as_u64().filter(|b| *b > 0),
+            host_memory_bytes: v["hostMemoryBytes"].as_u64().filter(|b| *b > 0),
         };
     }
     EffectiveVariant {
@@ -88,6 +90,7 @@ pub fn variant_of<'a>(model: &'a Value, replica: Option<&Value>) -> EffectiveVar
         profile: str_at(model, "/spec/profile"),
         knobs: &model["spec"]["knobs"],
         memory_bytes: u64_at(model, "/spec/memoryBytes"),
+        host_memory_bytes: u64_at(model, "/spec/hostMemoryBytes"),
     }
 }
 
@@ -380,9 +383,12 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
             .pointer("/status/inventory/backend")
             .and_then(Value::as_str)
             .is_some_and(|b| b.eq_ignore_ascii_case("host"));
+    const ONE_GIB: u64 = 1 << 30;
     if let (Some(m), true) = (memory, shares_host) {
         requests.insert("memory".into(), json!(m.to_string()));
         limits.insert("memory".into(), json!((m + CGROUP_EXTRA_BYTES).to_string()));
+    } else if let (Some(h), false) = (v.host_memory_bytes, shares_host) {
+        requests.insert("memory".into(), json!(h.max(ONE_GIB).to_string()));
     } else {
         requests.insert("memory".into(), json!("1Gi"));
     }
@@ -708,12 +714,54 @@ mod tests {
 
     #[test]
     fn discrete_gpu_node_gets_request_only() {
-        let model = json!({"metadata": {"name": "m"}, "spec": {"recipe": {"toml": "x"}, "memoryBytes": 1000}});
+        const GIB: u64 = 1 << 30;
         let (cl, cluster, n) = (class(json!({})), cluster(), node("n", false));
+
+        // Without hostMemoryBytes, keeps the 1Gi default request and no memory limit.
+        let model = json!({"metadata": {"name": "m"}, "spec": {"recipe": {"toml": "x"}, "memoryBytes": 1000}});
         let p = pod(&input(&model, &cluster, &cl, &n, 0, 1));
         let r = &p["spec"]["containers"][0]["resources"];
         assert_eq!(r["requests"]["memory"], "1Gi");
         assert!(r["limits"].get("memory").is_none());
+
+        // With hostMemoryBytes > 1 GiB (e.g. 40 GiB PLE tables), requests that many bytes.
+        let ple = 40 * GIB;
+        let model_ple = json!({"metadata": {"name": "m"}, "spec": {
+            "recipe": {"toml": "x"}, "memoryBytes": 24 * GIB, "hostMemoryBytes": ple}});
+        let p_ple = pod(&input(&model_ple, &cluster, &cl, &n, 0, 1));
+        let r_ple = &p_ple["spec"]["containers"][0]["resources"];
+        assert_eq!(r_ple["requests"]["memory"], ple.to_string());
+        assert!(r_ple["limits"].get("memory").is_none());
+
+        // With hostMemoryBytes < 1 GiB, clamps up to 1 GiB (as bytes string).
+        let model_small = json!({"metadata": {"name": "m"}, "spec": {
+            "recipe": {"toml": "x"}, "memoryBytes": 8 * GIB, "hostMemoryBytes": 512 * 1024 * 1024}});
+        let p_small = pod(&input(&model_small, &cluster, &cl, &n, 0, 1));
+        let r_small = &p_small["spec"]["containers"][0]["resources"];
+        assert_eq!(r_small["requests"]["memory"], GIB.to_string());
+        assert!(r_small["limits"].get("memory").is_none());
+
+        // Variant-level hostMemoryBytes overrides top-level on discrete GPU.
+        let model_var = json!({
+            "metadata": {"name": "m"},
+            "spec": {
+                "recipe": {"toml": "x"},
+                "memoryBytes": 24 * GIB,
+                "variants": [{
+                    "name": "v-ple",
+                    "recipe": {"toml": "x"},
+                    "memoryBytes": 24 * GIB,
+                    "hostMemoryBytes": 32 * GIB,
+                }]
+            }
+        });
+        let rep = json!({"variant": "v-ple"});
+        let mut pin = input(&model_var, &cluster, &cl, &n, 0, 1);
+        pin.replica_status = Some(&rep);
+        let p_var = pod(&pin);
+        let r_var = &p_var["spec"]["containers"][0]["resources"];
+        assert_eq!(r_var["requests"]["memory"], (32 * GIB).to_string());
+        assert!(r_var["limits"].get("memory").is_none());
     }
 
     #[test]

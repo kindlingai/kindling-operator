@@ -1312,6 +1312,21 @@ fn valid_variant_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+fn parse_host_memory_bytes(obj: &Value, prefix: &str) -> Result<Option<u64>, String> {
+    for key in ["host_memory_bytes", "host_bytes"] {
+        match &obj[key] {
+            Value::Null => {}
+            v => {
+                let bytes = v
+                    .as_u64()
+                    .ok_or_else(|| format!("{prefix}{key} must be a non-negative integer"))?;
+                return Ok((bytes > 0).then_some(bytes));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn render_variants(d: &Value) -> Result<Option<Vec<Value>>, String> {
     let raw = &d["variants"];
     if raw.is_null() {
@@ -1348,6 +1363,9 @@ fn render_variants(d: &Value) -> Result<Option<Vec<Value>>, String> {
             "recipe": {"toml": recipe},
             "memoryBytes": budget,
         });
+        if let Some(host_bytes) = parse_host_memory_bytes(v, &format!("variants[{idx}]."))? {
+            item["hostMemoryBytes"] = json!(host_bytes);
+        }
         match &v["knobs"] {
             Value::Null | Value::Object(_) => {
                 item["knobs"] = Value::Object(render_knobs(&v["knobs"]));
@@ -1396,6 +1414,9 @@ fn render(d: &Value) -> Result<Value, String> {
     });
     let k = &d["knobs"];
     spec["knobs"] = Value::Object(render_knobs(k));
+    if let Some(host_bytes) = parse_host_memory_bytes(d, "")? {
+        spec["hostMemoryBytes"] = json!(host_bytes);
+    }
     if let Some(p) = d["profile"].as_str().filter(|p| !p.is_empty()) {
         spec["profile"] = json!(p);
     }
@@ -1481,6 +1502,7 @@ fn variants_view(spec: &Value) -> Vec<Value> {
                 "name": v["name"],
                 "recipe": v["recipe"],
                 "memoryBytes": v["memoryBytes"],
+                "hostMemoryBytes": v["hostMemoryBytes"].as_u64().filter(|b| *b > 0),
                 "profile": blank(&v["profile"]),
                 "knobs": without_nulls(&v["knobs"]),
                 "match": without_nulls(&v["match"]),
@@ -1505,6 +1527,8 @@ fn differs(live: &Value, want: &Value) -> bool {
         "apiKeySecretRef",
     ];
     spec_keys.iter().any(|k| blank(&ls[k]) != blank(&ws[k]))
+        || ls["hostMemoryBytes"].as_u64().filter(|b| *b > 0)
+            != ws["hostMemoryBytes"].as_u64().filter(|b| *b > 0)
         || without_nulls(&ls["knobs"]) != without_nulls(&ws["knobs"])
         || variants_view(ls) != variants_view(ws)
         || ls["placement"]["mode"] != ws["placement"]["mode"]
@@ -2867,5 +2891,62 @@ mod tests {
         assert_eq!(reps[0]["catalog_id"], "clef-spark");
         assert_eq!(reps[1]["catalog_id"], "clef-strix");
         assert!(reps[2].get("catalog_id").is_none());
+    }
+
+    #[test]
+    fn render_maps_optional_host_memory_bytes_on_deployment_and_variants() {
+        // Absent host memory stays omitted (backward-compatible).
+        let base = render(&deployment("d1", "gemma")).unwrap();
+        assert!(base["spec"].get("hostMemoryBytes").is_none());
+
+        // Accepts either `host_memory_bytes` or `host_bytes` on deployments and variants.
+        let mut d = deployment("d1", "gemma");
+        d["host_memory_bytes"] = json!(42_949_672_960u64);
+        d["variants"] = json!([
+            {
+                "catalog_id": "gemma-discrete",
+                "recipe_toml": "name = \"gemma\"\n",
+                "budget_bytes": 24_000_000_000u64,
+                "host_bytes": 40_000_000_000u64,
+            },
+            {
+                "catalog_id": "gemma-unified",
+                "recipe_toml": "name = \"gemma\"\n",
+                "budget_bytes": 64_000_000_000u64,
+                "host_memory_bytes": 0,
+            }
+        ]);
+        let want = render(&d).unwrap();
+        assert_eq!(want["spec"]["hostMemoryBytes"], 42_949_672_960u64);
+        assert_eq!(
+            want["spec"]["variants"][0]["hostMemoryBytes"],
+            40_000_000_000u64
+        );
+        assert!(want["spec"]["variants"][1].get("hostMemoryBytes").is_none());
+
+        // Top-level `host_bytes` alias works too.
+        let mut d_alias = deployment("d1", "gemma");
+        d_alias["host_bytes"] = json!(42_949_672_960u64);
+        let want_alias = render(&d_alias).unwrap();
+        assert_eq!(want_alias["spec"]["hostMemoryBytes"], 42_949_672_960u64);
+
+        // Round-trip through ModelSpec causes no drift; changing hostMemoryBytes triggers drift.
+        let mut live = want.clone();
+        let typed: kindling_api::ModelSpec = serde_json::from_value(live["spec"].clone()).unwrap();
+        live["spec"] = serde_json::to_value(typed).unwrap();
+        assert!(!differs(&live, &want));
+
+        let mut edited = live.clone();
+        edited["spec"]["hostMemoryBytes"] = json!(10_000_000_000u64);
+        assert!(differs(&edited, &want));
+
+        let mut edited_var = live.clone();
+        edited_var["spec"]["variants"][0]["hostMemoryBytes"] = json!(30_000_000_000u64);
+        assert!(differs(&edited_var, &want));
+
+        // Non-integer values are rejected.
+        let mut bad = deployment("d1", "gemma");
+        bad["host_bytes"] = json!("40Gi");
+        assert!(render(&bad).is_err());
     }
 }

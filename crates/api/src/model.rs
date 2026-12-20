@@ -32,6 +32,9 @@ pub struct ModelSpec {
     /// Memory budget; required for `placement.mode: Auto`.
     #[serde(default)]
     pub memory_bytes: Option<u64>,
+    /// Additional host RAM budget (e.g. discrete-GPU PLE tables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_memory_bytes: Option<u64>,
     #[serde(default = "one")]
     pub replicas: u32,
     /// Greater than 1: each replica spans this many nodes.
@@ -84,6 +87,9 @@ pub struct ModelVariant {
     pub name: String,
     pub recipe: Recipe,
     pub memory_bytes: u64,
+    /// Additional host RAM budget for this variant (e.g. discrete-GPU PLE tables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_memory_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     #[serde(default)]
@@ -415,25 +421,28 @@ mod tests {
     fn variants_default_empty_and_round_trip() {
         let plain: ModelSpec = serde_json::from_str(r#"{"recipe":{"toml":"x"}}"#).unwrap();
         assert!(plain.variants.is_empty());
-        assert!(
-            serde_json::to_value(&plain)
-                .unwrap()
-                .get("variants")
-                .is_none()
-        );
+        assert_eq!(plain.host_memory_bytes, None);
+        let plain_v = serde_json::to_value(&plain).unwrap();
+        assert!(plain_v.get("variants").is_none());
+        assert!(plain_v.get("hostMemoryBytes").is_none());
 
         let m: ModelSpec = serde_json::from_str(
-            r#"{"recipe":{"toml":"x"},"variants":[
+            r#"{"recipe":{"toml":"x"},"hostMemoryBytes":42949672960,"variants":[
                 {"name":"clef-spark","recipe":{"toml":"a"},"memoryBytes":1000,
+                 "hostMemoryBytes":21474836480,
                  "profile":"fast","knobs":{"slots":4},
                  "match":{"backend":"cuda","device_match":"GB10"},"minTesserax":"0.8.0"}
             ]}"#,
         )
         .unwrap();
+        assert_eq!(m.host_memory_bytes, Some(42_949_672_960));
         assert_eq!(m.variants.len(), 1);
+        assert_eq!(m.variants[0].host_memory_bytes, Some(21_474_836_480));
         let v = serde_json::to_value(&m).unwrap();
+        assert_eq!(v["hostMemoryBytes"], 42_949_672_960u64);
         assert_eq!(v["variants"][0]["name"], "clef-spark");
         assert_eq!(v["variants"][0]["memoryBytes"], 1000);
+        assert_eq!(v["variants"][0]["hostMemoryBytes"], 21_474_836_480u64);
         assert_eq!(v["variants"][0]["match"]["device_match"], "GB10");
         assert_eq!(v["variants"][0]["minTesserax"], "0.8.0");
 
