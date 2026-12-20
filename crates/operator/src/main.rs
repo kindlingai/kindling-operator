@@ -239,7 +239,7 @@ async fn reconcile(
     for m in &mut models {
         m["spec"] = serde_json::to_value(serde_json::from_value::<ModelSpec>(m["spec"].take())?)?;
     }
-    let root = catalog::sync(
+    let synced = catalog::sync(
         ctx,
         cluster,
         &nodes,
@@ -252,7 +252,16 @@ async fn reconcile(
         portal.purge_allowed() && surface.is_some(),
     )
     .await?;
-    infrastructure(ctx, cluster, &mut nodes, &kube_nodes, &pods, desired, &root).await?;
+    infrastructure(
+        ctx,
+        cluster,
+        &mut nodes,
+        &kube_nodes,
+        &pods,
+        desired,
+        &synced.root,
+    )
+    .await?;
     gateway::reconcile(ctx, cluster, desired, surface.as_deref()).await?;
     encoder::reconcile(ctx, cluster, &mut nodes, &models, &pods, portal).await?;
     lend::reconcile(ctx, cluster, &mut nodes, &pods, desired, tunnels).await?;
@@ -282,7 +291,7 @@ async fn reconcile(
         &slots,
         chrono::Utc::now().timestamp(),
     );
-    models::reconcile(ctx, cluster, &nodes, &mut models, desired).await?;
+    models::reconcile(ctx, cluster, &nodes, &mut models, desired, &synced.sources).await?;
     nodes::save(ctx, &nodes).await?;
     let count = nodes.iter().filter(|n| ready(n)).count();
     let store = nodes

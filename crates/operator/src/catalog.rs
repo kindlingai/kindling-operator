@@ -400,6 +400,88 @@ fn variant_entries(
         .collect()
 }
 
+fn sources_compatible(existing: &Value, incoming: &Value) -> bool {
+    let (a, b) = (&existing["source"], &incoming["source"]);
+    if a == b {
+        return true;
+    }
+    a["type"] == "huggingface"
+        && b["type"] == "huggingface"
+        && a["repo"] == b["repo"]
+        && (a.get("magnet").is_none() || b.get("magnet").is_none())
+}
+
+fn upgrade_magnet(existing: &mut Value, incoming: &Value) {
+    if existing["source"].get("magnet").is_none()
+        && let Some(m) = incoming["source"].get("magnet").cloned()
+        && let Some(obj) = existing["source"].as_object_mut()
+    {
+        obj.insert("magnet".into(), m);
+    }
+}
+
+fn upsert_source(sources: &mut BTreeMap<Key, Value>, key: Key, entry: Value) {
+    match sources.get_mut(&key) {
+        None => {
+            sources.insert(key, entry);
+        }
+        Some(existing) => upgrade_magnet(existing, &entry),
+    }
+}
+
+fn dedup_p2p_companions(
+    sources: &mut BTreeMap<Key, Value>,
+    selections: &mut BTreeMap<&str, Vec<Value>>,
+) {
+    let mut dual_by_hash: HashMap<String, Key> = HashMap::new();
+    for (k, v) in sources.iter() {
+        if v["source"]["type"] == "huggingface"
+            && let Some(hash) = v["source"]["magnet"]
+                .as_str()
+                .and_then(kindling_api::magnet_info_hash)
+        {
+            dual_by_hash.entry(hash).or_insert_with(|| k.clone());
+        }
+    }
+    if dual_by_hash.is_empty() {
+        return;
+    }
+    let mut redirects: HashMap<Key, Key> = HashMap::new();
+    for (k, v) in sources.iter() {
+        if v["source"]["type"] == "p2p"
+            && let Some(hash) = v["source"]["magnet"]
+                .as_str()
+                .and_then(kindling_api::magnet_info_hash)
+            && k.0 == p2p_catalog_name(&hash)
+            && k.1 == hash
+            && let Some(target) = dual_by_hash.get(&hash)
+        {
+            redirects.insert(k.clone(), target.clone());
+        }
+    }
+    for old_key in redirects.keys() {
+        sources.remove(old_key);
+    }
+    if redirects.is_empty() {
+        return;
+    }
+    for list in selections.values_mut() {
+        let mut rewritten = Vec::with_capacity(list.len());
+        for mut item in std::mem::take(list) {
+            if let (Some(m), Some(r)) = (item["model"].as_str(), item["revision"].as_str())
+                && let Some(target) = redirects.get(&(m.to_owned(), r.to_owned()))
+            {
+                item["model"] = json!(target.0);
+                item["revision"] = json!(target.1);
+            }
+            if !rewritten.contains(&item) {
+                rewritten.push(item);
+            }
+        }
+        *list = rewritten;
+    }
+}
+
 fn model_entries(model: &Value, all: Vec<(String, String)>, p2p: bool) -> Vec<(Key, Value)> {
     let variants = array(&model["spec"]["variants"]);
     if variants.is_empty() {
@@ -409,7 +491,11 @@ fn model_entries(model: &Value, all: Vec<(String, String)>, p2p: bool) -> Vec<(K
     for var in variants {
         let rep = json!({"variant": var["name"]});
         for item in variant_entries(model, Some(&rep), None, p2p) {
-            if !out.iter().any(|(k, _)| *k == item.0) {
+            if let Some((_, existing)) = out.iter_mut().find(|(k, _)| *k == item.0) {
+                if sources_compatible(existing, &item.1) {
+                    upgrade_magnet(existing, &item.1);
+                }
+            } else {
                 out.push(item);
             }
         }
@@ -425,38 +511,88 @@ pub struct Pin {
     pub hash: String,
 }
 
-fn pins_from_entries(entries: Vec<(Key, Value)>) -> Vec<Pin> {
-    entries
-        .into_iter()
-        .map(|(_, e)| {
-            let repo = e["source"]["repo"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| e["name"].as_str().unwrap_or_default())
-                .to_owned();
-            Pin {
-                repo,
-                revision: e["revision"].as_str().unwrap_or_default().to_owned(),
-                hash: kindling_api::catalog_source_pin_hash(
-                    e["name"].as_str().unwrap_or_default(),
-                    e["revision"].as_str().unwrap_or_default(),
-                    e["source"]["repo"].as_str(),
-                    e["source"]["url"].as_str(),
-                    e["source"]["magnet"].as_str(),
-                ),
-            }
-        })
-        .collect()
+fn pin_of(e: &Value) -> Pin {
+    let repo = e["source"]["repo"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| e["name"].as_str().unwrap_or_default())
+        .to_owned();
+    Pin {
+        repo,
+        revision: e["revision"].as_str().unwrap_or_default().to_owned(),
+        hash: kindling_api::catalog_source_pin_hash(
+            e["name"].as_str().unwrap_or_default(),
+            e["revision"].as_str().unwrap_or_default(),
+            e["source"]["repo"].as_str(),
+            e["source"]["url"].as_str(),
+            e["source"]["magnet"].as_str(),
+        ),
+    }
+}
+
+fn resolve_pins(entries: Vec<(Key, Value)>, published: &BTreeMap<Key, Value>) -> Vec<Pin> {
+    let mut out: Vec<Pin> = Vec::new();
+    for (key, e) in entries {
+        let effective = published
+            .get(&key)
+            .or_else(|| {
+                if e["source"]["type"] != "p2p" {
+                    return None;
+                }
+                let hash = e["source"]["magnet"]
+                    .as_str()
+                    .and_then(kindling_api::magnet_info_hash)?;
+                if key.0 != p2p_catalog_name(&hash) || key.1 != hash {
+                    return None;
+                }
+                published.values().find(|pub_e| {
+                    pub_e["source"]["type"] == "huggingface"
+                        && pub_e["source"]["magnet"]
+                            .as_str()
+                            .and_then(kindling_api::magnet_info_hash)
+                            .as_deref()
+                            == Some(hash.as_str())
+                })
+            })
+            .unwrap_or(&e);
+        let pin = pin_of(effective);
+        if !out.iter().any(|p| p.hash == pin.hash) {
+            out.push(pin);
+        }
+    }
+    out
 }
 
 /// The pins `model` needs (see `needed_pins_of`), with the hash of the entry written to the catalog.
+#[cfg(test)]
 pub fn pins(model: &Value, all: Vec<(String, String)>, p2p: bool) -> Vec<Pin> {
-    pins_from_entries(model_entries(model, all, p2p))
+    resolve_pins(model_entries(model, all, p2p), &BTreeMap::new())
+}
+
+/// The pins `model` needs resolved against the catalog entries actually published in this pass.
+pub fn pins_resolved(
+    model: &Value,
+    all: Vec<(String, String)>,
+    p2p: bool,
+    published: &BTreeMap<Key, Value>,
+) -> Vec<Pin> {
+    resolve_pins(model_entries(model, all, p2p), published)
 }
 
 /// The pins needed by one replica's effective variant (falls back to top-level spec).
+#[cfg(test)]
 pub fn variant_pins(model: &Value, replica: Option<&Value>, p2p: bool) -> Vec<Pin> {
-    pins_from_entries(variant_entries(model, replica, None, p2p))
+    resolve_pins(variant_entries(model, replica, None, p2p), &BTreeMap::new())
+}
+
+/// The pins needed by one replica's effective variant, resolved against the published catalog.
+pub fn variant_pins_resolved(
+    model: &Value,
+    replica: Option<&Value>,
+    p2p: bool,
+    published: &BTreeMap<Key, Value>,
+) -> Vec<Pin> {
+    resolve_pins(variant_entries(model, replica, None, p2p), published)
 }
 
 /// Weights that recipes and portal `prewarm` items need, with the repo each comes from: what
@@ -562,7 +698,7 @@ fn add_prewarm_entries(
     for (key, e) in entries {
         if sources
             .get(&key)
-            .is_some_and(|s| s["source"] != e["source"])
+            .is_some_and(|s| !sources_compatible(s, &e))
         {
             continue;
         }
@@ -572,8 +708,8 @@ fn add_prewarm_entries(
             .any(|s| s["model"] == key.0 && s["revision"] == key.1)
         {
             list.push(json!({"model":key.0,"revision":key.1,"include":[],"exclude":[]}));
-            sources.entry(key).or_insert(e);
         }
+        upsert_source(sources, key, e);
     }
 }
 
@@ -631,8 +767,14 @@ fn status_for(node: &str, loader: Option<&Value>, key: &Key) -> Value {
     json!({"name":node,"state":model["state"].as_str().unwrap_or("unknown"),"bytesDone":model["bytes_done"].as_u64().unwrap_or_default(),"bytesTotal":model["bytes_total"].as_u64().unwrap_or_default(),"error":model["error"].as_str().unwrap_or_default()})
 }
 
+/// Output of `catalog::sync`: root download instructions and the published catalog entries.
+pub struct SyncResult {
+    pub root: downloads::Root,
+    pub sources: BTreeMap<Key, Value>,
+}
+
 /// Writes the catalog and the selections. Returns what the root loader must select and purge,
-/// which the caller renders into the root selection.
+/// along with the published catalog entries so model pin readiness hashes match `catalog.toml`.
 #[allow(clippy::too_many_arguments)]
 pub async fn sync(
     ctx: &Context,
@@ -644,7 +786,7 @@ pub async fn sync(
     loaders: &HashMap<String, Value>,
     root: Option<&Value>,
     purge: bool,
-) -> Result<downloads::Root> {
+) -> Result<SyncResult> {
     let weights = ctx.list("KindlingWeights").await?;
     let pins = downloads::parse(desired).unwrap_or_default();
     let removing = downloads::removing_ids(&pins);
@@ -679,12 +821,12 @@ pub async fn sync(
             if entries.iter().any(|(k, e)| {
                 sources
                     .get(k)
-                    .is_some_and(|prev: &Value| prev["source"] != e["source"])
+                    .is_some_and(|prev| !sources_compatible(prev, e))
             }) {
                 conflicts.push(name(obj).to_string());
             } else {
                 for (k, e) in entries {
-                    sources.entry(k).or_insert(e);
+                    upsert_source(&mut sources, k, e);
                 }
             }
             continue;
@@ -700,8 +842,12 @@ pub async fn sync(
                 continue;
             }
         };
-        let conflict =
-            sources.entry(key.clone()).or_insert(record.clone())["source"] != record["source"];
+        let conflict = sources
+            .get(&key)
+            .is_some_and(|prev| !sources_compatible(prev, &record));
+        if !conflict {
+            upsert_source(&mut sources, key.clone(), record.clone());
+        }
         let mut statuses = vec![];
         if !conflict {
             if root_selects && downloads::mine(obj, cluster) {
@@ -765,7 +911,8 @@ pub async fn sync(
         }
     }
     prewarm(cluster, nodes, desired, &mut sources, &mut selections);
-    let catalog = toml::to_string(&json!({"models":sources.into_values().collect::<Vec<_>>()}))?;
+    dedup_p2p_companions(&mut sources, &mut selections);
+    let catalog = toml::to_string(&json!({"models":sources.values().collect::<Vec<_>>()}))?;
     let mut data = json!({});
     // Loaders that predate download control reject the field: only ones that report it get it.
     if downloads::seed_configured(cluster) {
@@ -789,7 +936,10 @@ pub async fn sync(
         )
         .await?;
     }
-    Ok(control)
+    Ok(SyncResult {
+        root: control,
+        sources,
+    })
 }
 
 #[cfg(test)]
@@ -1377,5 +1527,94 @@ mod tests {
         let m_sel =
             json!({"metadata":{"name":"s"},"spec":{"recipe":{"toml":r_sel},"profile":"hf"}});
         assert_eq!(p2p_error(&m_sel, &p2p_off), None);
+    }
+
+    #[test]
+    fn floating_variant_and_shared_companion_pins_match_published_catalog() {
+        let rev_llm = "a".repeat(40);
+        let rev_asr = "b".repeat(40);
+        let h_asr = "2".repeat(64);
+        let m_asr = format!("magnet:?xt=urn:btmh:1220{h_asr}");
+
+        // 1. Floating model where v1 has HF-only companion and v2 adds extra_magnets.asr.
+        //    Published entry upgrades to dual-source and BOTH variants resolve to its hash.
+        let r_hf_only = format!(
+            "name = \"live\"\n[weights]\nhf = \"org/llm@{rev_llm}\"\n\
+             [weights.extra]\nasr = \"org/asr@{rev_asr}\"\n"
+        );
+        let r_dual = format!(
+            "name = \"live\"\n[weights]\nhf = \"org/llm@{rev_llm}\"\n\
+             [weights.extra]\nasr = \"org/asr@{rev_asr}\"\n\
+             [weights.extra_magnets]\nasr = \"{m_asr}\"\n"
+        );
+        let floating = json!({
+            "metadata": {"name": "live"},
+            "spec": {
+                "recipe": {"toml": r_hf_only},
+                "variants": [
+                    {"name": "v-hf", "recipe": {"toml": r_hf_only}, "memoryBytes": 1000},
+                    {"name": "v-dual", "recipe": {"toml": r_dual}, "memoryBytes": 1000},
+                ]
+            }
+        });
+        let mut published = BTreeMap::new();
+        for (k, e) in model_entries(&floating, vec![], true) {
+            upsert_source(&mut published, k, e);
+        }
+        assert_eq!(
+            published[&("org--asr".into(), rev_asr.clone())]["source"]["magnet"],
+            json!(m_asr)
+        );
+        let p_hf = variant_pins_resolved(
+            &floating,
+            Some(&json!({"variant": "v-hf"})),
+            true,
+            &published,
+        );
+        let p_dual = variant_pins_resolved(
+            &floating,
+            Some(&json!({"variant": "v-dual"})),
+            true,
+            &published,
+        );
+        assert_eq!(
+            p_hf.iter().find(|p| p.repo == "org/asr").unwrap().hash,
+            p_dual.iter().find(|p| p.repo == "org/asr").unwrap().hash
+        );
+
+        // 2. Second recipe references the same companion via P2P-only magnet:
+        //    dedup_p2p_companions drops the duplicate p2p-* entry, rewrites prewarm selection,
+        //    and resolve_pins maps the P2P-only companion to the published dual-source entry.
+        let r_p2p_comp = format!(
+            "name = \"other\"\n[weights]\nhf = \"org/llm@{rev_llm}\"\n\
+             [weights.extra_magnets]\nasr = \"{m_asr}\"\n"
+        );
+        let other =
+            json!({"metadata": {"name": "other"}, "spec": {"recipe": {"toml": r_p2p_comp}}});
+        for (k, e) in model_entries(&other, vec![], true) {
+            upsert_source(&mut published, k, e);
+        }
+        let p2p_key = (p2p_catalog_name(&h_asr), h_asr.clone());
+        assert!(published.contains_key(&p2p_key));
+        let mut sel: BTreeMap<&str, Vec<Value>> = [(
+            "n1",
+            vec![json!({"model": p2p_key.0, "revision": p2p_key.1, "include": [], "exclude": []})],
+        )]
+        .into();
+        dedup_p2p_companions(&mut published, &mut sel);
+        assert!(!published.contains_key(&p2p_key));
+        assert_eq!(published.len(), 2);
+        assert_eq!(sel["n1"][0]["model"], "org--asr");
+        assert_eq!(sel["n1"][0]["revision"], rev_asr);
+
+        let p_other = pins_resolved(&other, vec![], true, &published);
+        let expected_hash = kindling_api::catalog_source_pin_hash(
+            "org--asr",
+            &rev_asr,
+            Some("org/asr"),
+            None,
+            Some(&m_asr),
+        );
+        assert!(p_other.iter().any(|p| p.hash == expected_hash));
     }
 }

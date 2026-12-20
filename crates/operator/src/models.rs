@@ -2323,6 +2323,7 @@ pub async fn reconcile(
     nodes: &[Value],
     models: &mut [Value],
     desired: &Value,
+    published_catalog: &std::collections::BTreeMap<catalog::Key, Value>,
 ) -> anyhow::Result<()> {
     let now = Utc::now().timestamp();
     let pods: Vec<Value> = ctx
@@ -2411,7 +2412,12 @@ pub async fn reconcile(
                         let rep = json!({"variant": vname});
                         Some((
                             vname.to_string(),
-                            catalog::variant_pins(model, Some(&rep), p2p),
+                            catalog::variant_pins_resolved(
+                                model,
+                                Some(&rep),
+                                p2p,
+                                published_catalog,
+                            ),
                         ))
                     })
                     .collect();
@@ -2420,7 +2426,12 @@ pub async fn reconcile(
                     cluster,
                     nodes,
                     model,
-                    pins: catalog::pins(model, recipe.pinned_repos.clone(), p2p),
+                    pins: catalog::pins_resolved(
+                        model,
+                        recipe.pinned_repos.clone(),
+                        p2p,
+                        published_catalog,
+                    ),
                     variant_pins,
                     now,
                     rollout_busy,
