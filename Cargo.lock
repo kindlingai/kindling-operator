@@ -1464,13 +1464,12 @@ dependencies = [
 
 [[package]]
 name = "kindling"
-version = "0.7.6"
-source = "git+https://github.com/kindlingai/cli?tag=v0.7.6#f29dc7c09fe04c061d45f6316ad483862feb9ad0"
+version = "0.7.8"
+source = "git+https://github.com/kindlingai/cli?tag=v0.7.8#d61cb97fbdbf9560875590ae41801ab9f36bed53"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bytes",
- "chrono",
  "clap",
  "ed25519-dalek",
  "flate2",
@@ -1479,25 +1478,21 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "kindling-app",
+ "kindling-commands",
  "kindling-components",
  "kindling-core",
  "kindling-daemon",
  "kindling-runtime",
- "libc",
  "nix",
- "rand 0.9.5",
  "reqwest",
- "semver",
  "serde",
  "serde_json",
  "sha2",
- "subtle",
- "sysinfo",
  "tar",
  "tokio",
  "tokio-tungstenite",
  "toml",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1516,9 +1511,72 @@ dependencies = [
 ]
 
 [[package]]
+name = "kindling-app"
+version = "0.7.8"
+source = "git+https://github.com/kindlingai/cli?tag=v0.7.8#d61cb97fbdbf9560875590ae41801ab9f36bed53"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "flate2",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "kindling-commands",
+ "kindling-components",
+ "kindling-core",
+ "kindling-daemon",
+ "kindling-runtime",
+ "rand 0.9.5",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tar",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "kindling-commands"
+version = "0.7.8"
+source = "git+https://github.com/kindlingai/cli?tag=v0.7.8#d61cb97fbdbf9560875590ae41801ab9f36bed53"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "chrono",
+ "clap",
+ "flate2",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "kindling-components",
+ "kindling-core",
+ "kindling-daemon",
+ "kindling-runtime",
+ "libc",
+ "nix",
+ "rand 0.9.5",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sysinfo",
+ "tar",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "kindling-components"
-version = "0.7.6"
-source = "git+https://github.com/kindlingai/cli?tag=v0.7.6#f29dc7c09fe04c061d45f6316ad483862feb9ad0"
+version = "0.7.8"
+source = "git+https://github.com/kindlingai/cli?tag=v0.7.8#d61cb97fbdbf9560875590ae41801ab9f36bed53"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1548,8 +1606,8 @@ dependencies = [
 
 [[package]]
 name = "kindling-core"
-version = "0.7.6"
-source = "git+https://github.com/kindlingai/cli?tag=v0.7.6#f29dc7c09fe04c061d45f6316ad483862feb9ad0"
+version = "0.7.8"
+source = "git+https://github.com/kindlingai/cli?tag=v0.7.8#d61cb97fbdbf9560875590ae41801ab9f36bed53"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1566,8 +1624,8 @@ dependencies = [
 
 [[package]]
 name = "kindling-daemon"
-version = "0.7.6"
-source = "git+https://github.com/kindlingai/cli?tag=v0.7.6#f29dc7c09fe04c061d45f6316ad483862feb9ad0"
+version = "0.7.8"
+source = "git+https://github.com/kindlingai/cli?tag=v0.7.8#d61cb97fbdbf9560875590ae41801ab9f36bed53"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1669,8 +1727,8 @@ dependencies = [
 
 [[package]]
 name = "kindling-runtime"
-version = "0.7.6"
-source = "git+https://github.com/kindlingai/cli?tag=v0.7.6#f29dc7c09fe04c061d45f6316ad483862feb9ad0"
+version = "0.7.8"
+source = "git+https://github.com/kindlingai/cli?tag=v0.7.8#d61cb97fbdbf9560875590ae41801ab9f36bed53"
 dependencies = [
  "anyhow",
  "chrono",
