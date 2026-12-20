@@ -4,6 +4,7 @@
 use kindling_core::guard::{CGROUP_EXTRA_BYTES, knob_args, mentat_cluster_args};
 use kindling_core::proto::InstanceKnobs;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use kindling_api::{
     LABEL_MANAGED_BY as MANAGED_BY, LABEL_OWNER, MANAGED_BY_OPERATOR, OWNER_PORTAL,
@@ -46,9 +47,37 @@ pub fn recipe_name(model: &str) -> String {
     format!("{model}-recipe")
 }
 
+/// Variant name: legacy (`[A-Za-z0-9._-]`) or canonical v2 (`/` and `:`, no path traversal).
+pub fn valid_variant_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':'))
+        && !s.ends_with('/')
+        && !s.contains("//")
+        && s.split('/').all(|seg| !matches!(seg, "" | "." | ".."))
+}
+
 /// ConfigMap data key for one variant's recipe TOML.
+/// Canonical v2 IDs containing `/` or `:` use disjoint `v2-<sanitized>-<sha256_16>.toml` keys so
+/// they stay valid Kubernetes ConfigMap keys and never collide with legacy `variant-<name>.toml`.
 pub fn recipe_key(variant: &str) -> String {
-    format!("variant-{variant}.toml")
+    if !variant.contains(['/', ':']) {
+        return format!("variant-{variant}.toml");
+    }
+    let sanitized: String = variant
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let digest = hex::encode(&Sha256::digest(variant.as_bytes())[..8]);
+    format!("v2-{sanitized}-{digest}.toml")
 }
 
 /// Effective recipe fields for one replica (falls back to the top-level spec fields when
@@ -388,15 +417,7 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
         mounts.push(json!({"name": "dev", "mountPath": "/dev"}));
     }
     let mut requests = Map::new();
-    let shares_host = i
-        .node
-        .pointer("/status/inventory/sharesHostMemory")
-        .and_then(Value::as_bool)
-        == Some(true)
-        || i.node
-            .pointer("/status/inventory/backend")
-            .and_then(Value::as_str)
-            .is_some_and(|b| b.eq_ignore_ascii_case("host"));
+    let shares_host = crate::shares_host_memory(&i.node["status"]["inventory"]);
     let mut explicit_host_mem = None;
     if let (Some(m), true) = (memory, shares_host) {
         requests.insert("memory".into(), json!(m.to_string()));
@@ -1174,6 +1195,45 @@ mod tests {
         assert_eq!(
             pod(&pin_same)["metadata"]["annotations"][ANN_HASH],
             p_base["metadata"]["annotations"][ANN_HASH]
+        );
+    }
+
+    #[test]
+    fn v2_variant_recipe_keys_are_valid_disjoint_and_metal_shares_host_memory() {
+        assert!(valid_variant_name("qwen3/cuda-sm_121:exlr8"));
+        assert!(!valid_variant_name("qwen3/../bad"));
+        assert!(!valid_variant_name("qwen3/bad/"));
+        let k1 = recipe_key("a/b:c");
+        let k2 = recipe_key("a:b/c");
+        assert!(k1.starts_with("v2-a-b-c-") && k1.ends_with(".toml"));
+        assert_ne!(k1, k2);
+        assert_ne!(k1, recipe_key("a-b-c"));
+        assert!(
+            k1.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        );
+
+        let metal = json!({"metadata": {"name": "mac"}, "status": {"address": "10.0.0.1",
+            "inventory": {"backend": "metal", "sharesHostMemory": false}}});
+        let m = json!({"metadata": {"name": "m"}, "spec": {
+            "recipe": {"toml": "x"}, "memoryBytes": 1000,
+            "variants": [{"name": "a/b:c", "recipe": {"toml": "y"}, "memoryBytes": 2000}]}});
+        let (cl, c) = (class(json!({})), cluster());
+        let rep = json!({"variant": "a/b:c"});
+        let mut pin = input(&m, &c, &cl, &metal, 0, 1);
+        pin.replica_status = Some(&rep);
+        let p = pod(&pin);
+        assert_eq!(
+            p["spec"]["volumes"][0]["configMap"]["items"],
+            json!([{"key": k1, "path": "recipe.toml"}])
+        );
+        assert_eq!(
+            p["spec"]["containers"][0]["resources"]["requests"]["memory"],
+            "2000"
+        );
+        assert_eq!(
+            p["spec"]["containers"][0]["resources"]["limits"]["memory"],
+            (2000 + CGROUP_EXTRA_BYTES).to_string()
         );
     }
 }

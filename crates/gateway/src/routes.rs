@@ -48,12 +48,19 @@ struct Replica {
     sticky: bool,
 }
 
+struct ModelCache {
+    generation: Option<i64>,
+    name: String,
+    card: Option<serde_json::Value>,
+    variant_cards: HashMap<String, Option<serde_json::Value>>,
+}
+
 #[derive(Default)]
 struct State {
     /// Persistent per instance so least-in-flight balancing sees requests across calls.
     in_flight: HashMap<String, Arc<AtomicUsize>>,
     /// Parse the name and streaming capabilities once per model generation.
-    names: HashMap<String, (Option<i64>, String, Option<serde_json::Value>)>,
+    names: HashMap<String, ModelCache>,
     /// Raw `keys.json` -> decoded keys.
     keys: Option<(String, Vec<DecodedApiKey>)>,
 }
@@ -111,9 +118,34 @@ impl KubeRouteTable {
             let Some(status) = routable(&m) else { continue };
             let uid = m.uid().unwrap_or_default();
             let generation = m.metadata.generation;
-            let (model, card) = match st.names.remove(&uid) {
-                Some((g, name, card)) if g == generation => (name, card),
-                _ => (served_name(&m), realtime_card(&m)),
+            let entry = match st.names.remove(&uid) {
+                Some(cached) if cached.generation == generation => cached,
+                _ => ModelCache {
+                    generation,
+                    name: served_name(&m),
+                    card: realtime_card_for(
+                        m.spec.workload.as_str(),
+                        m.spec.realtime,
+                        &m.spec.recipe.toml,
+                        m.spec.profile.as_deref(),
+                    ),
+                    variant_cards: m
+                        .spec
+                        .variants
+                        .iter()
+                        .map(|v| {
+                            (
+                                v.name.clone(),
+                                realtime_card_for(
+                                    m.spec.workload.as_str(),
+                                    m.spec.realtime,
+                                    &v.recipe.toml,
+                                    v.profile.as_deref(),
+                                ),
+                            )
+                        })
+                        .collect(),
+                },
             };
             let workload = m.spec.workload.as_str().to_owned();
             let sticky = status.sticky_sessions;
@@ -126,9 +158,15 @@ impl KubeRouteTable {
                 else {
                     continue;
                 };
+                let card = r
+                    .variant
+                    .as_deref()
+                    .and_then(|v| entry.variant_cards.get(v))
+                    .cloned()
+                    .unwrap_or_else(|| entry.card.clone());
                 out.push(Replica {
-                    model: model.clone(),
-                    card: card.clone(),
+                    model: entry.name.clone(),
+                    card,
                     workload: workload.clone(),
                     instance_id,
                     state: r.state.clone().unwrap_or_default(),
@@ -136,7 +174,7 @@ impl KubeRouteTable {
                     sticky,
                 });
             }
-            names.insert(uid, (generation, model, card));
+            names.insert(uid, entry);
         }
         st.names = names;
         out
@@ -171,6 +209,21 @@ impl KubeRouteTable {
                 meter: true,
                 sticky: r.sticky,
             });
+        }
+        // `/v1/models` takes the first upstream per model name; put capable running replicas first
+        // while preserving each replica's own `model_card` for per-endpoint routing.
+        let capable = |u: &Upstream| {
+            u.model_card.as_ref().is_some_and(|c| {
+                c.get("speech").and_then(serde_json::Value::as_bool) == Some(true)
+                    || c.get("diarize").and_then(serde_json::Value::as_bool) == Some(true)
+            })
+        };
+        let mut first_of: HashMap<String, usize> = HashMap::new();
+        for i in 0..out.len() {
+            let first = *first_of.entry(out[i].model_name.clone()).or_insert(i);
+            if i != first && capable(&out[i]) && !capable(&out[first]) {
+                out.swap(first, i);
+            }
         }
         out
     }
@@ -261,11 +314,16 @@ fn routable(m: &KindlingModel) -> Option<&ModelStatus> {
     (portal && internal_key && !blocked).then_some(status)
 }
 
-/// The card of a streaming model, from its recipe: transcription may add a diarizer, live voice
-/// is a conversation and speaks when it has a speech model. File-only models have none.
-fn realtime_card(m: &KindlingModel) -> Option<serde_json::Value> {
-    let workload = m.spec.workload.as_str();
-    if !m.spec.realtime
+/// The card of a streaming model, from its active profile (`spec.profile`, else `default_profile`,
+/// else base — never inactive optional profiles): transcription may add a diarizer, live voice is
+/// a conversation and speaks when it has a speech model. File-only models have none.
+fn realtime_card_for(
+    workload: &str,
+    realtime: bool,
+    recipe_toml: &str,
+    profile: Option<&str>,
+) -> Option<serde_json::Value> {
+    if !realtime
         || !matches!(
             workload,
             kindling_api::Workload::TRANSCRIBE | kindling_api::Workload::LIVE
@@ -273,19 +331,22 @@ fn realtime_card(m: &KindlingModel) -> Option<serde_json::Value> {
     {
         return None;
     }
-    let recipe = m.spec.recipe.toml.parse::<toml::Table>().ok()?;
-    let profile = m
-        .spec
-        .profile
-        .as_deref()
-        .or_else(|| recipe.get("default_profile")?.as_str());
-    let extra = resolve_weights(&recipe, profile).extra;
+    let recipe = recipe_toml.parse::<toml::Table>().ok()?;
+    let active_profile = profile.filter(|p| !p.is_empty()).or_else(|| {
+        recipe
+            .get("default_profile")?
+            .as_str()
+            .filter(|p| !p.is_empty())
+    });
+    let resolved = resolve_weights(&recipe, active_profile);
+    let has_extra =
+        |key: &str| resolved.extra.contains_key(key) || resolved.extra_magnets.contains_key(key);
     let mut card = serde_json::json!({"object": "model", "owned_by": "kindling", "realtime": true});
     if workload == kindling_api::Workload::LIVE {
         card["conversation"] = true.into();
-        card["speech"] = extra.contains_key("tts").into();
+        card["speech"] = has_extra("tts").into();
     } else {
-        card["diarize"] = extra.contains_key("diarizer").into();
+        card["diarize"] = has_extra("diarizer").into();
     }
     Some(card)
 }
@@ -983,5 +1044,81 @@ mod tests {
 
         pod0.abort();
         pod1.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_ignores_inactive_profiles_and_advertises_variant_capabilities() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::{Method, Request, StatusCode};
+        use kindling_core::{idle::IdleTracker, metrics::MetricsStore};
+        use kindling_proxy::{ProxyContext, handle_request};
+
+        let diar = "diarizer = \"demo/diar@0123456789abcdef0123456789abcdef01234567\"\n";
+        let inactive_prof = format!("{RECIPE}[profile.opt.weights.extra]\n{diar}");
+        let with_diar = format!("{RECIPE}[weights.extra]\n{diar}");
+
+        // 1. An inactive optional profile with diarizer does NOT make the base replica diarizing.
+        let m_inactive = model(
+            "base-asr",
+            json!({"spec": {"workload": "transcribe", "realtime": true, "servedModelName": "base-asr",
+                "profile": "", "recipe": {"toml": inactive_prof}}}),
+        );
+        // 2. Floating replicas running different variants: replica 0 has no diarizer, replica 1 does.
+        let m_float = model(
+            "float-asr",
+            json!({
+                "spec": {
+                    "workload": "transcribe", "realtime": true, "replicas": 2,
+                    "servedModelName": "float-asr",
+                    "recipe": {"toml": RECIPE},
+                    "variants": [
+                        {"name": "asr/base:plain", "recipe": {"toml": RECIPE}, "memoryBytes": 1000},
+                        {"name": "asr/pro:diar", "recipe": {"toml": with_diar}, "memoryBytes": 2000},
+                    ]
+                },
+                "status": {"replicas": [
+                    {"index": 0, "state": "running", "endpoint": "10.0.0.1:8080", "variant": "asr/base:plain",
+                     "ranks": [{"rank": 0, "instanceId": "rep0"}]},
+                    {"index": 1, "state": "running", "endpoint": "10.0.0.2:8080", "variant": "asr/pro:diar",
+                     "ranks": [{"rank": 0, "instanceId": "rep1"}]},
+                ]}
+            }),
+        );
+        let t = Arc::new(table(vec![m_inactive, m_float]));
+        let eps = t.endpoints().await;
+        let by_id: HashMap<_, _> = eps
+            .iter()
+            .map(|u| (u.instance_id.as_str(), u.model_card.as_ref().unwrap()))
+            .collect();
+        assert_eq!(by_id["base-asr-i0"]["diarize"], false);
+        assert_eq!(by_id["rep0"]["diarize"], false);
+        assert_eq!(by_id["rep1"]["diarize"], true);
+
+        // `/v1/models` advertises `diarize: true` for float-asr (replica 1) and `false` for base-asr.
+        t.settings.send_modify(|s| s.bind = "127.0.0.1".into());
+        let ctx = ProxyContext::with_route_table(
+            Arc::clone(&t) as Arc<dyn RouteTable>,
+            None,
+            MetricsStore::new(),
+            IdleTracker::new(),
+        );
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/models")
+            .body(Full::new(Bytes::new()).map_err(|e| match e {}).boxed())
+            .unwrap();
+        let resp = handle_request(ctx, "127.0.0.1:40000".parse().unwrap(), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let cards: HashMap<_, _> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["id"].as_str().unwrap(), c["diarize"].as_bool()))
+            .collect();
+        assert_eq!(cards.get("base-asr").copied().flatten(), Some(false));
+        assert_eq!(cards.get("float-asr").copied().flatten(), Some(true));
     }
 }

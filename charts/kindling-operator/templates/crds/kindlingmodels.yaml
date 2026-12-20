@@ -333,6 +333,9 @@ spec:
                           minimum: 0.0
                           nullable: true
                           type: integer
+                        sharesHostMemory:
+                          nullable: true
+                          type: boolean
                       type: object
                       x-kubernetes-preserve-unknown-fields: true
                     memoryBytes:

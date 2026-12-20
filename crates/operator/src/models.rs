@@ -185,6 +185,29 @@ fn execution(model: &Value, cluster: &Value) -> Result<(), Reject> {
     Ok(())
 }
 
+fn check_live_tts_agreement(toml: &str, profile: Option<&str>) -> Result<(), Reject> {
+    let Some(table) = toml.parse::<toml::Table>().ok() else {
+        return Ok(());
+    };
+    if profile.is_some() {
+        return Ok(());
+    }
+    let picks: Vec<_> = match table.get("profile").and_then(|p| p.as_table()) {
+        Some(t) if !t.is_empty() => t.keys().map(|k| Some(k.as_str())).collect(),
+        _ => vec![None],
+    };
+    let speech = |p| {
+        let w = resolve_weights(&table, p);
+        w.extra.contains_key("tts") || w.extra_magnets.contains_key("tts")
+    };
+    if picks.iter().any(|p| speech(*p) != speech(picks[0])) {
+        return Err(invalid(
+            "profiles disagree on `[weights.extra].tts`; set `profile`",
+        ));
+    }
+    Ok(())
+}
+
 /// Live Voice: the recipe runs `task = "live"` exactly when the workload is `live` (and then on
 /// one rank), and the model streams (`realtime`), has one combined memory budget and runs on an
 /// engine that has the task. The recipe's own rules (`asr` required, speech knobs only with
@@ -214,18 +237,8 @@ fn live(model: &Value, cluster: &Value, recipe: &ValidatedRecipe) -> Result<(), 
         )));
     }
     // The gateway advertises speech from the recipe, so every profile a start may pick agrees.
-    let table = s(model, "/spec/recipe/toml").and_then(|t| t.parse::<toml::Table>().ok());
-    if let (None, Some(table)) = (profile, table) {
-        let picks: Vec<_> = match table.get("profile").and_then(|p| p.as_table()) {
-            Some(t) if !t.is_empty() => t.keys().map(|k| Some(k.as_str())).collect(),
-            _ => vec![None],
-        };
-        let speech = |p| resolve_weights(&table, p).extra.contains_key("tts");
-        if picks.iter().any(|p| speech(*p) != speech(picks[0])) {
-            return Err(invalid(
-                "profiles disagree on `[weights.extra].tts`; set `profile`",
-            ));
-        }
+    if let Some(toml) = s(model, "/spec/recipe/toml") {
+        check_live_tts_agreement(toml, profile)?;
     }
     Ok(())
 }
@@ -235,20 +248,17 @@ fn validate_variants(model: &Value, workload: &str, ranks: u64) -> Result<(), Re
     if variants.is_empty() {
         return Ok(());
     }
-    if ranks > 1 {
-        return Err(invalid("variants require ranks == 1"));
-    }
-    if workload == "live" {
-        return Err(invalid("variants are not supported for workload live"));
+    if !auto(model) {
+        return Err(invalid("variants require placement.mode Auto"));
     }
     let mut seen = BTreeSet::new();
     for (idx, v) in variants.iter().enumerate() {
         let Some(vname) = s(v, "/name") else {
             return Err(invalid(format!("variants[{idx}] has no name")));
         };
-        if !safe_token(vname, 128) {
+        if !mp::valid_variant_name(vname) {
             return Err(invalid(format!(
-                "variants[{idx}].name `{vname}` must match `^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$`"
+                "variants[{idx}].name `{vname}` must match `^[A-Za-z0-9][A-Za-z0-9._:/-]{{0,127}}$`"
             )));
         }
         if !seen.insert(vname) {
@@ -281,9 +291,12 @@ fn validate_variants(model: &Value, workload: &str, ranks: u64) -> Result<(), Re
                 )));
             }
         }
-        v_recipe
-            .check_workload(workload, v_profile, false)
+        let is_live = v_recipe
+            .check_workload(workload, v_profile, ranks > 1)
             .map_err(|e| invalid(e.message))?;
+        if is_live {
+            check_live_tts_agreement(v_toml, v_profile)?;
+        }
         if n(v, "/memoryBytes").unwrap_or(0) == 0 {
             return Err(invalid(format!("variant `{vname}` needs memoryBytes > 0")));
         }
@@ -337,6 +350,9 @@ fn check(
     validate_variants(model, workload, ranks)?;
     if let Some(msg) = catalog::dependency_error(model) {
         return Err(("missing_speech_codec", msg));
+    }
+    if let Some(msg) = catalog::p2p_error(model, cluster) {
+        return Err(invalid(msg));
     }
     if ranks > 1 {
         if cluster
@@ -2045,6 +2061,17 @@ fn multi(
                 ..verdict("pending")
             };
         }
+        if auto(run.model)
+            && nodes
+                .iter()
+                .any(|node| !crate::placement::replica_variant_ok(run.cluster, run.model, node, r))
+        {
+            return Verdict {
+                reason: Some("no_fit"),
+                message: Some("waiting for compatible nodes".into()),
+                ..verdict("pending")
+            };
+        }
         del(r, &["retryAt"]);
         // All ranks start together or none does: a rank created alone would be lost to its peers.
         // Ranks that already exist are completed regardless, so none is orphaned.
@@ -2296,6 +2323,7 @@ pub async fn reconcile(
     nodes: &[Value],
     models: &mut [Value],
     desired: &Value,
+    published_catalog: &std::collections::BTreeMap<catalog::Key, Value>,
 ) -> anyhow::Result<()> {
     let now = Utc::now().timestamp();
     let pods: Vec<Value> = ctx
@@ -2376,12 +2404,21 @@ pub async fn reconcile(
                     .filter(|p| label(p, mp::LABEL_MODEL) == Some(name(model)) && owned(p, model))
                     .cloned()
                     .collect();
+                let p2p = catalog::p2p_enabled(cluster);
                 let variant_pins = array(&model["spec"]["variants"])
                     .iter()
                     .filter_map(|v| {
                         let vname = v["name"].as_str().filter(|s| !s.is_empty())?;
                         let rep = json!({"variant": vname});
-                        Some((vname.to_string(), catalog::variant_pins(model, Some(&rep))))
+                        Some((
+                            vname.to_string(),
+                            catalog::variant_pins_resolved(
+                                model,
+                                Some(&rep),
+                                p2p,
+                                published_catalog,
+                            ),
+                        ))
                     })
                     .collect();
                 let run = Run {
@@ -2389,7 +2426,12 @@ pub async fn reconcile(
                     cluster,
                     nodes,
                     model,
-                    pins: catalog::pins(model, recipe.pinned_repos.clone()),
+                    pins: catalog::pins_resolved(
+                        model,
+                        recipe.pinned_repos.clone(),
+                        p2p,
+                        published_catalog,
+                    ),
                     variant_pins,
                     now,
                     rollout_busy,
@@ -5187,41 +5229,60 @@ mod tests {
                 "match": {"backend": "rocm"},
             }
         ]);
-        let ok = model(json!({"variants": variants}));
-        assert_eq!(
-            validate(&ok, &cluster(), &nodes(), &Value::Null).err(),
-            None
-        );
+        let c = cluster();
+        let desired = json!({"deployments": [{"deployment_id": "d1"}]});
+        let auto_model = |spec: Value| {
+            let mut m = model(spec);
+            m["metadata"]["labels"] = json!({LABEL_OWNER: OWNER_PORTAL, LABEL_DEPLOYMENT_ID: "d1"});
+            m["metadata"]["ownerReferences"] = json!([{"controller": true, "uid": "cluster"}]);
+            m["spec"]["placement"] = json!({"mode": "Auto"});
+            m["spec"]["memoryBytes"] = json!(20_000_000_000u64);
+            m
+        };
 
-        let multi = model(json!({
-            "ranks": 2,
-            "placement": {"nodes": [["a", "b"]]},
-            "variants": variants,
-        }));
+        // Manual placement rejects non-empty variants.
+        let manual = model(json!({"variants": variants}));
         assert_eq!(
-            validate(&multi, &cluster(), &nodes(), &Value::Null).err(),
+            validate(&manual, &c, &nodes(), &Value::Null).err(),
             Some("invalid_recipe")
         );
+
+        // Auto placement accepts single-rank, multi-rank, canonical v2 variant IDs, and live.
+        let ok = auto_model(json!({"variants": variants}));
+        assert_eq!(validate(&ok, &c, &nodes(), &desired).err(), None);
+
+        let multi = auto_model(json!({
+            "ranks": 2,
+            "variants": [
+                {"name": "clef/cuda-sm_121:v2", "recipe": {"toml": RECIPE}, "memoryBytes": 20_000_000_000u64},
+                {"name": "clef/rocm-gfx1151:v2", "recipe": {"toml": RECIPE}, "memoryBytes": 25_000_000_000u64},
+            ],
+        }));
+        assert_eq!(validate(&multi, &c, &nodes(), &desired).err(), None);
 
         let live_recipe = format!(
             "name = \"talk\"\n[weights]\nhf = \"org/llm@{}\"\n[weights.extra]\nasr = \"org/asr@{}\"\n[serve]\ntask = \"live\"\n",
             "a".repeat(40),
             "b".repeat(40)
         );
-        let live_m = model(json!({
+        let live_m = auto_model(json!({
             "workload": "live",
             "realtime": true,
             "image": "tessera:0.8.0",
-            "memoryBytes": 20_000_000_000u64,
             "recipe": {"toml": live_recipe},
             "variants": [{
-                "name": "talk-spark",
+                "name": "talk/cuda:v2",
                 "recipe": {"toml": live_recipe},
                 "memoryBytes": 20_000_000_000u64,
             }],
         }));
+        assert_eq!(validate(&live_m, &c, &nodes(), &desired).err(), None);
+
+        // Live still rejects ranks > 1 even with variants.
+        let mut live_multi = live_m.clone();
+        live_multi["spec"]["ranks"] = json!(2);
         assert_eq!(
-            validate(&live_m, &cluster(), &nodes(), &Value::Null).err(),
+            validate(&live_multi, &c, &nodes(), &desired).err(),
             Some("invalid_recipe")
         );
     }

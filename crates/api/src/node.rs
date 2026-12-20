@@ -147,6 +147,12 @@ pub struct Inventory {
     pub device_arch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver: Option<String>,
+    /// Machine class reported by `tesserax machine` (e.g. `cuda-sm_121-128g`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    /// Quantized RAM step in GiB reported by `tesserax machine`.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "ramStep")]
+    pub ram_step: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shares_host_memory: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,6 +180,15 @@ pub struct Inventory {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
     pub engine_surface: Option<serde_json::Value>,
+}
+
+/// Whether device memory shares the host RAM pool (`sharesHostMemory`, `host`, or `metal`).
+pub fn shares_host_memory(inv: &Inventory) -> bool {
+    inv.shares_host_memory.unwrap_or(false)
+        || inv
+            .backend
+            .as_deref()
+            .is_some_and(|b| b.eq_ignore_ascii_case("host") || b.eq_ignore_ascii_case("metal"))
 }
 
 /// Static facts of the filesystem under the node agent's `STORE_PATH`; free space is
@@ -378,5 +393,34 @@ mod tests {
             dual,
             catalog_source_pin_hash("a--b", "rev1", None, None, Some(&m))
         );
+    }
+
+    #[test]
+    fn inventory_class_ram_step_and_shares_host_memory() {
+        let inv: Inventory = serde_json::from_str(
+            r#"{"backend":"metal","class":"metal-apple9-128g","ramStep":128}"#,
+        )
+        .unwrap();
+        assert_eq!(inv.class.as_deref(), Some("metal-apple9-128g"));
+        assert_eq!(inv.ram_step, Some(128));
+        assert!(shares_host_memory(&inv));
+        let v = serde_json::to_value(&inv).unwrap();
+        assert_eq!(v["class"], "metal-apple9-128g");
+        assert_eq!(v["ramStep"], 128);
+
+        let discrete = Inventory {
+            backend: Some("cuda".into()),
+            shares_host_memory: Some(false),
+            ..Default::default()
+        };
+        assert!(!shares_host_memory(&discrete));
+        let dv = serde_json::to_value(&discrete).unwrap();
+        assert!(dv.get("class").is_none() && dv.get("ramStep").is_none());
+
+        let host = Inventory {
+            backend: Some("host".into()),
+            ..Default::default()
+        };
+        assert!(shares_host_memory(&host));
     }
 }

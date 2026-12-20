@@ -54,6 +54,16 @@ pub fn class<'a>(spec: &'a Value, node: &Value) -> &'a Value {
         .unwrap_or(&Value::Null)
 }
 
+/// Whether a node inventory JSON object shares host memory (`sharesHostMemory`, `host`, or `metal`).
+pub fn shares_host_memory(inv: &Value) -> bool {
+    let parsed = kindling_api::Inventory {
+        shares_host_memory: inv["sharesHostMemory"].as_bool(),
+        backend: inv["backend"].as_str().map(str::to_owned),
+        ..Default::default()
+    };
+    kindling_api::shares_host_memory(&parsed)
+}
+
 fn resource(kind: &str) -> ApiResource {
     let (group, version) = match kind {
         "Deployment" | "DaemonSet" => ("apps", "v1"),

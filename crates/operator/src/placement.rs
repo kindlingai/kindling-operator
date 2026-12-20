@@ -67,7 +67,7 @@ impl Node {
         let cls = class(spec, node);
         let backend = inv["backend"].as_str().unwrap_or_default().to_lowercase();
         let is_host = backend == "host";
-        let shares = inv["sharesHostMemory"].as_bool().unwrap_or(false) || is_host;
+        let shares = crate::shares_host_memory(inv);
         let host = inv["hostMemoryBytes"].as_u64().filter(|h| *h > 0);
         let total = inv["deviceMemoryBytes"]
             .as_u64()
@@ -104,13 +104,15 @@ impl Node {
         let rdma_net = status["net"]["interfaces"]
             .as_array()
             .filter(|_| !no_rdma)
-            .and_then(|ifs| ifs.iter().find(|i| !array(&i["rdma"]).is_empty()))
-            .map(|i| {
-                i["addrs"]
-                    .get(0)
-                    .and_then(Value::as_str)
-                    .and_then(ipv4_network)
-                    .unwrap_or_default()
+            .and_then(|ifs| {
+                ifs.iter()
+                    .filter(|i| !array(&i["rdma"]).is_empty())
+                    .find_map(|i| {
+                        array(&i["addrs"])
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .find_map(ipv4_network)
+                    })
             });
         Self {
             name: name(node).to_string(),
@@ -332,6 +334,16 @@ fn hardware_mismatch(
         && n.host.is_none_or(|host| host < min)
     {
         return Some(format!("host memory < {}", fmt_gib(min)));
+    }
+    if let Some(want_shares) = m["sharesHostMemory"]
+        .as_bool()
+        .or_else(|| m["shares_host_memory"].as_bool())
+        && n.shares_host != want_shares
+    {
+        return Some(format!(
+            "shares_host_memory {} (need {want_shares})",
+            n.shares_host
+        ));
     }
     if let Some(reason) = min_tesserax_mismatch(min_tesserax, engine) {
         return Some(reason);
@@ -1038,9 +1050,23 @@ pub fn place(
         let eligible: Vec<usize> = (0..infos.len())
             .filter(|i| eligible_map.contains_key(i))
             .collect();
-        match choose(req, &infos, eligible.clone()) {
-            Some(chosen) => {
-                let variant = &req.variants[eligible_map[&chosen[0]]];
+        let picked = if req.ranks == 1 {
+            choose(req, &infos, eligible.clone()).map(|chosen| (eligible_map[&chosen[0]], chosen))
+        } else {
+            req.variants.iter().enumerate().find_map(|(vi, v)| {
+                let v_elig: Vec<usize> = (0..infos.len())
+                    .filter(|&i| {
+                        !failed.contains(&infos[i].name)
+                            && !hosts_other(&hosts, t.model, i, None)
+                            && variant_fits(req, v, &infos[i], t.index, false)
+                    })
+                    .collect();
+                choose(req, &infos, v_elig).map(|chosen| (vi, chosen))
+            })
+        };
+        match picked {
+            Some((vi, chosen)) => {
+                let variant = &req.variants[vi];
                 assign_replica(
                     entry, req, variant, &t, &chosen, &mut infos, &mut hosts, now,
                 );
@@ -1062,9 +1088,7 @@ pub fn place(
                 ) {
                     let entry = &mut models[t.model]["status"]["replicas"][t.pos];
                     match outcome {
-                        RebalanceOutcome::Placed(chosen) => {
-                            let vi = fits(req, &infos[chosen[0]], t.index, false)
-                                .expect("placed target fits");
+                        RebalanceOutcome::Placed(vi, chosen) => {
                             assign_replica(
                                 entry,
                                 req,
@@ -1238,6 +1262,22 @@ fn sync_replicas(
             && ranks
                 .iter()
                 .any(|r| r["node"].as_str().is_none_or(hard_lost));
+        let rank_infos: Vec<&Node> = ranks
+            .iter()
+            .filter_map(|r| {
+                r["node"]
+                    .as_str()
+                    .and_then(|n| idx.get(n))
+                    .map(|&i| &infos[i])
+            })
+            .collect();
+        let homogeneous = rank_infos.len() == ranks.len()
+            && rank_infos
+                .iter()
+                .map(|n| (n.class.as_str(), n.rdma_net.as_deref()))
+                .collect::<HashSet<_>>()
+                .len()
+                <= 1;
         // A pinned replica whose model just gained `variants` adopts the first matching variant in
         // place only when its recipe, profile and knobs equal the top-level ones already running.
         if has_variants
@@ -1245,16 +1285,13 @@ fn sync_replicas(
             && !rank_count_changed
             && !crashed
             && !any_hard_lost
+            && homogeneous
             && e["variant"].as_str().is_none_or(str::is_empty)
-            && let Some(info) = ranks[0]["node"]
-                .as_str()
-                .and_then(|n| idx.get(n))
-                .map(|&i| &infos[i])
-            && let Some((vi, v)) = req
-                .variants
-                .iter()
-                .enumerate()
-                .find(|(_, v)| req.variant_hardware_mismatch(v, info).is_none())
+            && let Some((vi, v)) = req.variants.iter().enumerate().find(|(_, v)| {
+                rank_infos
+                    .iter()
+                    .all(|info| req.variant_hardware_mismatch(v, info).is_none())
+            })
             && variant_matches_top_level(model, &array(&model["spec"]["variants"])[vi])
             && let Some(vname) = &v.name
         {
@@ -1279,11 +1316,11 @@ fn sync_replicas(
             .unwrap_or(0)
         };
         let any_soft_move = !ranks.is_empty()
-            && ranks.iter().any(|r| {
+            && (ranks.iter().any(|r| {
                 r["node"]
                     .as_str()
                     .is_some_and(|n| soft_move(n) || !variant_ok(&e, n))
-            });
+            }) || (has_variants && ranks.len() > 1 && !homogeneous));
         let any_host_grew = !ranks.is_empty()
             && ranks.iter().enumerate().any(|(rk, r)| {
                 r["node"]
@@ -1652,28 +1689,42 @@ fn assignments(model: &Value) -> Vec<Assignment> {
     out
 }
 
-/// Returns the index of the first variant of `req` that fits on `n` right now, or `None`.
-/// For an HA successor (`successor == true`), its slot is never treated as already held.
-fn fits(req: &Req, n: &Node, replica: usize, successor: bool) -> Option<usize> {
-    let (Some(total), Some(free)) = (n.total, n.free_now()) else {
-        return None;
-    };
-    if !n.usable || !req.class_ok(&n.class) {
-        return None;
+fn node_ready_for_replica(req: &Req, n: &Node, replica: usize, successor: bool) -> bool {
+    if n.total.is_none() || n.free_now().is_none() || !n.usable || !req.class_ok(&n.class) {
+        return false;
     }
     if !n.resource.is_empty() {
         let held = !successor && (0..req.ranks).any(|r| n.pods.contains(&req.pod_key(replica, r)));
         if n.base_used + n.pods.len() as i64 + i64::from(!held) > n.slots {
-            return None;
+            return false;
         }
     }
-    req.variants.iter().position(|v| {
-        let need = v.budget.saturating_add(n.headroom);
-        req.variant_hardware_mismatch(v, n).is_none()
-            && n.alloc.saturating_add(need) <= total
-            && need <= free
-            && n.host_fits(v.host_budget)
-    })
+    true
+}
+
+fn variant_fits(req: &Req, v: &Variant, n: &Node, replica: usize, successor: bool) -> bool {
+    if !node_ready_for_replica(req, n, replica, successor) {
+        return false;
+    }
+    let (Some(total), Some(free)) = (n.total, n.free_now()) else {
+        return false;
+    };
+    let need = v.budget.saturating_add(n.headroom);
+    req.variant_hardware_mismatch(v, n).is_none()
+        && n.alloc.saturating_add(need) <= total
+        && need <= free
+        && n.host_fits(v.host_budget)
+}
+
+/// Returns the index of the first variant of `req` that fits on `n` right now, or `None`.
+/// For an HA successor (`successor == true`), its slot is never treated as already held.
+fn fits(req: &Req, n: &Node, replica: usize, successor: bool) -> Option<usize> {
+    if !node_ready_for_replica(req, n, replica, successor) {
+        return None;
+    }
+    req.variants
+        .iter()
+        .position(|v| variant_fits(req, v, n, replica, successor))
 }
 
 /// Picks the nodes of one replica from the eligible ones: the freest node for a single box,
@@ -1688,13 +1739,11 @@ fn choose(req: &Req, infos: &[Node], mut eligible: Vec<usize>) -> Option<Vec<usi
     if req.ranks == 1 {
         return eligible.first().map(|&i| vec![i]);
     }
-    let mut groups: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+    let mut groups: BTreeMap<(&str, Option<&str>), Vec<usize>> = BTreeMap::new();
     for i in eligible {
-        let net = infos[i]
-            .rdma_net
-            .as_deref()
-            .filter(|_| req.rdma)
-            .unwrap_or_default();
+        let net = (req.rdma || req.has_variants())
+            .then_some(infos[i].rdma_net.as_deref())
+            .flatten();
         groups.entry((&infos[i].class, net)).or_default().push(i);
     }
     let mut picked: Vec<usize> = groups.into_values().find(|g| g.len() >= req.ranks)?;
@@ -1736,7 +1785,7 @@ struct Victim {
 }
 
 enum RebalanceOutcome {
-    Placed(Vec<usize>),
+    Placed(usize, Vec<usize>),
     Waiting(String),
 }
 
@@ -1902,7 +1951,7 @@ fn try_rebalance(
 
     // Group candidate nodes (already eligible OR physically capable of hosting a variant of `req`)
     // by `(class, rdma_net)` for multi-rank models, or individually for single-rank models.
-    let mut candidates: Vec<usize> = (0..infos.len())
+    let candidates: Vec<usize> = (0..infos.len())
         .filter(|&i| {
             let n = &infos[i];
             n.usable
@@ -1925,113 +1974,121 @@ fn try_rebalance(
         return None;
     }
 
-    // For each candidate node, determine the minimal victim indices on that node needed for a
-    // matching variant of `req` to fit once those victims leave.
-    let eligible_set: HashSet<usize> = eligible.iter().copied().collect();
-    let mut needed_on: HashMap<usize, Vec<usize>> = HashMap::new();
-    for &i in &candidates {
-        if eligible_set.contains(&i) {
-            needed_on.insert(i, vec![]);
-            continue;
-        }
+    // For each `(variant_idx, node_idx)`, find the minimal victims on `node_idx` needed for `tv`.
+    let needed_for_variant = |tv: &Variant, i: usize| -> Option<Vec<usize>> {
         let n = &infos[i];
-        for tv in req.variants.iter().filter(|tv| {
-            req.variant_hardware_mismatch(tv, n).is_none()
-                && n.total
-                    .is_some_and(|tot| tv.budget.saturating_add(n.headroom) <= tot)
-                && (n.shares_host
-                    || tv.host_budget == 0
-                    || (n.host_free.is_some() && n.host.is_none_or(|tot| tv.host_budget <= tot)))
-        }) {
-            let mut picked = vec![];
-            let mut freed_bytes = 0u64;
-            let mut freed_host_bytes = 0u64;
-            let mut freed_host_fresh = 0u64;
-            let mut freed_slots = 0i64;
-            for (vi, v) in victims.iter().enumerate() {
-                if v.node != i || v.budget >= tv.budget {
-                    continue;
-                }
-                // When VRAM and GPU slots already fit, only discrete host RAM is short;
-                // evicting a zero-host-budget victim cannot help and could break relocation.
-                if v.host_budget == 0
-                    && vram_and_slots_fit_projected(req, tv, n, t.index, freed_bytes, freed_slots)
-                {
-                    continue;
-                }
-                picked.push(vi);
-                freed_bytes = freed_bytes.saturating_add(v.budget);
-                freed_host_bytes = freed_host_bytes.saturating_add(v.host_budget);
-                if v.fresh_host {
-                    freed_host_fresh = freed_host_fresh.saturating_add(v.host_budget);
-                }
-                freed_slots += 1;
-                if variant_fits_projected(
-                    req,
-                    tv,
-                    n,
-                    t.index,
-                    freed_bytes,
-                    freed_host_bytes,
-                    freed_host_fresh,
-                    freed_slots,
-                ) {
-                    needed_on.insert(i, picked);
+        if variant_fits(req, tv, n, t.index, false) {
+            return Some(vec![]);
+        }
+        if req.variant_hardware_mismatch(tv, n).is_some()
+            || !n
+                .total
+                .is_some_and(|tot| tv.budget.saturating_add(n.headroom) <= tot)
+            || (!n.shares_host
+                && tv.host_budget > 0
+                && (n.host_free.is_none() || n.host.is_some_and(|tot| tv.host_budget > tot)))
+        {
+            return None;
+        }
+        let mut picked = vec![];
+        let mut freed_bytes = 0u64;
+        let mut freed_host_bytes = 0u64;
+        let mut freed_host_fresh = 0u64;
+        let mut freed_slots = 0i64;
+        for (vi, v) in victims.iter().enumerate() {
+            if v.node != i || v.budget >= tv.budget {
+                continue;
+            }
+            // When VRAM and GPU slots already fit, only discrete host RAM is short;
+            // evicting a zero-host-budget victim cannot help and could break relocation.
+            if v.host_budget == 0
+                && vram_and_slots_fit_projected(req, tv, n, t.index, freed_bytes, freed_slots)
+            {
+                continue;
+            }
+            picked.push(vi);
+            freed_bytes = freed_bytes.saturating_add(v.budget);
+            freed_host_bytes = freed_host_bytes.saturating_add(v.host_budget);
+            if v.fresh_host {
+                freed_host_fresh = freed_host_fresh.saturating_add(v.host_budget);
+            }
+            freed_slots += 1;
+            if variant_fits_projected(
+                req,
+                tv,
+                n,
+                t.index,
+                freed_bytes,
+                freed_host_bytes,
+                freed_host_fresh,
+                freed_slots,
+            ) {
+                return Some(picked);
+            }
+        }
+        None
+    };
+
+    // Build candidate target sets `(moves, variant_idx, targets, per_node_victims)`.
+    let eligible_set: HashSet<usize> = eligible.iter().copied().collect();
+    type TargetSet = (usize, usize, Vec<usize>, HashMap<usize, Vec<usize>>);
+    let mut target_sets: Vec<TargetSet> = vec![];
+    if req.ranks == 1 {
+        for &i in &candidates {
+            if eligible_set.contains(&i) {
+                continue;
+            }
+            for (tvi, tv) in req.variants.iter().enumerate() {
+                if let Some(picked) = needed_for_variant(tv, i) {
+                    target_sets.push((picked.len(), tvi, vec![i], [(i, picked)].into()));
                     break;
                 }
             }
-            if needed_on.contains_key(&i) {
-                break;
-            }
-        }
-    }
-    candidates.retain(|i| needed_on.contains_key(i));
-    if candidates.len() < req.ranks {
-        return None;
-    }
-
-    // Build candidate target sets: each single node for ranks==1, or the best `req.ranks` nodes
-    // (fewest moves first, then freest) within each `(class, rdma_net)` group for ranks>1.
-    let mut target_sets: Vec<(usize, Vec<usize>)> = vec![];
-    if req.ranks == 1 {
-        for i in candidates {
-            target_sets.push((needed_on[&i].len(), vec![i]));
         }
     } else {
-        let mut groups: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
-        for i in candidates {
-            let net = infos[i]
-                .rdma_net
-                .as_deref()
-                .filter(|_| req.rdma)
-                .unwrap_or_default();
-            groups.entry((&infos[i].class, net)).or_default().push(i);
-        }
-        for mut group in groups.into_values() {
-            if group.len() < req.ranks {
-                continue;
+        for (tvi, tv) in req.variants.iter().enumerate() {
+            let mut needed_on: HashMap<usize, Vec<usize>> = HashMap::new();
+            for &i in &candidates {
+                if let Some(picked) = needed_for_variant(tv, i) {
+                    needed_on.insert(i, picked);
+                }
             }
-            group.sort_by(|&a, &b| {
-                needed_on[&a]
-                    .len()
-                    .cmp(&needed_on[&b].len())
-                    .then_with(|| infos[b].free_now().cmp(&infos[a].free_now()))
-                    .then_with(|| infos[a].name.cmp(&infos[b].name))
-            });
-            group.truncate(req.ranks);
-            let moves: usize = group.iter().map(|i| needed_on[i].len()).sum();
-            target_sets.push((moves, group));
+            let mut groups: BTreeMap<(&str, Option<&str>), Vec<usize>> = BTreeMap::new();
+            for &i in needed_on.keys() {
+                let net = (req.rdma || req.has_variants())
+                    .then_some(infos[i].rdma_net.as_deref())
+                    .flatten();
+                groups.entry((&infos[i].class, net)).or_default().push(i);
+            }
+            for mut group in groups.into_values() {
+                if group.len() < req.ranks {
+                    continue;
+                }
+                group.sort_by(|&a, &b| {
+                    needed_on[&a]
+                        .len()
+                        .cmp(&needed_on[&b].len())
+                        .then_with(|| infos[b].free_now().cmp(&infos[a].free_now()))
+                        .then_with(|| infos[a].name.cmp(&infos[b].name))
+                });
+                group.truncate(req.ranks);
+                let moves: usize = group.iter().map(|i| needed_on[i].len()).sum();
+                let picked: HashMap<usize, Vec<usize>> =
+                    group.iter().map(|&i| (i, needed_on[&i].clone())).collect();
+                target_sets.push((moves, tvi, group, picked));
+            }
         }
     }
     target_sets.sort_by(|a, b| {
         a.0.cmp(&b.0).then_with(|| {
-            let fa: u64 = a.1.iter().filter_map(|&i| infos[i].free_now()).sum();
-            let fb: u64 = b.1.iter().filter_map(|&i| infos[i].free_now()).sum();
+            let fa: u64 = a.2.iter().filter_map(|&i| infos[i].free_now()).sum();
+            let fb: u64 = b.2.iter().filter_map(|&i| infos[i].free_now()).sum();
             fb.cmp(&fa)
         })
     });
 
     struct RebalancePlan {
+        variant_idx: usize,
         targets: Vec<usize>,
         /// `(victim_idx, dest_node_idx, dest_variant_idx)`
         relocations: Vec<(usize, usize, usize)>,
@@ -2040,7 +2097,7 @@ fn try_rebalance(
     // Try each candidate target set and verify every evicted victim can be re-homed right now
     // onto a node outside the target set.
     let mut plan: Option<RebalancePlan> = None;
-    for (moves, targets) in target_sets {
+    for (moves, tvi, targets, needed_on) in target_sets {
         if moves == 0 {
             continue;
         }
@@ -2097,6 +2154,7 @@ fn try_rebalance(
         }
         if ok && !relocations.is_empty() {
             plan = Some(RebalancePlan {
+                variant_idx: tvi,
                 targets,
                 relocations,
             });
@@ -2105,6 +2163,7 @@ fn try_rebalance(
     }
 
     let RebalancePlan {
+        variant_idx,
         mut targets,
         relocations,
     } = plan?;
@@ -2177,9 +2236,9 @@ fn try_rebalance(
     // place the replica now; otherwise wait for evicted pods to exit and release live VRAM.
     if targets
         .iter()
-        .all(|&i| fits(req, &infos[i], t.index, false).is_some())
+        .all(|&i| variant_fits(req, &req.variants[variant_idx], &infos[i], t.index, false))
     {
-        Some(RebalanceOutcome::Placed(targets))
+        Some(RebalanceOutcome::Placed(variant_idx, targets))
     } else {
         Some(RebalanceOutcome::Waiting(truncate_message(format!(
             "Rebalancing: moving {} to free space",
@@ -5538,5 +5597,85 @@ mod tests {
         run(&mut ns_11e, &mut ms_11e, &[], &[]);
         assert_eq!(node_of(&ms_11e[1], 0, 0).as_deref(), Some("gpu-f0"));
         assert_eq!(ns_11e[1]["status"]["allocatedBytes"], json!(20 * GIB));
+    }
+
+    #[test]
+    fn shares_host_memory_match_and_multi_rank_floating_homogeneity() {
+        // 1. VariantMatch sharesHostMemory separates unified (incl. metal) from discrete GPUs.
+        let mut discrete = node("d1", 100, "10.0.0.1");
+        discrete["status"]["inventory"]["sharesHostMemory"] = json!(false);
+        let mut metal = node("m1", 100, "10.0.0.2");
+        metal["status"]["inventory"]["backend"] = json!("metal");
+        metal["status"]["inventory"]["sharesHostMemory"] = json!(false);
+        let mut m = float_model(
+            "m",
+            2,
+            json!([
+                {"name": "m/unified:v2", "memoryBytes": 20 * GIB, "recipe": {"toml": "x"},
+                 "match": {"sharesHostMemory": true}},
+                {"name": "m/discrete:v2", "memoryBytes": 20 * GIB, "recipe": {"toml": "x"},
+                 "match": {"sharesHostMemory": false}},
+            ]),
+        );
+        let mut ns = vec![discrete, metal];
+        let mut ms = vec![m.clone()];
+        run(&mut ns, &mut ms, &[], &[]);
+        let by_node: HashMap<_, _> = (0..2)
+            .map(|r| {
+                (
+                    node_of(&ms[0], r, 0).unwrap(),
+                    ms[0]["status"]["replicas"][r]["variant"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(by_node["m1"], "m/unified:v2");
+        assert_eq!(by_node["d1"], "m/discrete:v2");
+
+        // 2. Empty RDMA CIDR list yields rdma_net = None (not Some("")), so requires-rdma rejects it.
+        let mut a = node("a", 100, "10.0.0.1");
+        let mut b = node("b", 100, "10.0.0.2");
+        a["status"]["net"] =
+            json!({"interfaces": [{"name": "e", "addrs": [], "rdma": ["mlx5_0"]}]});
+        b["status"]["net"] =
+            json!({"interfaces": [{"name": "e", "addrs": [], "rdma": ["mlx5_0"]}]});
+        let mut rdma_m = model("r", 20, 1);
+        rdma_m["spec"]["ranks"] = json!(2);
+        rdma_m["metadata"]["annotations"] = json!({REQUIRES_RDMA: "true"});
+        let mut ns = vec![a.clone(), b.clone()];
+        let mut ms = vec![rdma_m];
+        run(&mut ns, &mut ms, &[], &[]);
+        assert_eq!(node_of(&ms[0], 0, 0), None);
+
+        // 3. Multi-rank floating requires homogeneous (class, rdma_net) and matching variant across ranks.
+        let net = |cidr: &str| json!({"interfaces": [{"name": "e", "addrs": [cidr], "rdma": ["mlx5_0"]}]});
+        let mut n1 = node("n1", 100, "10.0.0.1");
+        let mut n2 = node("n2", 100, "10.0.0.2");
+        let mut n3 = node("n3", 100, "10.0.0.3");
+        n1["status"]["net"] = net("192.168.1.1/24");
+        n2["status"]["net"] = net("192.168.2.2/24");
+        n3["status"]["net"] = net("192.168.2.3/24");
+        n1["status"]["inventory"]["device"] = json!("NVIDIA GB10");
+        n2["status"]["inventory"]["device"] = json!("NVIDIA RTX");
+        n3["status"]["inventory"]["device"] = json!("NVIDIA RTX");
+        m = float_model(
+            "mf",
+            1,
+            json!([
+                {"name": "mf/gb10:v2", "memoryBytes": 20 * GIB, "recipe": {"toml": "x"},
+                 "match": {"device_match": "GB10"}},
+                {"name": "mf/rtx:v2", "memoryBytes": 20 * GIB, "recipe": {"toml": "x"},
+                 "match": {"device_match": "RTX"}},
+            ]),
+        );
+        m["spec"]["ranks"] = json!(2);
+        let mut ns = vec![n1, n2, n3];
+        let mut ms = vec![m];
+        run(&mut ns, &mut ms, &[], &[]);
+        assert_eq!(ms[0]["status"]["replicas"][0]["variant"], "mf/rtx:v2");
+        assert_eq!(node_of(&ms[0], 0, 0).as_deref(), Some("n2"));
+        assert_eq!(node_of(&ms[0], 0, 1).as_deref(), Some("n3"));
     }
 }
