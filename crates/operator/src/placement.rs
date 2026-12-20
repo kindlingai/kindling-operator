@@ -1219,6 +1219,12 @@ fn sync_replicas(
         if !ha {
             object(&mut e).remove("next");
         }
+        if e["state"].as_str() != Some("running")
+            && e["startSeq"].as_u64().is_some_and(|q| q != start_seq)
+        {
+            object(&mut e).remove("failedNodes");
+            object(&mut e).remove("next");
+        }
         let ranks = array(&e["ranks"]).to_vec();
         let crashed = want_ranks == 1
             && e["state"] == "failed"
@@ -1516,8 +1522,13 @@ fn assignments(model: &Value) -> Vec<Assignment> {
             e["state"].as_str() != Some("running")
                 && e["startSeq"].as_u64().is_some_and(|q| q != start_seq)
         });
+        let recoverable_fail = entry.is_some_and(|e| {
+            e["state"].as_str() == Some("failed") && e["reason"].as_str() == Some("no_free_port")
+        });
         if entry.is_some_and(|e| {
-            matches!(e["state"].as_str(), Some("failed" | "stopped")) && !restarting
+            matches!(e["state"].as_str(), Some("failed" | "stopped"))
+                && !restarting
+                && !recoverable_fail
         }) {
             continue;
         }
@@ -5390,6 +5401,7 @@ mod tests {
         mr_fail["spec"]["hostMemoryBytes"] = json!(40 * GIB);
         mr_fail["status"] = json!({"replicas": [{
             "index": 0, "startSeq": 1, "state": "failed", "reason": "rank_exit",
+            "failedNodes": ["gpu-f0", "gpu-f1"],
             "ranks": [
                 {"rank": 0, "node": "gpu-f0", "pod": "mr-fail-0-0", "instanceId": "f0"},
                 {"rank": 1, "node": "gpu-f1", "pod": "mr-fail-0-1", "instanceId": "f1"}
@@ -5413,12 +5425,13 @@ mod tests {
         mr_grow["spec"]["hostMemoryBytes"] = json!(40 * GIB);
         mr_grow["status"] = json!({"replicas": [{
             "index": 0, "startSeq": 1, "state": "failed", "reason": "rank_exit",
+            "failedNodes": ["gpu-f0", "gpu-small"],
             "ranks": [
                 {"rank": 0, "node": "gpu-f0", "pod": "mr-grow-0-0", "instanceId": "g0"},
                 {"rank": 1, "node": "gpu-small", "pod": "mr-grow-0-1", "instanceId": "g1"}
             ]
         }]});
-        let mut ns_11b = vec![f0, f_small, f1];
+        let mut ns_11b = vec![f0.clone(), f_small.clone(), f1.clone()];
         let mut ms_11b = vec![mr_grow];
         run(&mut ns_11b, &mut ms_11b, &[], &[]);
         let moved: HashSet<_> = [
@@ -5431,5 +5444,27 @@ mod tests {
             moved,
             HashSet::from(["gpu-f0".to_string(), "gpu-f1".to_string()])
         );
+
+        // (c) Recoverable non-sticky failure (`no_free_port` with unchanged `startSeq` and empty
+        //     `failedNodes`) still reserves and validates host memory in the same pass.
+        let mut mr_port = model("mr-port", 20, 1);
+        mr_port["spec"]["ranks"] = json!(2);
+        mr_port["spec"]["startSeq"] = json!(1);
+        mr_port["spec"]["hostMemoryBytes"] = json!(40 * GIB);
+        mr_port["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "failed", "reason": "no_free_port",
+            "ranks": [
+                {"rank": 0, "node": "gpu-f0", "pod": "mr-port-0-0", "instanceId": "p0"},
+                {"rank": 1, "node": "gpu-f1", "pod": "mr-port-0-1", "instanceId": "p1"}
+            ]
+        }]});
+        let mut comp_c = model("comp-c", 20, 1);
+        comp_c["spec"]["hostMemoryBytes"] = json!(40 * GIB);
+        let mut ns_11c = vec![f0, f1];
+        let mut ms_11c = vec![mr_port, comp_c];
+        run(&mut ns_11c, &mut ms_11c, &[], &[]);
+        assert_eq!(node_of(&ms_11c[0], 0, 0).as_deref(), Some("gpu-f0"));
+        assert_eq!(node_of(&ms_11c[0], 0, 1).as_deref(), Some("gpu-f1"));
+        assert_eq!(node_of(&ms_11c[1], 0, 0), None);
     }
 }
