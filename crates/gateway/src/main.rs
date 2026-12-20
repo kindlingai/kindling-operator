@@ -24,11 +24,10 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use k8s_openapi::api::core::v1::Secret;
-use kindling::{
-    metrics::{MetricsStore, now_epoch_ms},
-    proxy::{DEFAULT_MAX_MULTIPART_BODY_BYTES, IdleTracker, ProxyContext, RetryPolicy, run_proxy},
-};
 use kindling_api::{KindlingModel, LABEL_OWNER, OWNER_PORTAL};
+use kindling_core::idle::IdleTracker;
+use kindling_core::metrics::{MetricsStore, now_epoch_ms};
+use kindling_proxy::{DEFAULT_MAX_MULTIPART_BODY_BYTES, ProxyContext, RetryPolicy, run_proxy};
 use kube::{
     Api, Client, Resource,
     runtime::{WatchStreamExt, reflector, watcher},
@@ -318,7 +317,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kindling::proxy::RouteTable;
+    use kindling_proxy::RouteTable;
 
     fn admin(synced: bool) -> Admin {
         let (m, _) = reflector::store::<KindlingModel>();

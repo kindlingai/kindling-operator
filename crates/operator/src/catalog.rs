@@ -130,7 +130,7 @@ fn needed_pins_of(toml: &str, profile: Option<&str>, all: Vec<(String, String)>)
         let magnet = valid_recipe_magnet(resolved.magnet);
         let mut pins: Vec<RecipePin> = Vec::new();
         if let Some(hf) = resolved.hf
-            && let Some((repo, rev)) = kindling::recipe::parse_pinned_hf_parts(hf)
+            && let Some((repo, rev)) = kindling_core::recipe::parse_pinned_hf_parts(hf)
         {
             pins.push(RecipePin {
                 repo: repo.to_string(),
@@ -139,7 +139,7 @@ fn needed_pins_of(toml: &str, profile: Option<&str>, all: Vec<(String, String)>)
             });
         }
         for spec in resolved.extra.into_values() {
-            if let Some((repo, rev)) = kindling::recipe::parse_pinned_hf_parts(spec)
+            if let Some((repo, rev)) = kindling_core::recipe::parse_pinned_hf_parts(spec)
                 && !pins.iter().any(|p| p.repo == repo && p.revision == rev)
             {
                 pins.push(RecipePin {
@@ -160,7 +160,7 @@ fn needed_pins_of(toml: &str, profile: Option<&str>, all: Vec<(String, String)>)
         for p in profiles {
             let resolved = resolve_weights(&recipe, p);
             if let (Some(hf), Some(m)) = (resolved.hf, valid_recipe_magnet(resolved.magnet))
-                && let Some((repo, rev)) = kindling::recipe::parse_pinned_hf_parts(hf)
+                && let Some((repo, rev)) = kindling_core::recipe::parse_pinned_hf_parts(hf)
             {
                 magnets
                     .entry((repo.to_string(), rev.to_string()))
@@ -212,14 +212,14 @@ fn dependency_error_of(toml: &str, profile: Option<&str>) -> Option<String> {
             .into_iter()
             .flatten()
             .find_map(|spec| {
-                let repo = kindling::recipe::parse_pinned_hf_parts(spec)?.0;
+                let repo = kindling_core::recipe::parse_pinned_hf_parts(spec)?.0;
                 let lower = repo.rsplit('/').next()?.to_ascii_lowercase();
                 if !lower.contains("qwen3-tts") || lower.contains("tokenizer") {
                     return None;
                 }
                 let codec = extra
                     .get("codec_path")
-                    .and_then(|s| kindling::recipe::parse_pinned_hf_parts(s));
+                    .and_then(|s| kindling_core::recipe::parse_pinned_hf_parts(s));
                 match codec {
                     Some((r, _)) if r == TTS_TOKENIZER => None,
                     Some((r, _)) => Some(format!(
@@ -260,7 +260,7 @@ fn variant_entries(
 ) -> Vec<(Key, Value)> {
     let v = crate::model_pod::variant_of(model, replica);
     let all = all.unwrap_or_else(|| {
-        kindling::recipe::validate_recipe(v.toml())
+        kindling_core::recipe::validate_recipe(v.toml())
             .ok()
             .map(|r| r.pinned_repos)
             .unwrap_or_default()
@@ -368,7 +368,9 @@ fn prewarm_recipe_entries(
     toml: &str,
     profile: Option<&str>,
 ) -> Option<Vec<(Key, Value)>> {
-    let all = kindling::recipe::validate_recipe(toml).ok()?.pinned_repos;
+    let all = kindling_core::recipe::validate_recipe(toml)
+        .ok()?
+        .pinned_repos;
     let profile = profile.filter(|s| !s.is_empty());
     if let Some(profile) = profile {
         toml.parse::<toml::Table>()
@@ -652,7 +654,7 @@ pub async fn sync(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kindling::recipe::validate_recipe;
+    use kindling_core::recipe::validate_recipe;
     #[test]
     fn explicit_profile_narrows_the_download_set() {
         let pin = |c: char| format!("org/{c}@{}", c.to_string().repeat(40));

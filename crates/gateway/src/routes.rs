@@ -14,15 +14,17 @@ use std::{
 
 use futures::future::BoxFuture;
 use k8s_openapi::api::core::v1::Secret;
-use kindling::{
-    proto::{ApiKeyEntry, DesiredSettings, HealthInstance, InstanceState, RouterSpec},
-    proxy::{RouteTable, Upstream},
-    recipe::validate_recipe,
-    supervisor::{DecodedApiKey, decode_api_keys},
-};
 use kindling_api::{
     KindlingModel, LABEL_DEPLOYMENT_ID, LABEL_OWNER, ModelStatus, OWNER_PORTAL, resolve_weights,
 };
+use kindling_core::{
+    proto::{
+        ApiKeyEntry, DecodedApiKey, DesiredSettings, HealthInstance, InstanceState, RouterSpec,
+        decode_api_keys,
+    },
+    recipe::validate_recipe,
+};
+use kindling_proxy::{RouteTable, Upstream};
 use kube::{ResourceExt, runtime::reflector::Store};
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -687,10 +689,8 @@ mod tests {
         use bytes::Bytes;
         use http_body_util::{BodyExt, Full};
         use hyper::{Method, Request, StatusCode};
-        use kindling::{
-            metrics::MetricsStore,
-            proxy::{IdleTracker, ProxyContext, handle_request},
-        };
+        use kindling_core::{idle::IdleTracker, metrics::MetricsStore};
+        use kindling_proxy::{ProxyContext, handle_request};
 
         let (addr, hits, backend) = mock_pod("yolo26m").await;
 
@@ -780,10 +780,8 @@ mod tests {
         use bytes::Bytes;
         use http_body_util::{BodyExt, Full};
         use hyper::{Method, Request, StatusCode};
-        use kindling::{
-            metrics::MetricsStore,
-            proxy::{IdleTracker, ProxyContext, handle_request},
-        };
+        use kindling_core::{idle::IdleTracker, metrics::MetricsStore};
+        use kindling_proxy::{ProxyContext, handle_request};
 
         let (addr, hits, backend) = mock_pod("voice").await;
         let weights = |extra: &str| {
@@ -905,10 +903,8 @@ mod tests {
         use bytes::Bytes;
         use http_body_util::{BodyExt, Full};
         use hyper::{Method, Request, StatusCode};
-        use kindling::{
-            metrics::MetricsStore,
-            proxy::{IdleTracker, ProxyContext, handle_request},
-        };
+        use kindling_core::{idle::IdleTracker, metrics::MetricsStore};
+        use kindling_proxy::{ProxyContext, handle_request};
 
         let (addr0, hits0, pod0) = mock_pod("replica-0").await;
         let (addr1, hits1, pod1) = mock_pod("replica-1").await;

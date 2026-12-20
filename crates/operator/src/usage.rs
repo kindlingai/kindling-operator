@@ -15,9 +15,11 @@
 
 use crate::kubernetes::{Context, array};
 use anyhow::{Context as _, Result, ensure};
-use kindling::metrics::{BUCKET_SECS, bucket_start_for, now_epoch_ms, parse_prometheus_tokens};
-use kindling::proto::UsageBucket;
 use kindling_api::{LABEL_OWNER, OWNER_PORTAL};
+use kindling_core::metrics::{
+    BUCKET_SECS, bucket_start_for, now_epoch_ms, parse_prometheus_tokens,
+};
+use kindling_core::proto::UsageBucket;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -351,7 +353,7 @@ impl Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kindling::proto::RouteBucket;
+    use kindling_core::proto::RouteBucket;
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;

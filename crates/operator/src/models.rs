@@ -10,9 +10,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use kindling::proto::InstanceKnobs;
-use kindling::recipe::{ValidatedRecipe, validate_knobs, validate_recipe};
 use kindling_api::{LABEL_DEPLOYMENT_ID, LABEL_OWNER, OWNER_PORTAL, resolve_weights};
+use kindling_core::proto::InstanceKnobs;
+use kindling_core::recipe::{ValidatedRecipe, validate_knobs, validate_recipe};
 use rand::Rng;
 use serde_json::{Value, json};
 

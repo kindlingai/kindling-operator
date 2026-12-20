@@ -3,14 +3,14 @@
 //! file the encoder pod watches. Request idleness and loading models are covered by the
 //! encoder's own `prom` pause targets, so the gate sees an always-idle supervisor.
 
-use kindling::donate::{
+use kindling_core::machine::MachineProbe;
+use kindling_core::proto::default_headroom_bytes;
+#[cfg(not(feature = "kind-e2e"))]
+use kindling_core::{gpu::OwnPidGpuProbe, guard::SysinfoMemoryReader};
+use kindling_donate::{
     DonateGate, DonateIdle, DonateSupervisorSnapshot, DonateSupervisorView, DonateTimings,
     GateSpec, SystemDonateClock,
 };
-use kindling::machine::MachineProbe;
-use kindling::proto::default_headroom_bytes;
-#[cfg(not(feature = "kind-e2e"))]
-use kindling::{gpu::OwnPidGpuProbe, guard::SysinfoMemoryReader};
 use kube::api::{Api, DynamicObject};
 use serde_json::{Value, json};
 use std::future::Future;
@@ -75,14 +75,14 @@ fn is_own(pid: u32) -> bool {
 struct FakeDevice;
 
 #[cfg(feature = "kind-e2e")]
-impl kindling::guard::MemoryReader for FakeDevice {
+impl kindling_core::guard::MemoryReader for FakeDevice {
     fn host_available_bytes(&self) -> u64 {
         128 << 30
     }
 }
 
 #[cfg(feature = "kind-e2e")]
-impl kindling::gpu::GpuProbe for FakeDevice {
+impl kindling_core::gpu::GpuProbe for FakeDevice {
     fn utilization<'a>(
         &'a self,
         _: &'a str,

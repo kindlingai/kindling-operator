@@ -204,7 +204,7 @@ pub struct NodeClass {
     /// Reserve free space on the store filesystem. Defaults to 15% with the bundled loader.
     #[serde(default)]
     pub min_free: Option<String>,
-    /// Default: `kindling::proto::default_headroom_bytes`.
+    /// Default: `kindling_core::proto::default_headroom_bytes`.
     #[serde(default)]
     pub headroom_bytes: Option<u64>,
     /// `MENTAT_ANNOUNCE_IFACES`.

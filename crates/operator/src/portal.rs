@@ -36,7 +36,7 @@ const MIN_TESSERAX: &str = "kindlingai.dev/min-tesserax";
 const REQUIRES_RDMA: &str = "kindlingai.dev/requires-rdma";
 /// The retained model data (by claim UID) a deployment restarts from; read by `storage`.
 pub const RESTORE_CLAIM_UID: &str = "kindlingai.dev/restore-claim-uid";
-const PROTOCOL_VERSION: &str = kindling::PROTOCOL_VERSION;
+const PROTOCOL_VERSION: &str = kindling_core::PROTOCOL_VERSION;
 /// How long the Secrets the link maintains are trusted before they are read again.
 const VERIFY_EVERY: Duration = Duration::from_secs(60);
 /// Reported `live` figures older than this are withheld, like the node's own readiness.

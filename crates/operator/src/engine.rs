@@ -3,7 +3,7 @@
 use crate::maintenance::{self, PendingVersions};
 use crate::{Context, condition, name};
 use anyhow::{Result, ensure};
-use kindling::components::{
+use kindling_release::{
     COMPONENT_MENTAT, COMPONENT_MODEL_LOADER, COMPONENT_TESSERAX, channel_version_fallback,
 };
 use kube::api::{Patch, PatchParams};
@@ -123,7 +123,7 @@ async fn fetch_component(
         url,
         component,
         channel,
-        kindling::update::release_keyring(),
+        kindling_release::release_keyring(),
     );
     let resolved = match tokio::time::timeout(Duration::from_secs(5), request).await {
         Ok(Ok(tag)) => release(&tag),
