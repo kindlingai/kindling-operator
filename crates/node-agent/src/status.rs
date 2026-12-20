@@ -67,6 +67,12 @@ pub fn inventory(
         "backendDetected": detected_backend,
         "tesseraxVersion": tesserax_version,
     });
+    if !probe.class.is_empty() {
+        v["class"] = probe.class.clone().into();
+    }
+    if let Some(step) = u32::try_from(probe.ram_step).ok().filter(|&s| s > 0) {
+        v["ramStep"] = step.into();
+    }
     if let Some(d) = disk {
         v["disk"] = d;
     }
@@ -236,6 +242,15 @@ mod tests {
         let v = inventory(&machine("unknown", false, 0), "1", "unknown", None, None);
         assert_eq!(v["memoryTopology"], "none");
         assert_eq!(v["backendSupported"], false);
+        assert!(v.get("class").is_none());
+        assert!(v.get("ramStep").is_none());
+
+        let mut classified = machine("cuda", true, 128 * GIB);
+        classified.class = "cuda.sm_121.128g.1x".into();
+        classified.ram_step = 128;
+        let v = inventory(&classified, "1", "cuda", None, None);
+        assert_eq!(v["class"], "cuda.sm_121.128g.1x");
+        assert_eq!(v["ramStep"], 128);
     }
 
     #[test]

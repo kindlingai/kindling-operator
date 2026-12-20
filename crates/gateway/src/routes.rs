@@ -111,9 +111,9 @@ impl KubeRouteTable {
             let Some(status) = routable(&m) else { continue };
             let uid = m.uid().unwrap_or_default();
             let generation = m.metadata.generation;
-            let (model, card) = match st.names.remove(&uid) {
+            let (model, default_card) = match st.names.remove(&uid) {
                 Some((g, name, card)) if g == generation => (name, card),
-                _ => (served_name(&m), realtime_card(&m)),
+                _ => (served_name(&m), realtime_card(&m, None)),
             };
             let workload = m.spec.workload.as_str().to_owned();
             let sticky = status.sticky_sessions;
@@ -126,9 +126,15 @@ impl KubeRouteTable {
                 else {
                     continue;
                 };
+                let card = match r.variant.as_deref().filter(|v| !v.is_empty()) {
+                    Some(vname) if !m.spec.variants.is_empty() => {
+                        realtime_card(&m, Some(vname)).or_else(|| default_card.clone())
+                    }
+                    _ => default_card.clone(),
+                };
                 out.push(Replica {
                     model: model.clone(),
-                    card: card.clone(),
+                    card,
                     workload: workload.clone(),
                     instance_id,
                     state: r.state.clone().unwrap_or_default(),
@@ -136,7 +142,7 @@ impl KubeRouteTable {
                     sticky,
                 });
             }
-            names.insert(uid, (generation, model, card));
+            names.insert(uid, (generation, model, default_card));
         }
         st.names = names;
         out
@@ -261,9 +267,10 @@ fn routable(m: &KindlingModel) -> Option<&ModelStatus> {
     (portal && internal_key && !blocked).then_some(status)
 }
 
-/// The card of a streaming model, from its recipe: transcription may add a diarizer, live voice
-/// is a conversation and speaks when it has a speech model. File-only models have none.
-fn realtime_card(m: &KindlingModel) -> Option<serde_json::Value> {
+/// The card of a streaming model, from its recipe (or the chosen variant's recipe when floating):
+/// transcription may add a diarizer, live voice is a conversation and speaks when it has a speech
+/// model. File-only models have none.
+fn realtime_card(m: &KindlingModel, variant: Option<&str>) -> Option<serde_json::Value> {
     let workload = m.spec.workload.as_str();
     if !m.spec.realtime
         || !matches!(
@@ -273,19 +280,23 @@ fn realtime_card(m: &KindlingModel) -> Option<serde_json::Value> {
     {
         return None;
     }
-    let recipe = m.spec.recipe.toml.parse::<toml::Table>().ok()?;
-    let profile = m
-        .spec
-        .profile
-        .as_deref()
+    let (toml_str, explicit_profile) = variant
+        .and_then(|vname| m.spec.variants.iter().find(|v| v.name == vname))
+        .map(|v| (v.recipe.toml.as_str(), v.profile.as_deref()))
+        .unwrap_or((m.spec.recipe.toml.as_str(), m.spec.profile.as_deref()));
+    let recipe = toml_str.parse::<toml::Table>().ok()?;
+    let profile = explicit_profile
+        .filter(|p| !p.is_empty())
         .or_else(|| recipe.get("default_profile")?.as_str());
-    let extra = resolve_weights(&recipe, profile).extra;
+    let resolved = resolve_weights(&recipe, profile);
+    let has_companion =
+        |k: &str| resolved.extra.contains_key(k) || resolved.extra_magnets.contains_key(k);
     let mut card = serde_json::json!({"object": "model", "owned_by": "kindling", "realtime": true});
     if workload == kindling_api::Workload::LIVE {
         card["conversation"] = true.into();
-        card["speech"] = extra.contains_key("tts").into();
+        card["speech"] = has_companion("tts").into();
     } else {
-        card["diarize"] = extra.contains_key("diarizer").into();
+        card["diarize"] = has_companion("diarizer").into();
     }
     Some(card)
 }
@@ -983,5 +994,56 @@ mod tests {
 
         pod0.abort();
         pod1.abort();
+    }
+
+    #[tokio::test]
+    async fn floating_live_variants_and_p2p_companions_advertise_per_replica_capabilities() {
+        let m_tts = format!("magnet:?xt=urn:btmh:1220{}", "a".repeat(64));
+        let text_only = format!(
+            "{RECIPE}[weights.extra]\nasr = \"demo/asr@0123456789abcdef0123456789abcdef01234567\"\n[serve]\ntask = \"live\"\n"
+        );
+        let p2p_speech = format!(
+            "{RECIPE}[weights.extra]\nasr = \"demo/asr@0123456789abcdef0123456789abcdef01234567\"\n\
+             [weights.extra_magnets]\ntts = \"{m_tts}\"\n[serve]\ntask = \"live\"\n"
+        );
+        let m = model(
+            "talk-float",
+            json!({
+                "spec": {
+                    "workload": "live",
+                    "realtime": true,
+                    "recipe": {"toml": text_only},
+                    "variants": [
+                        {"name": "talk/text:v2", "recipe": {"toml": text_only}, "memoryBytes": 1000},
+                        {"name": "talk/voice:v2", "recipe": {"toml": p2p_speech}, "memoryBytes": 2000}
+                    ]
+                },
+                "status": {
+                    "replicas": [
+                        {
+                            "index": 0, "state": "running", "endpoint": "10.0.0.5:8080",
+                            "variant": "talk/text:v2",
+                            "ranks": [{"rank": 0, "instanceId": "live-text-0"}]
+                        },
+                        {
+                            "index": 1, "state": "running", "endpoint": "10.0.0.6:8080",
+                            "variant": "talk/voice:v2",
+                            "ranks": [{"rank": 0, "instanceId": "live-voice-1"}]
+                        }
+                    ]
+                }
+            }),
+        );
+        let t = table(vec![m]);
+        let cards: HashMap<_, _> = t
+            .endpoints()
+            .await
+            .into_iter()
+            .map(|u| (u.instance_id, u.model_card.unwrap_or_default()))
+            .collect();
+        assert_eq!(cards["live-text-0"]["conversation"], true);
+        assert_eq!(cards["live-text-0"]["speech"], false);
+        assert_eq!(cards["live-voice-1"]["conversation"], true);
+        assert_eq!(cards["live-voice-1"]["speech"], true);
     }
 }

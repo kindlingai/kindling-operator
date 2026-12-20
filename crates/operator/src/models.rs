@@ -214,18 +214,28 @@ fn live(model: &Value, cluster: &Value, recipe: &ValidatedRecipe) -> Result<(), 
         )));
     }
     // The gateway advertises speech from the recipe, so every profile a start may pick agrees.
-    let table = s(model, "/spec/recipe/toml").and_then(|t| t.parse::<toml::Table>().ok());
-    if let (None, Some(table)) = (profile, table) {
-        let picks: Vec<_> = match table.get("profile").and_then(|p| p.as_table()) {
-            Some(t) if !t.is_empty() => t.keys().map(|k| Some(k.as_str())).collect(),
-            _ => vec![None],
-        };
-        let speech = |p| resolve_weights(&table, p).extra.contains_key("tts");
-        if picks.iter().any(|p| speech(*p) != speech(picks[0])) {
-            return Err(invalid(
-                "profiles disagree on `[weights.extra].tts`; set `profile`",
-            ));
+    let check_tts_agreement = |toml_str: Option<&str>, prof: Option<&str>| -> Result<(), Reject> {
+        let table = toml_str.and_then(|t| t.parse::<toml::Table>().ok());
+        if let (None, Some(table)) = (prof, table) {
+            let picks: Vec<_> = match table.get("profile").and_then(|p| p.as_table()) {
+                Some(t) if !t.is_empty() => t.keys().map(|k| Some(k.as_str())).collect(),
+                _ => vec![None],
+            };
+            let speech = |p| {
+                let resolved = resolve_weights(&table, p);
+                resolved.extra.contains_key("tts") || resolved.extra_magnets.contains_key("tts")
+            };
+            if picks.iter().any(|p| speech(*p) != speech(picks[0])) {
+                return Err(invalid(
+                    "profiles disagree on `[weights.extra].tts`; set `profile`",
+                ));
+            }
         }
+        Ok(())
+    };
+    check_tts_agreement(s(model, "/spec/recipe/toml"), profile)?;
+    for v in array(&model["spec"]["variants"]) {
+        check_tts_agreement(s(v, "/recipe/toml"), s(v, "/profile"))?;
     }
     Ok(())
 }
@@ -235,20 +245,14 @@ fn validate_variants(model: &Value, workload: &str, ranks: u64) -> Result<(), Re
     if variants.is_empty() {
         return Ok(());
     }
-    if ranks > 1 {
-        return Err(invalid("variants require ranks == 1"));
-    }
-    if workload == "live" {
-        return Err(invalid("variants are not supported for workload live"));
-    }
     let mut seen = BTreeSet::new();
     for (idx, v) in variants.iter().enumerate() {
         let Some(vname) = s(v, "/name") else {
             return Err(invalid(format!("variants[{idx}] has no name")));
         };
-        if !safe_token(vname, 128) {
+        if !kindling_api::is_valid_variant_name(vname) {
             return Err(invalid(format!(
-                "variants[{idx}].name `{vname}` must match `^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$`"
+                "variants[{idx}].name `{vname}` is not a valid variant identifier"
             )));
         }
         if !seen.insert(vname) {
@@ -282,7 +286,7 @@ fn validate_variants(model: &Value, workload: &str, ranks: u64) -> Result<(), Re
             }
         }
         v_recipe
-            .check_workload(workload, v_profile, false)
+            .check_workload(workload, v_profile, ranks > 1)
             .map_err(|e| invalid(e.message))?;
         if n(v, "/memoryBytes").unwrap_or(0) == 0 {
             return Err(invalid(format!("variant `{vname}` needs memoryBytes > 0")));
@@ -5172,16 +5176,16 @@ mod tests {
     }
 
     #[test]
-    fn variants_reject_multi_rank_and_live_workload_with_invalid_recipe() {
+    fn variants_support_multi_rank_live_and_canonical_v2_identifiers() {
         let variants = json!([
             {
-                "name": "clef-spark",
+                "name": "cuda.sm_121.128g.1x/k4:bf16",
                 "recipe": {"toml": RECIPE},
                 "memoryBytes": 20_000_000_000u64,
-                "match": {"backend": "cuda"},
+                "match": {"backend": "cuda", "sharesHostMemory": true},
             },
             {
-                "name": "clef-strix",
+                "name": "rocm.gfx1151.128g.1x/k4:fp16",
                 "recipe": {"toml": RECIPE},
                 "memoryBytes": 25_000_000_000u64,
                 "match": {"backend": "rocm"},
@@ -5193,6 +5197,7 @@ mod tests {
             None
         );
 
+        // Multi-rank floating models are now valid for non-live workloads.
         let multi = model(json!({
             "ranks": 2,
             "placement": {"nodes": [["a", "b"]]},
@@ -5200,9 +5205,10 @@ mod tests {
         }));
         assert_eq!(
             validate(&multi, &cluster(), &nodes(), &Value::Null).err(),
-            Some("invalid_recipe")
+            None
         );
 
+        // Single-rank floating live models are valid.
         let live_recipe = format!(
             "name = \"talk\"\n[weights]\nhf = \"org/llm@{}\"\n[weights.extra]\nasr = \"org/asr@{}\"\n[serve]\ntask = \"live\"\n",
             "a".repeat(40),
@@ -5215,15 +5221,51 @@ mod tests {
             "memoryBytes": 20_000_000_000u64,
             "recipe": {"toml": live_recipe},
             "variants": [{
-                "name": "talk-spark",
+                "name": "talk/spark:live",
                 "recipe": {"toml": live_recipe},
                 "memoryBytes": 20_000_000_000u64,
             }],
         }));
         assert_eq!(
             validate(&live_m, &cluster(), &nodes(), &Value::Null).err(),
+            None
+        );
+
+        // Multi-rank floating live models are still rejected (live runs on one node).
+        let live_multi = model(json!({
+            "workload": "live",
+            "realtime": true,
+            "ranks": 2,
+            "placement": {"nodes": [["a", "b"]]},
+            "image": "tessera:0.8.0",
+            "memoryBytes": 20_000_000_000u64,
+            "recipe": {"toml": live_recipe},
+            "variants": [{
+                "name": "talk/spark:live",
+                "recipe": {"toml": live_recipe},
+                "memoryBytes": 20_000_000_000u64,
+            }],
+        }));
+        assert_eq!(
+            validate(&live_multi, &cluster(), &nodes(), &Value::Null).err(),
             Some("invalid_recipe")
         );
+
+        // Invalid variant identifiers (traversal, whitespace, control) are rejected.
+        for bad_name in ["../escape", "bad name", "bad\nline", "trailing/"] {
+            let bad = model(json!({
+                "variants": [{
+                    "name": bad_name,
+                    "recipe": {"toml": RECIPE},
+                    "memoryBytes": 20_000_000_000u64,
+                }]
+            }));
+            assert_eq!(
+                validate(&bad, &cluster(), &nodes(), &Value::Null).err(),
+                Some("invalid_recipe"),
+                "{bad_name:?} should fail"
+            );
+        }
     }
 
     #[test]

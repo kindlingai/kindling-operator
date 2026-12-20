@@ -116,6 +116,48 @@ pub struct VariantMatch {
     pub max_memory_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_host_memory_bytes: Option<u64>,
+    #[serde(
+        default,
+        rename = "sharesHostMemory",
+        alias = "shares_host_memory",
+        alias = "integrated",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub shares_host_memory: Option<bool>,
+}
+
+/// Validates a variant / canonical v2 catalog identifier.
+///
+/// Accepts legacy tokens (`[A-Za-z0-9._-]+`) and canonical v2 identifiers containing `/` and `:`
+/// (e.g. `cuda.sm_121.128g.1x/k4:bf16`), while rejecting empty strings, > 128 chars, leading
+/// non-alphanumerics, trailing `/` or `:`, path traversal (`..` or `.` segments), empty
+/// segments (`//`, `::`, `/:`, `:/`), whitespace, control chars, or other characters.
+pub fn is_valid_variant_name(s: &str) -> bool {
+    if s.is_empty() || s.len() > 128 {
+        return false;
+    }
+    if !s.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    if s.ends_with(['/', ':']) {
+        return false;
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':'))
+    {
+        return false;
+    }
+    if s.contains("..")
+        || s.contains("//")
+        || s.contains("::")
+        || s.contains("/:")
+        || s.contains(":/")
+    {
+        return false;
+    }
+    s.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -450,5 +492,69 @@ mod tests {
             serde_json::from_str(r#"{"index":0,"variant":"clef-spark"}"#).unwrap();
         assert_eq!(st.variant.as_deref(), Some("clef-spark"));
         assert_eq!(serde_json::to_value(&st).unwrap()["variant"], "clef-spark");
+    }
+
+    #[test]
+    fn variant_match_shares_host_memory_round_trips_and_accepts_aliases() {
+        let plain: VariantMatch = serde_json::from_str(r#"{"backend":"cuda"}"#).unwrap();
+        assert_eq!(plain.shares_host_memory, None);
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("sharesHostMemory")
+                .is_none()
+        );
+
+        for raw in [
+            r#"{"sharesHostMemory":true}"#,
+            r#"{"shares_host_memory":true}"#,
+            r#"{"integrated":true}"#,
+        ] {
+            let vm: VariantMatch = serde_json::from_str(raw).unwrap();
+            assert_eq!(vm.shares_host_memory, Some(true), "{raw}");
+            assert_eq!(serde_json::to_value(&vm).unwrap()["sharesHostMemory"], true);
+        }
+
+        let discrete: VariantMatch = serde_json::from_str(r#"{"integrated":false}"#).unwrap();
+        assert_eq!(discrete.shares_host_memory, Some(false));
+        assert_eq!(
+            serde_json::to_value(&discrete).unwrap()["sharesHostMemory"],
+            false
+        );
+    }
+
+    #[test]
+    fn variant_name_allows_canonical_v2_ids_and_rejects_traversal_or_control() {
+        for ok in [
+            "clef-spark",
+            "cuda.sm_121.128g.1x/k4:bf16",
+            "drama-3/q4_k_m:spark",
+            "org/model:2x-ring",
+            "a",
+        ] {
+            assert!(is_valid_variant_name(ok), "{ok:?} should be valid");
+        }
+        for bad in [
+            "",
+            "-flag",
+            "/leading-slash",
+            ":leading-colon",
+            "trailing/slash/",
+            "trailing:colon:",
+            "a/../b",
+            "a/..",
+            "a/.",
+            "a//b",
+            "a::b",
+            "a/:b",
+            "a:/b",
+            "has space",
+            "has\nnewline",
+            "has\x00nul",
+            "back\\slash",
+            &"a".repeat(129),
+        ] {
+            assert!(!is_valid_variant_name(bad), "{bad:?} should be rejected");
+        }
     }
 }

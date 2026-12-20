@@ -109,11 +109,25 @@ impl WeightsSource {
 /// Validates a peer-to-peer magnet URI, requiring `magnet:?` and at least one valid
 /// `xt=urn:btmh:1220<64-hex>` or `xt=urn:btih:<40-hex|32-base32>` hash parameter.
 pub fn validate_magnet(uri: &str) -> Result<(), String> {
+    parse_magnet_primary_hash(uri).map(|_| ())
+}
+
+/// Extracts the canonical primary info-hash (64-char lowercase hex v2 if present, else 40-char
+/// lowercase hex v1) from a valid peer-to-peer magnet URI.
+pub fn magnet_primary_hash(uri: &str) -> Option<String> {
+    parse_magnet_primary_hash(uri).ok()
+}
+
+fn parse_magnet_primary_hash(uri: &str) -> Result<String, String> {
+    if uri.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("peer-to-peer magnet URI must not contain control characters".into());
+    }
     let trimmed = uri.trim();
     let Some(query) = trimmed.strip_prefix("magnet:?") else {
         return Err("peer-to-peer magnet URI must start with \"magnet:?\"".into());
     };
-    let mut found_hash = false;
+    let mut v2: Option<String> = None;
+    let mut v1: Option<String> = None;
     for pair in query.split('&') {
         let Some((k, v)) = pair.split_once('=') else {
             continue;
@@ -124,7 +138,7 @@ pub fn validate_magnet(uri: &str) -> Result<(), String> {
         let val = percent_decode(v);
         if let Some(rest) = val.strip_prefix("urn:btmh:1220") {
             if rest.len() == 64 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
-                found_hash = true;
+                v2 = Some(rest.to_ascii_lowercase());
             } else {
                 return Err(
                     "invalid v2 info-hash in peer-to-peer magnet URI: expected 64 hex chars after urn:btmh:1220"
@@ -132,10 +146,13 @@ pub fn validate_magnet(uri: &str) -> Result<(), String> {
                 );
             }
         } else if let Some(rest) = val.strip_prefix("urn:btih:") {
-            if (rest.len() == 40 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
-                || (rest.len() == 32 && is_base32(rest))
-            {
-                found_hash = true;
+            if rest.len() == 40 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                v1 = Some(rest.to_ascii_lowercase());
+            } else if rest.len() == 32 && is_base32(rest) {
+                let decoded = decode_base32_20(rest).ok_or_else(|| {
+                    "invalid base32 v1 info-hash in peer-to-peer magnet URI".to_string()
+                })?;
+                v1 = Some(hex::encode(decoded));
             } else {
                 return Err(
                     "invalid v1 info-hash in peer-to-peer magnet URI: expected 40 hex or 32 base32 chars"
@@ -144,13 +161,35 @@ pub fn validate_magnet(uri: &str) -> Result<(), String> {
             }
         }
     }
-    if !found_hash {
-        return Err(
-            "peer-to-peer magnet URI must include at least one xt=urn:btmh:1220<sha256> or xt=urn:btih:<sha1> hash"
-                .into(),
-        );
+    v2.or(v1).ok_or_else(|| {
+        "peer-to-peer magnet URI must include at least one xt=urn:btmh:1220<sha256> or xt=urn:btih:<sha1> hash"
+            .into()
+    })
+}
+
+fn decode_base32_20(s: &str) -> Option<[u8; 20]> {
+    let mut out = [0u8; 20];
+    let mut bits: u32 = 0;
+    let mut nbits: u8 = 0;
+    let mut idx = 0usize;
+    for b in s.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a',
+            b'2'..=b'7' => b - b'2' + 26,
+            _ => return None,
+        };
+        bits = (bits << 5) | u32::from(val);
+        nbits += 5;
+        if nbits >= 8 {
+            nbits -= 8;
+            if idx < 20 {
+                out[idx] = ((bits >> nbits) & 0xff) as u8;
+                idx += 1;
+            }
+        }
     }
-    Ok(())
+    (idx == 20).then_some(out)
 }
 
 fn is_base32(s: &str) -> bool {
@@ -276,9 +315,20 @@ mod tests {
             "magnet:?xt=urn:btih:1234",
             &format!("magnet:?xt=urn:btih:{}", "0".repeat(32)), // 0 is not valid base32
             &format!("magnet:?xt=urn:btmh:1220{}&xt=urn:btih:bad", "a".repeat(64)),
+            &format!("magnet:?xt=urn:btmh:1220{}\n", "a".repeat(64)),
         ] {
             assert!(validate_magnet(bad).is_err(), "should reject {bad:?}");
+            assert_eq!(magnet_primary_hash(bad), None);
         }
+
+        // Primary hash prefers lowercase v2 over v1, and decodes base32 v1 to 40-char hex.
+        assert_eq!(magnet_primary_hash(&valid_v2()), Some("a".repeat(64)));
+        assert_eq!(magnet_primary_hash(&hybrid), Some("f".repeat(64)));
+        assert_eq!(
+            magnet_primary_hash(&valid_v1_hex()),
+            Some("0123456789abcdef".repeat(2) + "01234567")
+        );
+        assert_eq!(magnet_primary_hash(&valid_v1_b32()), Some("0".repeat(40)));
     }
 
     #[test]

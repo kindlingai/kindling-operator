@@ -147,6 +147,12 @@ pub struct Inventory {
     pub device_arch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver: Option<String>,
+    /// Machine class from `tesserax machine` (e.g. `cuda.sm_121.128g.1x`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    /// Quantized RAM step in GiB from `tesserax machine` (e.g. `128`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_step: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shares_host_memory: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -378,5 +384,25 @@ mod tests {
             dual,
             catalog_source_pin_hash("a--b", "rev1", None, None, Some(&m))
         );
+    }
+
+    #[test]
+    fn inventory_class_and_ram_step_round_trip_camel_case() {
+        let empty: Inventory = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.class, None);
+        assert_eq!(empty.ram_step, None);
+        let empty_v = serde_json::to_value(&empty).unwrap();
+        assert!(empty_v.get("class").is_none());
+        assert!(empty_v.get("ramStep").is_none());
+
+        let full: Inventory = serde_json::from_str(
+            r#"{"class":"cuda.sm_121.128g.1x","ramStep":128,"backend":"cuda"}"#,
+        )
+        .unwrap();
+        assert_eq!(full.class.as_deref(), Some("cuda.sm_121.128g.1x"));
+        assert_eq!(full.ram_step, Some(128));
+        let full_v = serde_json::to_value(&full).unwrap();
+        assert_eq!(full_v["class"], "cuda.sm_121.128g.1x");
+        assert_eq!(full_v["ramStep"], 128);
     }
 }

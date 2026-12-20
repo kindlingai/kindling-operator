@@ -204,6 +204,10 @@ spec:
                     description: Whether `backend` is one the engine can run.
                     nullable: true
                     type: boolean
+                  class:
+                    description: Machine class from `tesserax machine` (e.g. `cuda.sm_121.128g.1x`).
+                    nullable: true
+                    type: string
                   device:
                     nullable: true
                     type: string
@@ -257,6 +261,12 @@ spec:
                   os:
                     nullable: true
                     type: string
+                  ramStep:
+                    description: Quantized RAM step in GiB from `tesserax machine` (e.g. `128`).
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
                   sharesHostMemory:
                     nullable: true
                     type: boolean

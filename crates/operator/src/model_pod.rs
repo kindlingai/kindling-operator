@@ -4,6 +4,7 @@
 use kindling_core::guard::{CGROUP_EXTRA_BYTES, knob_args, mentat_cluster_args};
 use kindling_core::proto::InstanceKnobs;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use kindling_api::{
     LABEL_MANAGED_BY as MANAGED_BY, LABEL_OWNER, MANAGED_BY_OPERATOR, OWNER_PORTAL,
@@ -47,8 +48,36 @@ pub fn recipe_name(model: &str) -> String {
 }
 
 /// ConfigMap data key for one variant's recipe TOML.
+///
+/// Legacy variant names (`[A-Za-z0-9._-]+`) keep `variant-<name>.toml` so existing pods and hashes
+/// do not change. Canonical v2 identifiers containing `/` or `:` are sanitized to valid Kubernetes
+/// ConfigMap key characters with a deterministic SHA-256 suffix so distinct names never collide.
 pub fn recipe_key(variant: &str) -> String {
-    format!("variant-{variant}.toml")
+    if variant
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return format!("variant-{variant}.toml");
+    }
+    let sanitized: String = variant
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let digest = hex::encode(Sha256::digest(variant.as_bytes()));
+    format!("variant-{sanitized}-{}.toml", &digest[..16])
+}
+
+/// Cgroup memory cushion above `TESSERA_MEMORY` for unified-memory pods: at least `CGROUP_EXTRA_BYTES`
+/// (2 GiB), scaling to 5% of `memory_bytes` so larger models do not OOMKill from runtime/driver overhead.
+pub fn unified_cgroup_extra_bytes(memory_bytes: u64) -> u64 {
+    CGROUP_EXTRA_BYTES.max(memory_bytes / 20)
 }
 
 /// Effective recipe fields for one replica (falls back to the top-level spec fields when
@@ -400,7 +429,10 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
     let mut explicit_host_mem = None;
     if let (Some(m), true) = (memory, shares_host) {
         requests.insert("memory".into(), json!(m.to_string()));
-        limits.insert("memory".into(), json!((m + CGROUP_EXTRA_BYTES).to_string()));
+        limits.insert(
+            "memory".into(),
+            json!(m.saturating_add(unified_cgroup_extra_bytes(m)).to_string()),
+        );
     } else if let (Some(h), false) = (discrete_host_memory_bytes(v.host_memory_bytes), shares_host)
     {
         requests.insert("memory".into(), json!(h.to_string()));
@@ -1174,6 +1206,90 @@ mod tests {
         assert_eq!(
             pod(&pin_same)["metadata"]["annotations"][ANN_HASH],
             p_base["metadata"]["annotations"][ANN_HASH]
+        );
+    }
+
+    #[test]
+    fn canonical_v2_variant_keys_are_k8s_safe_and_collision_free() {
+        let v_slash = "cuda.sm_121.128g.1x/k4:bf16";
+        let v_alt = "cuda.sm_121.128g.1x_k4_bf16";
+        let v_colon = "cuda.sm_121.128g.1x:k4/bf16";
+        let k_slash = recipe_key(v_slash);
+        let k_alt = recipe_key(v_alt);
+        let k_colon = recipe_key(v_colon);
+
+        // Legacy names keep the exact `variant-<name>.toml` format.
+        assert_eq!(k_alt, format!("variant-{v_alt}.toml"));
+        // Canonical names with `/` or `:` become valid K8s ConfigMap keys and never collide.
+        for k in [&k_slash, &k_colon] {
+            assert!(k.len() <= 253);
+            assert!(
+                k.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+                "invalid ConfigMap key: {k}"
+            );
+            assert!(!k.contains('/') && !k.contains(':'));
+        }
+        assert_ne!(k_slash, k_alt);
+        assert_ne!(k_slash, k_colon);
+
+        let model = json!({
+            "metadata": {"name": "drama-3"},
+            "spec": {
+                "recipe": {"toml": "name = \"base\"\n"},
+                "memoryBytes": 1000,
+                "variants": [
+                    {"name": v_slash, "recipe": {"toml": "name = \"v1\"\n"}, "memoryBytes": 2000},
+                    {"name": v_colon, "recipe": {"toml": "name = \"v2\"\n"}, "memoryBytes": 3000},
+                ]
+            }
+        });
+        let cm = recipe_configmap(&model, "ns");
+        assert_eq!(cm["data"][&k_slash], "name = \"v1\"\n");
+        assert_eq!(cm["data"][&k_colon], "name = \"v2\"\n");
+
+        let (cl, c, n) = (class(json!({})), cluster(), node("spark-1", true));
+        let rep = json!({"variant": v_slash});
+        let mut pin = input(&model, &c, &cl, &n, 0, 1);
+        pin.replica_status = Some(&rep);
+        let p = pod(&pin);
+        assert_eq!(p["metadata"]["name"], "drama-3-0-0");
+        assert_eq!(
+            p["spec"]["volumes"][0]["configMap"]["items"],
+            json!([{"key": k_slash, "path": "recipe.toml"}])
+        );
+        // Pod labels never embed raw `/` or `:` from the variant name.
+        for (_, val) in p["metadata"]["labels"].as_object().unwrap() {
+            let s = val.as_str().unwrap();
+            assert!(!s.contains('/') && !s.contains(':'), "bad label {s}");
+        }
+    }
+
+    #[test]
+    fn unified_memory_cgroup_limit_scales_headroom_for_large_models() {
+        const GIB: u64 = 1 << 30;
+        let (cl, c, n) = (class(json!({})), cluster(), node("spark-1", true));
+
+        // Models <= 40 GiB keep the 2 GiB floor.
+        let small = json!({"metadata": {"name": "m"}, "spec": {
+            "recipe": {"toml": "x"}, "memoryBytes": 20 * GIB}});
+        let p_small = pod(&input(&small, &c, &cl, &n, 0, 1));
+        assert_eq!(
+            p_small["spec"]["containers"][0]["resources"]["limits"]["memory"],
+            (20 * GIB + CGROUP_EXTRA_BYTES).to_string()
+        );
+
+        // Large unified-memory models (100 GiB) get 5% (5 GiB) headroom above requests.
+        let large = json!({"metadata": {"name": "m"}, "spec": {
+            "recipe": {"toml": "x"}, "memoryBytes": 100 * GIB}});
+        let p_large = pod(&input(&large, &c, &cl, &n, 0, 1));
+        assert_eq!(
+            p_large["spec"]["containers"][0]["resources"]["requests"]["memory"],
+            (100 * GIB).to_string()
+        );
+        assert_eq!(
+            p_large["spec"]["containers"][0]["resources"]["limits"]["memory"],
+            (105 * GIB).to_string()
         );
     }
 }
