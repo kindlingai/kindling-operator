@@ -1455,8 +1455,13 @@ fn render(d: &Value) -> Result<Value, String> {
         spec["servedModelName"] = json!(n);
     }
     let mut annotations = Map::new();
-    if d["match"].is_object() {
-        annotations.insert(ANNOTATION_MATCH.into(), json!(d["match"].to_string()));
+    match &d["match"] {
+        Value::Null => {}
+        Value::Object(_) => {
+            let normalized = render_variant_match(&d["match"], "")?;
+            annotations.insert(ANNOTATION_MATCH.into(), json!(normalized.to_string()));
+        }
+        _ => return Err("match must be an object".into()),
     }
     if let Some(v) = d["min_tesserax"].as_str().filter(|v| !v.is_empty()) {
         annotations.insert(MIN_TESSERAX.into(), json!(v));
@@ -3012,5 +3017,22 @@ mod tests {
 
         dv["variants"][0]["match"]["shares_host_memory"] = json!("yes");
         assert!(render(&dv).is_err());
+
+        // Top-level match normalizes shares_host_memory -> sharesHostMemory, strips nulls, and rejects bad types.
+        let mut dm = deployment("d1", "qwen");
+        dm["match"] = json!({"backend": "cuda", "shares_host_memory": true, "arch_match": null});
+        let want_m = render(&dm).unwrap();
+        let ann: Value = serde_json::from_str(
+            want_m["metadata"]["annotations"][ANNOTATION_MATCH]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ann, json!({"backend": "cuda", "sharesHostMemory": true}));
+
+        dm["match"] = json!({"shares_host_memory": "yes"});
+        assert!(render(&dm).is_err());
+        dm["match"] = json!("cuda");
+        assert!(render(&dm).is_err());
     }
 }

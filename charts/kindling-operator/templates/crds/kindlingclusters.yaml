@@ -212,7 +212,7 @@ spec:
                 default:
                   allowPortalCompaction: false
                   allowReservationOnly: false
-                  image: ghcr.io/kindlingai/tessera:0.8.3
+                  image: ghcr.io/kindlingai/tessera:0.8.14
                 properties:
                   allowPortalCompaction:
                     default: false
@@ -234,7 +234,7 @@ spec:
                     nullable: true
                     type: string
                   image:
-                    default: ghcr.io/kindlingai/tessera:0.8.3
+                    default: ghcr.io/kindlingai/tessera:0.8.14
                     type: string
                 type: object
               failoverAfterSeconds:
