@@ -661,61 +661,74 @@ pub fn place(
             }
         }
         let host_over = needed.iter().any(|(&i, &bytes)| !infos[i].host_fits(bytes));
-        if host_over {
-            // Pull out any in-flight HA successor for this replica so it is either promoted cleanly
-            // or discarded without leaking a stale resource charge in `pending_successors`.
-            let succ = pending_successors
-                .iter()
-                .position(|(pm, pa)| *pm == mi && pa.replica == rep_idx)
-                .map(|k| pending_successors.remove(k).1);
-            if let Some(pos) = array(&models[mi]["status"]["replicas"])
-                .iter()
-                .position(|r| r["index"].as_u64() == Some(rep_idx as u64))
+        let pos = array(&models[mi]["status"]["replicas"])
+            .iter()
+            .position(|r| r["index"].as_u64() == Some(rep_idx as u64));
+        let succ_idx = pending_successors
+            .iter()
+            .position(|(pm, pa)| *pm == mi && pa.replica == rep_idx);
+        let ns = models[mi]["metadata"]["namespace"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        // Evaluate whether an in-flight HA successor can replace this missing primary:
+        // - If the successor already has a live pod, prefer promoting it BEFORE reserving capacity
+        //   for the missing primary (preventing a missing primary from displacing its live colocated successor).
+        // - If the successor is pre-pod, promote it when the missing primary no longer fits (`host_over`).
+        let promoted_ok = pos.and_then(|pos| {
+            let sa = &pending_successors.get(succ_idx?)?.1;
+            let ni = *idx.get(&sa.node)?;
+            let req = &reqs[&mi];
+            let ha = crate::maintenance::ha_eligible(cluster, &models[mi]);
+            let entry = &models[mi]["status"]["replicas"][pos];
+            if !ha || req.ranks != 1 || !entry["next"].is_object() {
+                return None;
+            }
+            if hard_lost(&sa.node)
+                || unschedulable[ni]
+                || !req.class_ok(&infos[ni].class)
+                || !req.variant_ok(&entry["next"], &infos[ni])
             {
-                let req = &reqs[&mi];
-                let ha = crate::maintenance::ha_eligible(cluster, &models[mi]);
-                let start_seq = models[mi]["spec"]["startSeq"].as_u64().unwrap_or(0);
-                let ns = models[mi]["metadata"]["namespace"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-                let promoted_ok = succ.as_ref().and_then(|sa| {
-                    let ni = *idx.get(&sa.node)?;
-                    let entry = &models[mi]["status"]["replicas"][pos];
-                    if !ha || req.ranks != 1 || !entry["next"].is_object() {
-                        return None;
-                    }
-                    if hard_lost(&sa.node)
-                        || unschedulable[ni]
-                        || !req.class_ok(&infos[ni].class)
-                        || !req.variant_ok(&entry["next"], &infos[ni])
-                    {
-                        return None;
-                    }
-                    let next_pod_key = format!("{ns}/{}", sa.pod);
-                    let next_live = pod_host_mem.get(&(ni, next_pod_key.clone())).copied();
-                    let fits = match next_live {
-                        Some(live) => {
-                            sa.host_budget <= live
-                                && (infos[ni].shares_host
-                                    || live == 0
-                                    || infos[ni].host.is_none_or(|t| {
-                                        infos[ni].host_alloc.saturating_add(live) <= t
-                                    }))
-                        }
-                        None => infos[ni].host_fits(sa.host_budget),
-                    };
-                    fits.then_some((ni, next_pod_key, next_live.unwrap_or(sa.host_budget)))
-                });
-                let entry = &mut models[mi]["status"]["replicas"][pos];
-                if let (Some(sa), Some((ni, next_pod_key, eff_host))) = (succ, promoted_ok) {
-                    promote_next(entry, start_seq, req.has_variants(), now);
-                    infos[ni].alloc += sa.budget.unwrap_or(sa.resident);
-                    infos[ni].charge_host(eff_host, !sa.running);
-                    infos[ni].pods.insert(next_pod_key);
-                    add_host(&mut hosts, mi, ni, rep_idx);
-                    continue;
+                return None;
+            }
+            let next_pod_key = format!("{ns}/{}", sa.pod);
+            let next_live = pod_host_mem.get(&(ni, next_pod_key.clone())).copied();
+            if next_live.is_none() && !host_over {
+                return None;
+            }
+            let fits = match next_live {
+                Some(live) => {
+                    sa.host_budget <= live
+                        && (infos[ni].shares_host
+                            || live == 0
+                            || infos[ni]
+                                .host
+                                .is_none_or(|t| infos[ni].host_alloc.saturating_add(live) <= t))
                 }
+                None => infos[ni].host_fits(sa.host_budget),
+            };
+            fits.then_some((pos, ni, next_pod_key, next_live.unwrap_or(sa.host_budget)))
+        });
+        if let (Some(si), Some((pos, ni, next_pod_key, eff_host))) = (succ_idx, promoted_ok) {
+            let sa = pending_successors.remove(si).1;
+            let req = &reqs[&mi];
+            let start_seq = models[mi]["spec"]["startSeq"].as_u64().unwrap_or(0);
+            let entry = &mut models[mi]["status"]["replicas"][pos];
+            promote_next(entry, start_seq, req.has_variants(), now);
+            todo.retain(|t| !(t.model == mi && t.index == rep_idx && t.successor));
+            infos[ni].alloc += sa.budget.unwrap_or(sa.resident);
+            infos[ni].charge_host(eff_host, !sa.running);
+            infos[ni].pods.insert(next_pod_key);
+            add_host(&mut hosts, mi, ni, rep_idx);
+            continue;
+        }
+        if host_over {
+            if let Some(si) = succ_idx {
+                pending_successors.remove(si);
+            }
+            todo.retain(|t| !(t.model == mi && t.index == rep_idx && t.successor));
+            if let Some(pos) = pos {
+                let entry = &mut models[mi]["status"]["replicas"][pos];
                 let prev_ids = array(&entry["ranks"])
                     .iter()
                     .map(|r| r["instanceId"].as_str().map(String::from))
@@ -733,9 +746,6 @@ pub fn place(
             }
             continue;
         }
-        let ns = models[mi]["metadata"]["namespace"]
-            .as_str()
-            .unwrap_or_default();
         for a in group {
             let Some(&i) = idx.get(&a.node) else { continue };
             let pod_key = format!("{ns}/{}", a.pod);
@@ -805,6 +815,9 @@ pub fn place(
             .filter_map(|n| n.as_str().map(String::from))
             .collect();
         if t.successor {
+            if !entry["next"].is_object() {
+                continue;
+            }
             let cur_node = entry["ranks"][0]["node"]
                 .as_str()
                 .and_then(|n| idx.get(n).copied());
@@ -4788,10 +4801,11 @@ mod tests {
         small["status"]["live"]["hostAvailableBytes"] = json!(18 * GIB);
         let mut big = node("gpu-big", 100, "10.0.0.2");
         big["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
-        big["status"]["live"]["hostAvailableBytes"] = json!(34 * GIB);
+        big["status"]["live"]["hostAvailableBytes"] = json!(60 * GIB);
 
-        // Primary pod is missing on undersized gpu-small (stale running), while a live 30 GiB
-        // HA successor is already running/starting on gpu-big (the only suitable node).
+        // 1. Missing primary on undersized gpu-small + live 30 GiB HA successor on gpu-big:
+        //    successor is promoted cleanly and charged EXACTLY ONCE (a 30 GiB neighbor fits:
+        //    30 + 30 = 60 <= 64, while a 35 GiB neighbor does not: 30 + 35 = 65 > 64).
         let succ_30g = json!({
             "metadata": {
                 "name": "ple-0-0-b", "namespace": "ns", "labels": {MODEL_LABEL: "ple"},
@@ -4811,20 +4825,78 @@ mod tests {
                 "ranks": [{"rank": 0, "node": "gpu-big", "pod": "ple-0-0-b", "instanceId": "id1"}]
             }
         }]});
-        let mut other = model("other", 20, 1);
-        other["spec"]["hostMemoryBytes"] = json!(40 * GIB);
+        let mut fit_30g = model("fit30", 20, 1);
+        fit_30g["spec"]["hostMemoryBytes"] = json!(30 * GIB);
+        let mut over_35g = model("over35", 20, 1);
+        over_35g["spec"]["hostMemoryBytes"] = json!(35 * GIB);
 
-        let mut nodes = vec![small, big];
-        let mut models = vec![m, other];
-        run(&mut nodes, &mut models, &[], &[succ_30g]);
-
-        // Healthy successor is promoted to primary on gpu-big, preserving pod/instanceId and host charge.
-        let r = &models[0]["status"]["replicas"][0];
+        let mut nodes_a = vec![small.clone(), big.clone()];
+        let mut models_a = vec![m.clone(), over_35g];
+        run(
+            &mut nodes_a,
+            &mut models_a,
+            &[],
+            std::slice::from_ref(&succ_30g),
+        );
+        let r = &models_a[0]["status"]["replicas"][0];
         assert_eq!(r["ranks"][0]["node"], "gpu-big");
         assert_eq!(r["ranks"][0]["pod"], "ple-0-0-b");
         assert_eq!(r["ranks"][0]["instanceId"], "id0");
         assert!(r.get("next").is_none());
-        // Promoted 30 GiB successor properly accounts for host RAM so 40 GiB `other` cannot oversubscribe 64 GiB gpu-big.
-        assert_eq!(node_of(&models[1], 0, 0), None);
+        assert_eq!(node_of(&models_a[1], 0, 0), None);
+
+        let mut nodes_b = vec![small.clone(), big.clone()];
+        let mut models_b = vec![m, fit_30g];
+        run(&mut nodes_b, &mut models_b, &[], &[succ_30g]);
+        assert_eq!(node_of(&models_b[0], 0, 0).as_deref(), Some("gpu-big"));
+        assert_eq!(node_of(&models_b[1], 0, 0).as_deref(), Some("gpu-big"));
+
+        // 2. Missing primary on undersized gpu-small with an UNPLACED `next` (ranks: []):
+        //    discarding `next` must also drop its queued successor task so the primary gets gpu-big.
+        let mut m_unplaced_next = model("ple-u", 20, 1);
+        m_unplaced_next["spec"]["rollout"] = json!({"highAvailability": true});
+        m_unplaced_next["spec"]["hostMemoryBytes"] = json!(30 * GIB);
+        m_unplaced_next["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+            "ranks": [{"rank": 0, "node": "gpu-small", "pod": "ple-u-0-0", "instanceId": "id0"}],
+            "next": {"reason": "update", "startSeq": 2, "state": "pending", "ranks": []}
+        }]});
+        let mut nodes_c = vec![small, big];
+        let mut models_c = vec![m_unplaced_next];
+        run(&mut nodes_c, &mut models_c, &[], &[]);
+        assert_eq!(node_of(&models_c[0], 0, 0).as_deref(), Some("gpu-big"));
+        assert!(models_c[0]["status"]["replicas"][0].get("next").is_none());
+
+        // 3. Missing primary + live colocated 40 GiB successor on a 64 GiB host (50 GiB available):
+        //    live successor is promoted BEFORE reserving capacity for the missing primary (no displacement).
+        let mut shared = node("gpu-shared", 100, "10.0.0.3");
+        shared["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        shared["status"]["live"]["hostAvailableBytes"] = json!(50 * GIB);
+        let succ_40g = json!({
+            "metadata": {
+                "name": "ple-c-0-0-b", "namespace": "ns", "labels": {MODEL_LABEL: "ple-c"},
+                "annotations": {crate::model_pod::ANN_HOST_MEMORY_BYTES: (40 * GIB).to_string()}
+            },
+            "spec": {"nodeName": "gpu-shared", "containers": [{"name": "tessera", "resources": {"requests": {"memory": (40 * GIB).to_string()}}}]},
+            "status": {"phase": "Running"}
+        });
+        let mut m_coloc = model("ple-c", 20, 1);
+        m_coloc["spec"]["rollout"] = json!({"highAvailability": true});
+        m_coloc["spec"]["hostMemoryBytes"] = json!(40 * GIB);
+        m_coloc["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+            "ranks": [{"rank": 0, "node": "gpu-shared", "pod": "ple-c-0-0", "instanceId": "id0"}],
+            "next": {
+                "reason": "update", "startSeq": 2, "state": "starting",
+                "ranks": [{"rank": 0, "node": "gpu-shared", "pod": "ple-c-0-0-b", "instanceId": "id1"}]
+            }
+        }]});
+        let mut nodes_d = vec![shared];
+        let mut models_d = vec![m_coloc];
+        run(&mut nodes_d, &mut models_d, &[], &[succ_40g]);
+        let r_d = &models_d[0]["status"]["replicas"][0];
+        assert_eq!(r_d["ranks"][0]["node"], "gpu-shared");
+        assert_eq!(r_d["ranks"][0]["pod"], "ple-c-0-0-b");
+        assert!(r_d.get("next").is_none());
     }
 }
