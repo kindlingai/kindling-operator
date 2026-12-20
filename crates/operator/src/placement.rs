@@ -219,7 +219,7 @@ fn canonical_cpu_arch(arch: &str) -> &str {
 }
 
 /// Parsed `min_tesserax` gate. Malformed non-empty values fail closed.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum MinTesserax {
     None,
     Required(semver::Version),
@@ -578,10 +578,8 @@ pub fn place(
                 pod["metadata"]["namespace"].as_str().unwrap_or_default(),
                 name(pod)
             );
-            if !infos[i].shares_host
-                && let Some(mem) = pod_memory_request_bytes(pod)
-            {
-                pod_host_mem.insert((i, key.clone()), mem);
+            if !infos[i].shares_host {
+                pod_host_mem.insert((i, key.clone()), pod_host_memory_bytes(pod));
             }
             if !infos[i].resource.is_empty() {
                 infos[i].pods.insert(key);
@@ -608,20 +606,34 @@ pub fn place(
                 .is_some_and(|&i| unschedulable[i] || !req.class_ok(&infos[i].class))
         };
         todo.extend(sync_replicas(
-            model, mi, &req, &infos, &idx, ha, &hard_lost, &soft_move, now,
+            model,
+            mi,
+            &req,
+            &infos,
+            &idx,
+            &pod_host_mem,
+            ha,
+            &hard_lost,
+            &soft_move,
+            now,
         ));
         reqs.insert(mi, req);
     }
 
-    // Charge every assigned rank (including in-flight HA successors), Auto and Manual, to its node.
+    // Charge every assigned rank (non-successors first, then in-flight HA successors), Auto and Manual.
     let mut hosts: Hosts = HashMap::new();
+    let mut pending_successors: Vec<(usize, Assignment)> = vec![];
     for (mi, model) in models.iter().enumerate() {
         let ns = model["metadata"]["namespace"].as_str().unwrap_or_default();
         for a in assignments(model) {
+            if a.successor && !a.running && reqs.contains_key(&mi) {
+                pending_successors.push((mi, a));
+                continue;
+            }
             let Some(&i) = idx.get(&a.node) else { continue };
             let pod_key = format!("{ns}/{}", a.pod);
-            // Prefer the actual live Pod's memory request when present so in-flight HA serving
-            // pods retain their real host reservation until replaced instead of adopting a new spec.
+            // Prefer the live Pod's explicit host-budget annotation when present (0 for legacy pods)
+            // so in-flight HA serving pods retain their real reservation until replaced.
             let host_budget = pod_host_mem
                 .get(&(i, pod_key.clone()))
                 .copied()
@@ -631,6 +643,49 @@ pub fn place(
             infos[i].pods.insert(pod_key);
             add_host(&mut hosts, mi, i, a.replica);
         }
+    }
+    for (mi, a) in pending_successors {
+        let Some(&i) = idx.get(&a.node) else { continue };
+        let ns = models[mi]["metadata"]["namespace"]
+            .as_str()
+            .unwrap_or_default();
+        let pod_key = format!("{ns}/{}", a.pod);
+        let live_pod = pod_host_mem.get(&(i, pod_key.clone())).copied();
+        let host_budget = live_pod.unwrap_or(a.host_budget).max(a.host_budget);
+        let host_over = match live_pod {
+            None => !infos[i].host_fits(host_budget),
+            Some(_) => {
+                !infos[i].shares_host
+                    && host_budget > 0
+                    && infos[i].host.is_some_and(|total| {
+                        infos[i].host_alloc.saturating_add(host_budget) > total
+                    })
+            }
+        };
+        if host_over {
+            if let Some(pos) = array(&models[mi]["status"]["replicas"])
+                .iter()
+                .position(|r| r["index"].as_u64() == Some(a.replica as u64))
+            {
+                let next = object(&mut models[mi]["status"]["replicas"][pos]["next"]);
+                next.insert("ranks".into(), json!([]));
+                next.insert("state".into(), "pending".into());
+                next.remove("message");
+                next.remove("variant");
+                todo.push(Todo {
+                    model: mi,
+                    pos,
+                    index: a.replica,
+                    prev_ids: vec![],
+                    successor: true,
+                });
+            }
+            continue;
+        }
+        infos[i].alloc += a.budget.unwrap_or(a.resident);
+        infos[i].charge_host(host_budget, true);
+        infos[i].pods.insert(pod_key);
+        add_host(&mut hosts, mi, i, a.replica);
     }
 
     todo.sort_by(|a, b| {
@@ -857,6 +912,7 @@ fn sync_replicas(
     req: &Req,
     infos: &[Node],
     idx: &HashMap<String, usize>,
+    pod_host_mem: &HashMap<(usize, String), u64>,
     ha: bool,
     hard_lost: &dyn Fn(&str) -> bool,
     soft_move: &dyn Fn(&str) -> bool,
@@ -1017,9 +1073,35 @@ fn sync_replicas(
             let next_node = next_ranks.first().and_then(|r| r["node"].as_str());
             let node_bad = next_node.is_none_or(hard_lost);
             let variant_bad = next_node.is_some_and(|n| !variant_ok(&e["next"], n));
+            let host_grew = next_node
+                .and_then(|n| idx.get(n).copied())
+                .is_some_and(|ni| {
+                    let ns = model["metadata"]["namespace"].as_str().unwrap_or_default();
+                    let cur_pod = ranks.first().and_then(|r| r["pod"].as_str());
+                    let next_pod = next_ranks
+                        .first()
+                        .and_then(|r| r["pod"].as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| {
+                            crate::model_pod::alternate_pod_name(
+                                name(model),
+                                index as u32,
+                                0,
+                                cur_pod,
+                            )
+                        });
+                    let want = crate::model_pod::discrete_host_memory_bytes(
+                        crate::model_pod::variant_of(model, Some(&e["next"])).host_memory_bytes,
+                    )
+                    .unwrap_or(0);
+                    pod_host_mem
+                        .get(&(ni, format!("{ns}/{next_pod}")))
+                        .is_some_and(|&live| want > live)
+                });
             if !next_ranks.is_empty()
                 && e["next"]["state"] != "running"
-                && (node_bad || variant_bad)
+                && (node_bad || variant_bad || host_grew)
             {
                 if node_bad && let Some(node) = next_node.filter(|s| !s.is_empty()) {
                     let mut failed: Vec<String> = array(&e["failedNodes"])
@@ -1095,6 +1177,7 @@ struct Assignment {
     budget: Option<u64>,
     host_budget: u64,
     running: bool,
+    successor: bool,
 }
 
 /// Every assigned rank of a not failed or stopped replica, including in-flight HA successors.
@@ -1136,6 +1219,7 @@ fn assignments(model: &Value) -> Vec<Assignment> {
                         )
                         .unwrap_or(0),
                         running,
+                        successor: false,
                     });
                 }
             }
@@ -1171,6 +1255,7 @@ fn assignments(model: &Value) -> Vec<Assignment> {
                             )
                             .unwrap_or(0),
                             running: next_running,
+                            successor: true,
                         });
                     }
                 }
@@ -1193,6 +1278,7 @@ fn assignments(model: &Value) -> Vec<Assignment> {
                         )
                         .unwrap_or(0),
                         running: false,
+                        successor: false,
                     });
                 }
             }
@@ -1953,81 +2039,36 @@ pub(crate) fn requested(pod: &Value, resource: &str) -> i64 {
     sum.max(init)
 }
 
-fn memory_quantity_bytes(v: &Value) -> Option<u64> {
-    if let Some(n) = v.as_u64() {
-        return Some(n);
-    }
-    let s = v.as_str()?.trim();
-    if s.is_empty() {
-        return None;
-    }
-    const SUFFIXES: &[(&str, u64)] = &[
-        ("Ei", 1u64 << 60),
-        ("Pi", 1u64 << 50),
-        ("Ti", 1u64 << 40),
-        ("Gi", 1u64 << 30),
-        ("Mi", 1u64 << 20),
-        ("Ki", 1u64 << 10),
-        ("E", 1_000_000_000_000_000_000),
-        ("P", 1_000_000_000_000_000),
-        ("T", 1_000_000_000_000),
-        ("G", 1_000_000_000),
-        ("M", 1_000_000),
-        ("k", 1_000),
-    ];
-    let (num, mult) = SUFFIXES
-        .iter()
-        .find_map(|&(sfx, m)| s.strip_suffix(sfx).map(|n| (n, m)))
-        .unwrap_or((s, 1));
-    if let Ok(n) = num.parse::<u64>() {
-        return n.checked_mul(mult);
-    }
-    if num.contains('.') || num.contains(['e', 'E']) {
-        let f = num.parse::<f64>().ok()?;
-        if !f.is_finite() || f < 0.0 {
-            return None;
-        }
-        let scaled = f * (mult as f64);
-        if scaled.is_finite() && scaled <= u64::MAX as f64 {
-            return Some(scaled.round() as u64);
-        }
-    }
-    None
+/// Explicit discrete-GPU host memory reservation stamped on a live model Pod.
+/// Returns `0` for legacy pods created without an explicit `hostMemoryBytes` budget.
+fn pod_host_memory_bytes(pod: &Value) -> u64 {
+    pod["metadata"]["annotations"][crate::model_pod::ANN_HOST_MEMORY_BYTES]
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .and_then(|b| crate::model_pod::discrete_host_memory_bytes(Some(b)))
+        .unwrap_or(0)
 }
 
-/// Host memory request of a pod in bytes: the larger of its containers' sum and any init container,
-/// matching Kubernetes pod-level memory request scheduling semantics.
-fn pod_memory_request_bytes(pod: &Value) -> Option<u64> {
-    let one = |c: &Value| memory_quantity_bytes(&c["resources"]["requests"]["memory"]);
-    let mut any = false;
-    let mut sum = 0u64;
-    for c in array(&pod["spec"]["containers"]) {
-        if let Some(b) = one(c) {
-            any = true;
-            sum = sum.saturating_add(b);
-        }
-    }
-    let mut init_max = 0u64;
-    for c in array(&pod["spec"]["initContainers"]) {
-        if let Some(b) = one(c) {
-            any = true;
-            init_max = init_max.max(b);
-        }
-    }
-    any.then(|| sum.max(init_max))
-}
-
-/// Lenient semver: optional leading `v`, missing minor or patch, pre-release or build suffix ignored.
+/// Lenient semver: optional leading `v`, missing minor or patch; validates any `-pre`/`+build`
+/// suffix via `semver::Version::parse` before returning the `major.minor.patch` core.
 fn version(s: &str) -> Option<semver::Version> {
     let trimmed = s.trim();
     let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    let core = trimmed.split(['-', '+']).next()?;
+    let (core, suffix) = match trimmed.find(['-', '+']) {
+        Some(i) => (&trimmed[..i], &trimmed[i..]),
+        None => (trimmed, ""),
+    };
     let mut parts: Vec<&str> = core.split('.').collect();
-    if parts.len() > 3 {
+    if parts.is_empty() || parts.len() > 3 {
         return None;
     }
     parts.resize(3, "0");
-    semver::Version::parse(&parts.join(".")).ok()
+    let parsed = semver::Version::parse(&format!("{}{suffix}", parts.join("."))).ok()?;
+    Some(semver::Version::new(
+        parsed.major,
+        parsed.minor,
+        parsed.patch,
+    ))
 }
 
 #[cfg(test)]
@@ -4004,7 +4045,12 @@ mod tests {
     fn ha_rollout_preserves_serving_pod_host_budget_on_increase_and_decrease() {
         let pod_with_mem = |pod_name: &str, model_name: &str, node_name: &str, mem_bytes: u64| {
             json!({
-                "metadata": {"name": pod_name, "namespace": "ns", "labels": {MODEL_LABEL: model_name}},
+                "metadata": {
+                    "name": pod_name,
+                    "namespace": "ns",
+                    "labels": {MODEL_LABEL: model_name},
+                    "annotations": {crate::model_pod::ANN_HOST_MEMORY_BYTES: mem_bytes.to_string()}
+                },
                 "spec": {
                     "nodeName": node_name,
                     "containers": [{
@@ -4283,9 +4329,38 @@ mod tests {
         let mut ple_big = model("ple-big", 30, 1);
         ple_big["spec"]["hostMemoryBytes"] = json!(40 * GIB);
 
+        // Legacy live pods (`requests.memory: "1Gi"`, no host-memory annotation) must stay
+        // zero-host-budget so `zero-host` is never selected as a victim.
+        let legacy_pod = json!({
+            "metadata": {"name": "zero-host-0-0", "namespace": "ns", "labels": {MODEL_LABEL: "zero-host"}},
+            "spec": {
+                "nodeName": "gpu-a",
+                "containers": [{"name": "tessera", "resources": {"requests": {"memory": "1Gi"}}}]
+            },
+            "status": {"phase": "Running"}
+        });
+        let ple_small_pod = json!({
+            "metadata": {
+                "name": "ple-small-0-0",
+                "namespace": "ns",
+                "labels": {MODEL_LABEL: "ple-small"},
+                "annotations": {crate::model_pod::ANN_HOST_MEMORY_BYTES: (30 * GIB).to_string()}
+            },
+            "spec": {
+                "nodeName": "gpu-a",
+                "containers": [{"name": "tessera", "resources": {"requests": {"memory": (30 * GIB).to_string()}}}]
+            },
+            "status": {"phase": "Running"}
+        });
+
         let mut nodes = vec![gpu_a, gpu_b];
         let mut models = vec![zero_host, ple_small, ple_big];
-        run(&mut nodes, &mut models, &[], &[]);
+        run(
+            &mut nodes,
+            &mut models,
+            &[],
+            &[legacy_pod.clone(), ple_small_pod],
+        );
 
         // `zero-host` must NOT be evicted; only `ple-small` moves to gpu-b.
         assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("gpu-a"));
@@ -4294,9 +4369,90 @@ mod tests {
 
         // Once `ple-small` exits gpu-a and live hostAvailableBytes recovers, `ple-big` places on gpu-a.
         nodes[0]["status"]["live"]["hostAvailableBytes"] = json!(60 * GIB);
-        run(&mut nodes, &mut models, &[], &[]);
+        run(&mut nodes, &mut models, &[], &[legacy_pod]);
         assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("gpu-a"));
         assert_eq!(node_of(&models[1], 0, 0).as_deref(), Some("gpu-b"));
         assert_eq!(node_of(&models[2], 0, 0).as_deref(), Some("gpu-a"));
+    }
+
+    #[test]
+    fn placed_ha_successor_requeues_when_host_budget_increases() {
+        let mut gpu = node("gpu-1", 100, "10.0.0.1");
+        gpu["status"]["inventory"]["hostMemoryBytes"] = json!(64 * GIB);
+        gpu["status"]["live"]["hostAvailableBytes"] = json!(24 * GIB);
+
+        // 40 GiB serving pod + placed 10 GiB successor pod; spec then increases to 30 GiB (40 + 30 > 64).
+        let serving_40g = json!({
+            "metadata": {
+                "name": "ple-0-0", "namespace": "ns", "labels": {MODEL_LABEL: "ple"},
+                "annotations": {crate::model_pod::ANN_HOST_MEMORY_BYTES: (40 * GIB).to_string()}
+            },
+            "spec": {"nodeName": "gpu-1", "containers": [{"name": "tessera", "resources": {"requests": {"memory": (40 * GIB).to_string()}}}]},
+            "status": {"phase": "Running"}
+        });
+        let succ_10g = json!({
+            "metadata": {
+                "name": "ple-0-0-b", "namespace": "ns", "labels": {MODEL_LABEL: "ple"},
+                "annotations": {crate::model_pod::ANN_HOST_MEMORY_BYTES: (10 * GIB).to_string()}
+            },
+            "spec": {"nodeName": "gpu-1", "containers": [{"name": "tessera", "resources": {"requests": {"memory": (10 * GIB).to_string()}}}]},
+            "status": {"phase": "Pending"}
+        });
+
+        let make_model = || {
+            let mut m = model("ple", 20, 1);
+            m["spec"]["rollout"] = json!({"highAvailability": true});
+            m["spec"]["hostMemoryBytes"] = json!(30 * GIB);
+            m["status"] = json!({"replicas": [{
+                "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+                "ranks": [{"rank": 0, "node": "gpu-1", "pod": "ple-0-0", "instanceId": "id0"}],
+                "next": {
+                    "reason": "update", "startSeq": 2, "state": "pending",
+                    "ranks": [{"rank": 0, "node": "gpu-1", "pod": "ple-0-0-b", "instanceId": "id1"}]
+                }
+            }]});
+            m
+        };
+
+        // Case A: live 10 GiB successor pod exists when spec rises to 30 GiB -> unplaced for recreation.
+        let mut nodes_live = vec![gpu.clone()];
+        let mut models_live = vec![make_model()];
+        run(
+            &mut nodes_live,
+            &mut models_live,
+            &[],
+            &[serving_40g.clone(), succ_10g],
+        );
+        assert_eq!(
+            models_live[0]["status"]["replicas"][0]["next"]["ranks"],
+            json!([])
+        );
+
+        // Case B: pre-pod placed successor when spec rises to 30 GiB -> also unplaced.
+        let mut nodes_pre = vec![gpu];
+        let mut models_pre = vec![make_model()];
+        run(&mut nodes_pre, &mut models_pre, &[], &[serving_40g]);
+        assert_eq!(
+            models_pre[0]["status"]["replicas"][0]["next"]["ranks"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn malformed_min_tesserax_suffixes_fail_closed() {
+        assert_eq!(
+            parse_min_tesserax(Some(">=0.8.2-rc.1")),
+            MinTesserax::Required(semver::Version::new(0, 8, 2))
+        );
+        assert_eq!(
+            parse_min_tesserax(Some(">=0.8.2+build.7")),
+            MinTesserax::Required(semver::Version::new(0, 8, 2))
+        );
+        for bad in [">=0.8.2-", ">=0.8.2+???", ">=0.8.2-rc..1", ">=0.8.2+"] {
+            assert!(
+                matches!(parse_min_tesserax(Some(bad)), MinTesserax::Invalid(_)),
+                "expected invalid for {bad}"
+            );
+        }
     }
 }

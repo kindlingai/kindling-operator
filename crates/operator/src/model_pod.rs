@@ -26,6 +26,7 @@ pub const ANN_ATTEMPT: &str = "kindlingai.dev/attempt";
 pub const ANN_PORT: &str = "kindlingai.dev/port";
 pub const ANN_PEER_PORT: &str = "kindlingai.dev/peer-port";
 pub const ANN_HASH: &str = "kindlingai.dev/spec-hash";
+pub const ANN_HOST_MEMORY_BYTES: &str = "kindlingai.dev/host-memory-bytes";
 
 pub fn pod_name(model: &str, replica: u32, rank: u32) -> String {
     format!("{model}-{replica}-{rank}")
@@ -396,12 +397,14 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
             .pointer("/status/inventory/backend")
             .and_then(Value::as_str)
             .is_some_and(|b| b.eq_ignore_ascii_case("host"));
+    let mut explicit_host_mem = None;
     if let (Some(m), true) = (memory, shares_host) {
         requests.insert("memory".into(), json!(m.to_string()));
         limits.insert("memory".into(), json!((m + CGROUP_EXTRA_BYTES).to_string()));
     } else if let (Some(h), false) = (discrete_host_memory_bytes(v.host_memory_bytes), shares_host)
     {
         requests.insert("memory".into(), json!(h.to_string()));
+        explicit_host_mem = Some(h);
     } else {
         requests.insert("memory".into(), json!("1Gi"));
     }
@@ -457,6 +460,9 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
     });
     if multi {
         annotations[ANN_PEER_PORT] = json!(i.peer_port.to_string());
+    }
+    if let Some(h) = explicit_host_mem {
+        annotations[ANN_HOST_MEMORY_BYTES] = json!(h.to_string());
     }
 
     let mut spec = Map::new();
@@ -736,6 +742,11 @@ mod tests {
         let r = &p["spec"]["containers"][0]["resources"];
         assert_eq!(r["requests"]["memory"], "1Gi");
         assert!(r["limits"].get("memory").is_none());
+        assert!(
+            p["metadata"]["annotations"]
+                .get(ANN_HOST_MEMORY_BYTES)
+                .is_none()
+        );
 
         // With hostMemoryBytes > 1 GiB (e.g. 40 GiB PLE tables), requests that many bytes.
         let ple = 40 * GIB;
@@ -745,6 +756,10 @@ mod tests {
         let r_ple = &p_ple["spec"]["containers"][0]["resources"];
         assert_eq!(r_ple["requests"]["memory"], ple.to_string());
         assert!(r_ple["limits"].get("memory").is_none());
+        assert_eq!(
+            p_ple["metadata"]["annotations"][ANN_HOST_MEMORY_BYTES],
+            ple.to_string()
+        );
 
         // With hostMemoryBytes < 1 GiB, clamps up to 1 GiB (as bytes string).
         let model_small = json!({"metadata": {"name": "m"}, "spec": {
@@ -753,6 +768,10 @@ mod tests {
         let r_small = &p_small["spec"]["containers"][0]["resources"];
         assert_eq!(r_small["requests"]["memory"], GIB.to_string());
         assert!(r_small["limits"].get("memory").is_none());
+        assert_eq!(
+            p_small["metadata"]["annotations"][ANN_HOST_MEMORY_BYTES],
+            GIB.to_string()
+        );
 
         // Variant-level hostMemoryBytes overrides top-level on discrete GPU.
         let model_var = json!({
