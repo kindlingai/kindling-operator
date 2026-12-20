@@ -118,7 +118,7 @@ impl Node {
             total,
             host,
             headroom: cls["headroomBytes"].as_u64().unwrap_or_else(|| {
-                kindling::proto::default_headroom_bytes(total.unwrap_or(0), shares)
+                kindling_core::proto::default_headroom_bytes(total.unwrap_or(0), shares)
             }),
             free,
             device: inv["device"].as_str().unwrap_or_default().to_lowercase(),

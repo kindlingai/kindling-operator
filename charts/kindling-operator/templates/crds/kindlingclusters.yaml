@@ -1111,7 +1111,7 @@ spec:
                           type: array
                       type: object
                     headroomBytes:
-                      description: 'Default: `kindling::proto::default_headroom_bytes`.'
+                      description: 'Default: `kindling_core::proto::default_headroom_bytes`.'
                       format: uint64
                       minimum: 0.0
                       nullable: true

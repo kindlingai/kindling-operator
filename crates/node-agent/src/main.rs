@@ -7,7 +7,7 @@ mod hw;
 mod status;
 
 use anyhow::{Context, Result};
-use kindling::machine::{
+use kindling_core::machine::{
     MachineProbe, detect_backend_native, disk_free_bytes, host_available_bytes, parse_machine_json,
 };
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, Patch, PatchParams};
@@ -101,7 +101,7 @@ async fn main() -> Result<()> {
         let live = match probe(&node).await {
             Ok(p) => {
                 if gate.is_none()
-                    && kindling::machine::is_supported_gpu_backend(&p.inventory.backend)
+                    && kindling_core::machine::is_supported_gpu_backend(&p.inventory.backend)
                 {
                     gate = Some(tokio::spawn(donate::run(
                         p.clone(),
@@ -137,7 +137,7 @@ async fn main() -> Result<()> {
             inventory,
             live,
             net: status::net(
-                &kindling::net::to_net_inventory(),
+                &kindling_core::net::to_net_inventory(),
                 Path::new("/sys"),
                 Path::new("/dev"),
             ),

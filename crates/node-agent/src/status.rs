@@ -2,8 +2,8 @@
 //! and decides when a new snapshot is worth a patch.
 
 use crate::hw;
-use kindling::machine::{MachineProbe, is_supported_backend};
-use kindling::proto::{MachineInventory, NetInventory};
+use kindling_core::machine::{MachineProbe, is_supported_backend};
+use kindling_core::proto::{MachineInventory, NetInventory};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -182,7 +182,7 @@ impl Sent {
 mod tests {
     use super::*;
     use crate::hw::tests::{put, temp};
-    use kindling::proto::NetInterface;
+    use kindling_core::proto::NetInterface;
 
     fn machine(backend: &str, shares: bool, device_mem: u64) -> MachineProbe {
         MachineProbe {

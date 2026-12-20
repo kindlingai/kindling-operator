@@ -21,7 +21,7 @@ pub struct ModelSpec {
     pub recipe: Recipe,
     #[serde(default)]
     pub workload: Workload,
-    /// Default: `kindling::recipe::effective_model_name`.
+    /// Default: `kindling_core::recipe::effective_model_name`.
     #[serde(default)]
     pub served_model_name: String,
     #[serde(default)]
@@ -254,7 +254,7 @@ pub struct ModelStatus {
     pub conditions: Vec<Condition>,
 }
 
-/// `state` and `reason` hold `kindling::proto::InstanceState` and `InstanceReason` strings.
+/// `state` and `reason` hold `kindling_core::proto::InstanceState` and `InstanceReason` strings.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]

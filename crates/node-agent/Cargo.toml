@@ -17,8 +17,9 @@ kind-e2e = []
 anyhow.workspace = true
 chrono.workspace = true
 k8s-openapi.workspace = true
-kindling.workspace = true
 kindling-api.workspace = true
+kindling-core.workspace = true
+kindling-donate.workspace = true
 kube.workspace = true
 nix = { version = "0.29", default-features = false, features = ["fs"] }
 reqwest.workspace = true

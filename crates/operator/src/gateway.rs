@@ -73,7 +73,7 @@ pub fn engine_surface(nodes: &[Value]) -> Option<String> {
 
 /// Makes `surface` the routes and recipe keys this process validates recipes against.
 pub fn adopt_engine_surface(surface: Option<&str>) {
-    use kindling::surface::EngineSurface;
+    use kindling_core::surface::EngineSurface;
     if let Some(parsed) = surface.and_then(|s| EngineSurface::from_cli_json(s.as_bytes()))
         && *EngineSurface::current() != parsed
     {

@@ -6,7 +6,9 @@ edition.workspace = true
 
 [dependencies]
 kindling-api.workspace = true
-kindling.workspace = true
+kindling-core.workspace = true
+kindling-release.workspace = true
+kindling-tunnel.workspace = true
 kube.workspace = true
 k8s-openapi.workspace = true
 tokio.workspace = true

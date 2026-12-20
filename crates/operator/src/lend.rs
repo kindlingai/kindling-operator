@@ -424,7 +424,7 @@ pub async fn reconcile(
     if let Some(url) = relay {
         for (id, (target, label, token)) in targets {
             tunnels.entry(id.to_owned()).or_insert_with(|| {
-                let task = tokio::spawn(kindling::lend_tunnel::run_tunnel(
+                let task = tokio::spawn(kindling_tunnel::run_tunnel(
                     url.to_owned(),
                     id.to_owned(),
                     label.to_owned(),

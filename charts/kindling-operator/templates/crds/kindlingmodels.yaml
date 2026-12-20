@@ -254,7 +254,7 @@ spec:
                 type: object
               servedModelName:
                 default: ''
-                description: 'Default: `kindling::recipe::effective_model_name`.'
+                description: 'Default: `kindling_core::recipe::effective_model_name`.'
                 type: string
               startSeq:
                 default: 1
@@ -406,7 +406,7 @@ spec:
               replicas:
                 default: []
                 items:
-                  description: '`state` and `reason` hold `kindling::proto::InstanceState` and `InstanceReason` strings.'
+                  description: '`state` and `reason` hold `kindling_core::proto::InstanceState` and `InstanceReason` strings.'
                   properties:
                     attempts:
                       default: 0

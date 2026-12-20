@@ -1,8 +1,8 @@
 //! Pure renderers for the objects of one `KindlingModel`: recipe ConfigMap, Service and one
 //! Pod per (replica, rank). Owner references and pruning are the caller's job.
 
-use kindling::guard::{CGROUP_EXTRA_BYTES, knob_args, mentat_cluster_args};
-use kindling::proto::InstanceKnobs;
+use kindling_core::guard::{CGROUP_EXTRA_BYTES, knob_args, mentat_cluster_args};
+use kindling_core::proto::InstanceKnobs;
 use serde_json::{Map, Value, json};
 
 use kindling_api::{
