@@ -1518,6 +1518,32 @@ fn assignments(model: &Value) -> Vec<Assignment> {
         let entry = array(&model["status"]["replicas"])
             .iter()
             .find(|e| e["index"].as_u64() == Some(replica as u64));
+        let ranks = entry.map_or(&[][..], |e| array(&e["ranks"]));
+        let manual_spec_nodes: Vec<&str> = if !auto {
+            array(&model["spec"]["placement"]["nodes"][replica])
+                .iter()
+                .filter_map(Value::as_str)
+                .collect()
+        } else {
+            vec![]
+        };
+        let manual_repinned = !auto
+            && !manual_spec_nodes.is_empty()
+            && manual_spec_nodes
+                != ranks
+                    .iter()
+                    .filter_map(|r| r["node"].as_str())
+                    .collect::<Vec<_>>();
+        let manual_repin_restarts = manual_repinned
+            && entry.is_some_and(|e| {
+                e["state"].as_str() == Some("failed")
+                    && !manual_spec_nodes.iter().all(|n| {
+                        array(&e["failedNodes"])
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|f| f == *n)
+                    })
+            });
         let restarting = entry.is_some_and(|e| {
             e["state"].as_str() != Some("running")
                 && e["startSeq"].as_u64().is_some_and(|q| q != start_seq)
@@ -1529,11 +1555,11 @@ fn assignments(model: &Value) -> Vec<Assignment> {
             matches!(e["state"].as_str(), Some("failed" | "stopped"))
                 && !restarting
                 && !recoverable_fail
+                && !manual_repin_restarts
         }) {
             continue;
         }
-        let ranks = entry.map_or(&[][..], |e| array(&e["ranks"]));
-        if ranks.iter().any(|r| r["node"].is_string()) || auto {
+        if (ranks.iter().any(|r| r["node"].is_string()) && !manual_repinned) || auto {
             let eff = crate::model_pod::variant_of(model, entry);
             let running = entry.is_some_and(|e| e["state"].as_str() == Some("running"));
             for r in ranks {
@@ -5460,11 +5486,31 @@ mod tests {
         }]});
         let mut comp_c = model("comp-c", 20, 1);
         comp_c["spec"]["hostMemoryBytes"] = json!(40 * GIB);
-        let mut ns_11c = vec![f0, f1];
+        let mut ns_11c = vec![f0.clone(), f1.clone()];
         let mut ms_11c = vec![mr_port, comp_c];
         run(&mut ns_11c, &mut ms_11c, &[], &[]);
         assert_eq!(node_of(&ms_11c[0], 0, 0).as_deref(), Some("gpu-f0"));
         assert_eq!(node_of(&ms_11c[0], 0, 1).as_deref(), Some("gpu-f1"));
         assert_eq!(node_of(&ms_11c[1], 0, 0), None);
+
+        // (d) Repinned failed Manual replica with bumped `startSeq` reserves capacity on its
+        //     current `spec.placement.nodes` (`gpu-f1`), NOT its stale status node (`gpu-f0`),
+        //     so a competing 40 GiB Auto model lands on `gpu-f0` and cannot oversubscribe `gpu-f1`.
+        let mut man_repin = model("man-repin", 20, 1);
+        man_repin["spec"]["startSeq"] = json!(2);
+        man_repin["spec"]["hostMemoryBytes"] = json!(40 * GIB);
+        man_repin["spec"]["placement"] = json!({"mode": "Manual", "nodes": [["gpu-f1"]]});
+        man_repin["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "failed", "reason": "crashed",
+            "failedNodes": ["gpu-f0"],
+            "ranks": [{"rank": 0, "node": "gpu-f0", "pod": "man-repin-0-0", "instanceId": "m0"}]
+        }]});
+        let mut comp_d = model("comp-d", 20, 1);
+        comp_d["spec"]["hostMemoryBytes"] = json!(40 * GIB);
+        let mut ns_11d = vec![f0, f1];
+        let mut ms_11d = vec![man_repin, comp_d];
+        run(&mut ns_11d, &mut ms_11d, &[], &[]);
+        assert_eq!(node_of(&ms_11d[1], 0, 0).as_deref(), Some("gpu-f0"));
+        assert_eq!(ns_11d[1]["status"]["allocatedBytes"], json!(20 * GIB));
     }
 }
