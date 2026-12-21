@@ -1858,6 +1858,7 @@ fn advance_next(
                 && s(run.model, "/spec/placement/nodeClass").is_none_or(|want| want == node_cls)
                 && crate::placement::replica_variant_ok(run.cluster, run.model, node, r)
         }),
+        "rebalance" => false,
         _ => false,
     };
     if cancel {
@@ -1907,10 +1908,14 @@ fn advance_next(
                 .push((name(np).to_string(), !run.node_ok(&next_node_name)));
         }
         mark_failed(r, std::slice::from_ref(&next_node_name));
-        put(&mut r["next"], "ranks", json!([]));
-        put(&mut r["next"], "state", json!("pending"));
-        put(&mut r["next"], "message", json!(msg));
-        del(&mut r["next"], &["catalogWait", "variant"]);
+        if reason == "rebalance" {
+            del(r, &["next"]);
+        } else {
+            put(&mut r["next"], "ranks", json!([]));
+            put(&mut r["next"], "state", json!("pending"));
+            put(&mut r["next"], "message", json!(msg));
+            del(&mut r["next"], &["catalogWait", "variant"]);
+        }
     };
 
     let Some(next_node) = run.node(&next_node_name) else {
@@ -5509,6 +5514,90 @@ mod tests {
         assert_eq!(out.delete, [("demo-0-0-b".to_string(), false)]);
         assert!(out.replicas[0].get("next").is_none());
         assert!(out.replicas[0].get("updating").is_none());
+    }
+
+    #[test]
+    fn ha_rebalance_successor_swaps_without_canceling_and_clears_on_failure() {
+        let mut c = cluster();
+        c["spec"]["nodeClasses"][0]["gpu"] = json!({"access": "Runtime"});
+        c["spec"]["nodeClasses"][0]["headroomBytes"] = json!(0);
+        let ns = vec![
+            auto_knode("a", "10.0.0.1", 80),
+            auto_knode("b", "10.0.0.2", 80),
+        ];
+        let mut m = ha_auto_model(json!({}));
+        m["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+            "ranks": [{"rank": 0, "node": "a", "pod": "demo-0-0", "instanceId": "id0"}],
+            "next": {
+                "reason": "rebalance", "startSeq": 1, "state": "pending",
+                "ranks": [{"rank": 0, "node": "b", "pod": "demo-0-0-b"}]
+            }
+        }]});
+        let old_pod = live_named(
+            &run(&m, &c, &ns, NOW),
+            "a",
+            0,
+            None,
+            "10.1.1.1",
+            "Running",
+            true,
+        );
+
+        // Even though `a` is healthy and schedulable, `advance_next` must NOT cancel `rebalance`.
+        let out = adv(
+            &run(&m, &c, &ns, NOW),
+            std::slice::from_ref(&old_pod),
+            &HashMap::new(),
+        );
+        assert_eq!(out.create.len(), 1);
+        assert_eq!(name(&out.create[0]), "demo-0-0-b");
+        assert!(out.delete.is_empty());
+        assert_eq!(out.replicas[0]["next"]["reason"], "rebalance");
+
+        // When the successor fails on `b`, `next` is cleared (not left pending) and `b` is
+        // recorded in `failedNodes` while `demo-0-0` keeps serving on `a`.
+        let mut failed_succ = out.create[0].clone();
+        failed_succ["metadata"]["creationTimestamp"] = json!(ts(NOW + 2));
+        failed_succ["status"] = json!({"phase": "Failed"});
+        let mut m_fail = m.clone();
+        m_fail["status"]["replicas"] = Value::Array(out.replicas.clone());
+        let out_fail = adv(
+            &run(&m_fail, &c, &ns, NOW + 5),
+            &[old_pod.clone(), failed_succ],
+            &HashMap::new(),
+        );
+        assert_eq!(out_fail.delete, [("demo-0-0-b".to_string(), false)]);
+        assert!(out_fail.replicas[0].get("next").is_none());
+        assert_eq!(out_fail.replicas[0]["failedNodes"], json!(["b"]));
+        assert_eq!(out_fail.replicas[0]["ranks"][0]["node"], "a");
+
+        // When the successor becomes Ready on `b`, it swaps cleanly while preserving `instanceId`
+        // and keeping `demo-0-0` alive until the next pass.
+        let mut ready_succ = out.create[0].clone();
+        ready_succ["metadata"]["creationTimestamp"] = json!(ts(NOW + 2));
+        ready_succ["status"] = json!({"phase": "Running", "podIP": "10.1.1.2",
+            "conditions": [{"type": "Ready", "status": "True"}]});
+        m["status"]["replicas"] = Value::Array(out.replicas);
+        let out_swap = adv(
+            &run(&m, &c, &ns, NOW + 10),
+            &[old_pod.clone(), ready_succ.clone()],
+            &HashMap::new(),
+        );
+        assert!(out_swap.delete.is_empty());
+        assert!(out_swap.replicas[0].get("next").is_none());
+        assert_eq!(out_swap.replicas[0]["ranks"][0]["node"], "b");
+        assert_eq!(out_swap.replicas[0]["ranks"][0]["pod"], "demo-0-0-b");
+        assert_eq!(out_swap.replicas[0]["ranks"][0]["instanceId"], "id0");
+
+        // Following pass retires the old pod on `a`.
+        m["status"]["replicas"] = Value::Array(out_swap.replicas);
+        let out_retire = adv(
+            &run(&m, &c, &ns, NOW + 15),
+            &[old_pod, ready_succ],
+            &HashMap::new(),
+        );
+        assert_eq!(out_retire.delete, [("demo-0-0".to_string(), false)]);
     }
 
     #[test]

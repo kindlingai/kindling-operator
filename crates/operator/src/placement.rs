@@ -863,18 +863,23 @@ pub fn place(
                 .iter()
                 .position(|r| r["index"].as_u64() == Some(a.replica as u64))
             {
-                let next = object(&mut models[mi]["status"]["replicas"][pos]["next"]);
-                next.insert("ranks".into(), json!([]));
-                next.insert("state".into(), "pending".into());
-                next.remove("message");
-                next.remove("variant");
-                todo.push(Todo {
-                    model: mi,
-                    pos,
-                    index: a.replica,
-                    prev_ids: vec![],
-                    successor: true,
-                });
+                let entry = &mut models[mi]["status"]["replicas"][pos];
+                if entry["next"]["reason"].as_str() == Some("rebalance") {
+                    object(entry).remove("next");
+                } else {
+                    let next = object(&mut entry["next"]);
+                    next.insert("ranks".into(), json!([]));
+                    next.insert("state".into(), "pending".into());
+                    next.remove("message");
+                    next.remove("variant");
+                    todo.push(Todo {
+                        model: mi,
+                        pos,
+                        index: a.replica,
+                        prev_ids: vec![],
+                        successor: true,
+                    });
+                }
             }
             return;
         }
@@ -1027,7 +1032,8 @@ pub fn place(
             let cur_node = entry["ranks"][0]["node"]
                 .as_str()
                 .and_then(|n| idx.get(n).copied());
-            let allow_current = entry["next"]["reason"].as_str() != Some("move");
+            let allow_current =
+                !matches!(entry["next"]["reason"].as_str(), Some("move" | "rebalance"));
             let own = allow_current.then_some(t.index);
             let eligible_map: HashMap<usize, usize> = (0..infos.len())
                 .filter_map(|i| {
@@ -1455,6 +1461,7 @@ fn sync_replicas(
                         .get(&(ni, format!("{ns}/{next_pod}")))
                         .is_some_and(|&live| want > live)
                 });
+            let is_rebalance = e["next"]["reason"].as_str() == Some("rebalance");
             if !next_ranks.is_empty()
                 && e["next"]["state"] != "running"
                 && (node_bad || variant_bad || host_grew)
@@ -1469,20 +1476,28 @@ fn sync_replicas(
                     }
                     e["failedNodes"] = json!(failed);
                 }
-                let next = object(&mut e["next"]);
-                next.insert("ranks".into(), json!([]));
-                next.insert("state".into(), "pending".into());
-                next.remove("message");
-                next.remove("variant");
+                if is_rebalance {
+                    object(&mut e).remove("next");
+                } else {
+                    let next = object(&mut e["next"]);
+                    next.insert("ranks".into(), json!([]));
+                    next.insert("state".into(), "pending".into());
+                    next.remove("message");
+                    next.remove("variant");
+                }
             }
-            if array(&e["next"]["ranks"]).is_empty() {
-                todo.push(Todo {
-                    model: mi,
-                    pos: out.len(),
-                    index,
-                    prev_ids: vec![],
-                    successor: true,
-                });
+            if e["next"].is_object() && array(&e["next"]["ranks"]).is_empty() {
+                if is_rebalance {
+                    object(&mut e).remove("next");
+                } else {
+                    todo.push(Todo {
+                        model: mi,
+                        pos: out.len(),
+                        index,
+                        prev_ids: vec![],
+                        successor: true,
+                    });
+                }
             }
         }
         out.push(e);
@@ -1811,6 +1826,11 @@ struct Victim {
     fresh_host: bool,
     failed: Vec<String>,
     pod_key: String,
+    succ_pod: String,
+    /// `true` when this victim must relocate via a zero-downtime HA `next` successor.
+    ha_serving: bool,
+    /// Destination node index if this replica already has an in-flight `next` moving off `node`.
+    in_flight_dest: Option<usize>,
 }
 
 enum RebalanceOutcome {
@@ -1833,20 +1853,14 @@ fn collect_victims(
     for (&mi, vreq) in reqs {
         // Single-rank Auto models only (strictly smaller than the target on the contested node is
         // enforced per candidate node): guarantees rebalancing can never cycle.
-        // HA-eligible models are never evicted by rebalancing.
-        if mi == target_model
-            || vreq.ranks != 1
-            || crate::maintenance::ha_eligible(cluster, &models[mi])
-        {
+        // HA-eligible serving replicas are relocated via a zero-downtime `next` successor instead
+        // of cold eviction.
+        if mi == target_model || vreq.ranks != 1 {
             continue;
         }
+        let ha = crate::maintenance::ha_eligible(cluster, &models[mi]);
         for (pos, r) in array(&models[mi]["status"]["replicas"]).iter().enumerate() {
             if r["state"].as_str() == Some("failed") {
-                continue;
-            }
-            if let Some(placed) = r["placedAt"].as_str().and_then(parse_rfc3339)
-                && now - placed < REBALANCE_COOLDOWN_SECS
-            {
                 continue;
             }
             let ranks = array(&r["ranks"]);
@@ -1859,16 +1873,36 @@ fn collect_victims(
             let Some(&node_i) = idx.get(node_name) else {
                 continue;
             };
+            let in_flight_dest = if r["next"].is_object() {
+                match array(&r["next"]["ranks"])
+                    .first()
+                    .and_then(|rk| rk["node"].as_str())
+                    .and_then(|n| idx.get(n).copied())
+                {
+                    Some(dest) if dest != node_i => Some(dest),
+                    // Pending or same-node HA rollout already in progress: do not disturb it.
+                    _ => continue,
+                }
+            } else {
+                None
+            };
+            if in_flight_dest.is_none()
+                && let Some(placed) = r["placedAt"].as_str().and_then(parse_rfc3339)
+                && now - placed < REBALANCE_COOLDOWN_SECS
+            {
+                continue;
+            }
             let index = r["index"].as_u64().unwrap_or(pos as u64) as usize;
             let failed = array(&r["failedNodes"])
                 .iter()
                 .filter_map(|n| n.as_str().map(String::from))
                 .collect();
-            let pod_key = ranks[0]["pod"]
-                .as_str()
-                .filter(|s| !s.is_empty())
+            let cur_pod = ranks[0]["pod"].as_str().filter(|s| !s.is_empty());
+            let pod_key = cur_pod
                 .map(|p| format!("{}/{p}", vreq.ns))
                 .unwrap_or_else(|| vreq.pod_key(index, 0));
+            let succ_pod =
+                crate::model_pod::alternate_pod_name(&vreq.model, index as u32, 0, cur_pod);
             let eff = crate::model_pod::variant_of(&models[mi], Some(r));
             let budget = eff.memory_bytes.unwrap_or(vreq.variants[0].budget);
             let host_budget = pod_host_mem
@@ -1889,12 +1923,17 @@ fn collect_victims(
                 fresh_host,
                 failed,
                 pod_key,
+                succ_pod,
+                ha_serving: ha && running,
+                in_flight_dest,
             });
         }
     }
     victims.sort_by(|a, b| {
-        a.budget
-            .cmp(&b.budget)
+        b.in_flight_dest
+            .is_some()
+            .cmp(&a.in_flight_dest.is_some())
+            .then_with(|| a.budget.cmp(&b.budget))
             .then_with(|| reqs[&a.model].model.cmp(&reqs[&b.model].model))
             .then(a.index.cmp(&b.index))
     });
@@ -2058,9 +2097,22 @@ fn try_rebalance(
         None
     };
 
-    // Build candidate target sets `(moves, variant_idx, targets, per_node_victims)`.
+    // Build candidate target sets `((new_moves, total_victims), variant_idx, targets, per_node_victims)`.
+    // Preferring fewer new moves ensures an already-in-flight HA move is waited on instead of
+    // starting fresh relocations on other nodes on the next pass.
+    let new_moves = |picked: &[usize]| -> usize {
+        picked
+            .iter()
+            .filter(|&&vi| victims[vi].in_flight_dest.is_none())
+            .count()
+    };
     let eligible_set: HashSet<usize> = eligible.iter().copied().collect();
-    type TargetSet = (usize, usize, Vec<usize>, HashMap<usize, Vec<usize>>);
+    type TargetSet = (
+        (usize, usize),
+        usize,
+        Vec<usize>,
+        HashMap<usize, Vec<usize>>,
+    );
     let mut target_sets: Vec<TargetSet> = vec![];
     if req.ranks == 1 {
         for &i in &candidates {
@@ -2069,7 +2121,12 @@ fn try_rebalance(
             }
             for (tvi, tv) in req.variants.iter().enumerate() {
                 if let Some(picked) = needed_for_variant(tv, i) {
-                    target_sets.push((picked.len(), tvi, vec![i], [(i, picked)].into()));
+                    target_sets.push((
+                        (new_moves(&picked), picked.len()),
+                        tvi,
+                        vec![i],
+                        [(i, picked)].into(),
+                    ));
                     break;
                 }
             }
@@ -2094,17 +2151,18 @@ fn try_rebalance(
                     continue;
                 }
                 group.sort_by(|&a, &b| {
-                    needed_on[&a]
-                        .len()
-                        .cmp(&needed_on[&b].len())
+                    new_moves(&needed_on[&a])
+                        .cmp(&new_moves(&needed_on[&b]))
+                        .then_with(|| needed_on[&a].len().cmp(&needed_on[&b].len()))
                         .then_with(|| infos[b].free_now().cmp(&infos[a].free_now()))
                         .then_with(|| infos[a].name.cmp(&infos[b].name))
                 });
                 group.truncate(req.ranks);
-                let moves: usize = group.iter().map(|i| needed_on[i].len()).sum();
+                let nm: usize = group.iter().map(|i| new_moves(&needed_on[i])).sum();
+                let total: usize = group.iter().map(|i| needed_on[i].len()).sum();
                 let picked: HashMap<usize, Vec<usize>> =
                     group.iter().map(|&i| (i, needed_on[&i].clone())).collect();
-                target_sets.push((moves, tvi, group, picked));
+                target_sets.push(((nm, total), tvi, group, picked));
             }
         }
     }
@@ -2116,28 +2174,46 @@ fn try_rebalance(
         })
     });
 
+    struct Relocation {
+        victim_idx: usize,
+        dest: usize,
+        /// `None` when the victim already has an in-flight HA move to `dest`.
+        dest_variant_idx: Option<usize>,
+    }
+
     struct RebalancePlan {
         variant_idx: usize,
         targets: Vec<usize>,
-        /// `(victim_idx, dest_node_idx, dest_variant_idx)`
-        relocations: Vec<(usize, usize, usize)>,
+        relocations: Vec<Relocation>,
     }
 
-    // Try each candidate target set and verify every evicted victim can be re-homed right now
-    // onto a node outside the target set.
+    // Try each candidate target set and verify every victim is either already migrating outside
+    // the target set or can be re-homed right now onto a node outside the target set.
     let mut plan: Option<RebalancePlan> = None;
-    for (moves, tvi, targets, needed_on) in target_sets {
-        if moves == 0 {
+    for ((_, total_victims), tvi, targets, needed_on) in target_sets {
+        if total_victims == 0 {
             continue;
         }
         let target_set: HashSet<usize> = targets.iter().copied().collect();
         let mut sim_infos = infos.to_vec();
         let mut sim_hosts = hosts.clone();
-        let mut relocations: Vec<(usize, usize, usize)> = vec![];
+        let mut relocations: Vec<Relocation> = vec![];
         let mut ok = true;
         for &src in &targets {
             for &vi in &needed_on[&src] {
                 let v = &victims[vi];
+                if let Some(dest) = v.in_flight_dest {
+                    if target_set.contains(&dest) {
+                        ok = false;
+                        break;
+                    }
+                    relocations.push(Relocation {
+                        victim_idx: vi,
+                        dest,
+                        dest_variant_idx: None,
+                    });
+                    continue;
+                }
                 let vreq = &reqs[&v.model];
                 let mut dests: Vec<(usize, usize)> = (0..sim_infos.len())
                     .filter_map(|j| {
@@ -2148,7 +2224,7 @@ fn try_rebalance(
                         {
                             return None;
                         }
-                        fits(vreq, &sim_infos[j], v.index, false).map(|dvi| (j, dvi))
+                        fits(vreq, &sim_infos[j], v.index, v.ha_serving).map(|dvi| (j, dvi))
                     })
                     .collect();
                 // Prefer smaller-total fitting nodes first (packs small models onto smaller GPUs),
@@ -2165,17 +2241,28 @@ fn try_rebalance(
                     break;
                 };
                 let dest_var = &vreq.variants[dest_vi];
-                sim_infos[src].alloc = sim_infos[src].alloc.saturating_sub(v.budget);
-                sim_infos[src].release_host(v.host_budget, v.fresh_host);
-                sim_infos[src].pods.remove(&v.pod_key);
-                remove_host(&mut sim_hosts, v.model, src, v.index);
+                if !v.ha_serving {
+                    sim_infos[src].alloc = sim_infos[src].alloc.saturating_sub(v.budget);
+                    sim_infos[src].release_host(v.host_budget, v.fresh_host);
+                    sim_infos[src].pods.remove(&v.pod_key);
+                    remove_host(&mut sim_hosts, v.model, src, v.index);
+                }
 
+                let dest_pod_key = if v.ha_serving {
+                    format!("{}/{}", vreq.ns, v.succ_pod)
+                } else {
+                    vreq.pod_key(v.index, 0)
+                };
                 sim_infos[dest].alloc += dest_var.budget;
                 sim_infos[dest].fresh += dest_var.budget;
                 sim_infos[dest].charge_host(dest_var.host_budget, true);
-                sim_infos[dest].pods.insert(vreq.pod_key(v.index, 0));
+                sim_infos[dest].pods.insert(dest_pod_key);
                 add_host(&mut sim_hosts, v.model, dest, v.index);
-                relocations.push((vi, dest, dest_vi));
+                relocations.push(Relocation {
+                    victim_idx: vi,
+                    dest,
+                    dest_variant_idx: Some(dest_vi),
+                });
             }
             if !ok {
                 break;
@@ -2198,13 +2285,48 @@ fn try_rebalance(
     } = plan?;
     // Apply victim relocations to models, infos, and hosts.
     let mut notes = vec![];
-    for (vi, dest, dest_vi) in relocations {
-        let v = &victims[vi];
+    let mut any_ha = false;
+    for rel in relocations {
+        let v = &victims[rel.victim_idx];
         let vreq = &reqs[&v.model];
-        let dest_var = &vreq.variants[dest_vi];
         let src = v.node;
+        let dest = rel.dest;
         let src_name = infos[src].name.clone();
         let dest_name = infos[dest].name.clone();
+        notes.push(format!("{} ({src_name} -> {dest_name})", vreq.model));
+
+        let Some(dest_vi) = rel.dest_variant_idx else {
+            // Victim already has an in-flight HA move to `dest`; wait for it to finish.
+            any_ha = true;
+            continue;
+        };
+        let dest_var = &vreq.variants[dest_vi];
+        if v.ha_serving {
+            any_ha = true;
+            let start_seq = models[v.model]["spec"]["startSeq"].as_u64().unwrap_or(1);
+            let entry = &mut models[v.model]["status"]["replicas"][v.pos];
+            let mut next = json!({
+                "reason": "rebalance",
+                "startSeq": start_seq,
+                "state": "pending",
+                "ranks": [{"rank": 0, "node": dest_name, "pod": v.succ_pod}],
+            });
+            if let Some(vname) = &dest_var.name {
+                next["variant"] = vname.clone().into();
+            }
+            entry["next"] = next;
+
+            // Keep the serving pod charged to `src` until the successor swaps and retires it.
+            infos[dest].alloc += dest_var.budget;
+            infos[dest].fresh += dest_var.budget;
+            infos[dest].charge_host(dest_var.host_budget, true);
+            infos[dest]
+                .pods
+                .insert(format!("{}/{}", vreq.ns, v.succ_pod));
+            add_host(hosts, v.model, dest, v.index);
+            continue;
+        }
+
         let entry = &mut models[v.model]["status"]["replicas"][v.pos];
         let prev_id = entry["ranks"][0]["instanceId"].as_str().map(String::from);
         let mut r = json!({"rank": 0, "node": dest_name});
@@ -2245,8 +2367,6 @@ fn try_rebalance(
         infos[dest].charge_host(dest_var.host_budget, true);
         infos[dest].pods.insert(vreq.pod_key(v.index, 0));
         add_host(hosts, v.model, dest, v.index);
-
-        notes.push(format!("{} ({src_name} -> {dest_name})", vreq.model));
     }
 
     // Order multi-rank targets consistently (head first by IP address, same as `choose`).
@@ -2261,11 +2381,13 @@ fn try_rebalance(
         });
     }
 
-    // If live free memory already suffices on every target node (e.g. blocked only by alloc/slot),
-    // place the replica now; otherwise wait for evicted pods to exit and release live VRAM.
-    if targets
-        .iter()
-        .all(|&i| variant_fits(req, &req.variants[variant_idx], &infos[i], t.index, false))
+    // If no HA victims are still serving on the targets and live free memory already suffices
+    // on every target node (e.g. blocked only by alloc/slot), place the replica now; otherwise
+    // wait for evicted/swapped pods to exit and release live VRAM.
+    if !any_ha
+        && targets
+            .iter()
+            .all(|&i| variant_fits(req, &req.variants[variant_idx], &infos[i], t.index, false))
     {
         Some(RebalanceOutcome::Placed(variant_idx, targets))
     } else {
@@ -3509,7 +3631,7 @@ mod tests {
     }
 
     #[test]
-    fn ha_replica_is_not_rebalanced_while_non_ha_still_is() {
+    fn ha_replica_rebalances_via_zero_downtime_successor() {
         let cluster = cluster();
         let sized = |n: &str, free: u64, total: u64, addr: &str| {
             let mut x = node(n, free, addr);
@@ -3526,42 +3648,126 @@ mod tests {
             m
         };
 
-        // Pass 1: small (HA) is skipped by collect_victims; big stays no_fit.
+        // Pass 1: small (HA) on `a` opens a zero-downtime `rebalance` successor on `b` while
+        // staying serving on `a`; both nodes are charged and `big` waits in `rebalancing`.
         let mut nodes = vec![
             sized("a", 75, 100, "10.0.0.1"),
             sized("b", 45, 50, "10.0.0.2"),
-        ];
-        let mut models = vec![running("small", 20, "a", true), model("big", 80, 1)];
-        place(&cluster, &mut nodes, &mut models, &[], &[], NOW);
-        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("a"));
-        assert!(models[0]["status"]["replicas"][0].get("next").is_none());
-        assert_eq!(models[1]["status"]["replicas"][0]["reason"], "no_fit");
-
-        // Pass 2: turning HA off lets rebalancing evict small a -> b, then big lands on a.
-        models[0]["spec"]["rollout"]["highAvailability"] = json!(false);
-        place(&cluster, &mut nodes, &mut models, &[], &[], NOW + 10);
-        assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("b"));
-        assert_eq!(models[1]["status"]["replicas"][0]["reason"], "rebalancing");
-        nodes[0]["status"]["live"]["deviceFreeBytes"] = json!(95 * GIB);
-        nodes[1]["status"]["live"]["deviceFreeBytes"] = json!(25 * GIB);
-        place(&cluster, &mut nodes, &mut models, &[], &[], NOW + 20);
-        assert_eq!(node_of(&models[1], 0, 0).as_deref(), Some("a"));
-
-        // With both an HA replica (20 GiB on a) and a non-HA replica (30 GiB on b),
-        // rebalancing skips the smaller HA replica and evicts the non-HA one instead.
-        let mut nodes = vec![
-            sized("a", 75, 100, "10.0.0.1"),
-            sized("b", 65, 100, "10.0.0.2"),
+            sized("c", 65, 100, "10.0.0.3"),
         ];
         let mut models = vec![
             running("small", 20, "a", true),
-            running("small2", 30, "b", false),
+            running("other", 30, "c", true),
             model("big", 80, 1),
         ];
         place(&cluster, &mut nodes, &mut models, &[], &[], NOW);
+        let sr = &models[0]["status"]["replicas"][0];
         assert_eq!(node_of(&models[0], 0, 0).as_deref(), Some("a"));
-        assert_eq!(node_of(&models[1], 0, 0).as_deref(), Some("a"));
+        assert_eq!(sr["state"], "running");
+        assert_eq!(sr["next"]["reason"], "rebalance");
+        assert_eq!(sr["next"]["ranks"][0]["node"], "b");
+        assert_eq!(sr["next"]["ranks"][0]["pod"], "small-0-0-b");
+        assert!(models[1]["status"]["replicas"][0].get("next").is_none());
         assert_eq!(models[2]["status"]["replicas"][0]["reason"], "rebalancing");
+        assert_eq!(nodes[0]["status"]["allocatedBytes"], json!(20 * GIB));
+        assert_eq!(nodes[1]["status"]["allocatedBytes"], json!(20 * GIB));
+
+        // Pass 2 (while small's HA move to `b` is still in flight): waits on the in-flight move
+        // without touching `other` on `c`, keeping `big` in `rebalancing`.
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW + 10);
+        assert_eq!(
+            models[0]["status"]["replicas"][0]["next"]["ranks"][0]["node"],
+            "b"
+        );
+        assert!(models[1]["status"]["replicas"][0].get("next").is_none());
+        assert_eq!(models[2]["status"]["replicas"][0]["reason"], "rebalancing");
+
+        // Pass 3: once `small` swaps onto `b` and `a` releases live VRAM, `big` lands on `a`.
+        models[0]["status"]["replicas"][0] = json!({
+            "index": 0, "startSeq": 1, "state": "running", "placedAt": rfc3339(NOW + 15),
+            "ranks": [{"rank": 0, "node": "b", "pod": "small-0-0-b", "instanceId": "small0"}]
+        });
+        nodes[0]["status"]["live"]["deviceFreeBytes"] = json!(95 * GIB);
+        nodes[1]["status"]["live"]["deviceFreeBytes"] = json!(25 * GIB);
+        place(&cluster, &mut nodes, &mut models, &[], &[], NOW + 20);
+        assert_eq!(node_of(&models[2], 0, 0).as_deref(), Some("a"));
+
+        // When no destination node can fit the HA victim's successor, HA never drops serving
+        // capacity: `small` stays untouched and `big` stays `no_fit`.
+        let mut tight = vec![
+            sized("a", 75, 100, "10.0.0.1"),
+            sized("b", 10, 50, "10.0.0.2"),
+        ];
+        let mut tight_models = vec![running("small", 20, "a", true), model("big", 80, 1)];
+        place(&cluster, &mut tight, &mut tight_models, &[], &[], NOW);
+        assert_eq!(node_of(&tight_models[0], 0, 0).as_deref(), Some("a"));
+        assert!(
+            tight_models[0]["status"]["replicas"][0]
+                .get("next")
+                .is_none()
+        );
+        assert_eq!(tight_models[1]["status"]["replicas"][0]["reason"], "no_fit");
+
+        // Multi-rank (2-rank) model with all single-rank victims HA-eligible: rebalances two nodes
+        // in parallel via `next`, waits cleanly on Pass 2, and drops dead `rebalance` successors
+        // in `sync_replicas` while recording `failedNodes`.
+        let mut sparks = vec![
+            sized("s1", 90, 120, "10.0.0.1"),
+            sized("s2", 100, 120, "10.0.0.2"),
+            sized("s3", 80, 120, "10.0.0.3"),
+            sized("s4", 90, 100, "10.0.0.4"),
+        ];
+        let mut flash = model("flash", 105, 1);
+        flash["spec"]["ranks"] = json!(2);
+        let mut multi = vec![
+            running("asr", 10, "s2", true),
+            running("transcribe", 20, "s1", true),
+            running("clef", 30, "s3", true),
+            flash,
+        ];
+        place(&cluster, &mut sparks, &mut multi, &[], &[], NOW);
+        assert_eq!(
+            multi[0]["status"]["replicas"][0]["next"]["reason"],
+            "rebalance"
+        );
+        assert_eq!(
+            multi[0]["status"]["replicas"][0]["next"]["ranks"][0]["node"],
+            "s4"
+        );
+        assert_eq!(
+            multi[1]["status"]["replicas"][0]["next"]["reason"],
+            "rebalance"
+        );
+        assert_eq!(
+            multi[1]["status"]["replicas"][0]["next"]["ranks"][0]["node"],
+            "s4"
+        );
+        assert!(multi[2]["status"]["replicas"][0].get("next").is_none());
+        assert_eq!(multi[3]["status"]["replicas"][0]["reason"], "rebalancing");
+
+        // Pass 2: both moves are in flight; `clef` on `s3` is still untouched.
+        place(&cluster, &mut sparks, &mut multi, &[], &[], NOW + 10);
+        assert!(multi[2]["status"]["replicas"][0].get("next").is_none());
+        assert_eq!(multi[3]["status"]["replicas"][0]["reason"], "rebalancing");
+
+        // If `s4` dies past failover, `sync_replicas` drops the dead `rebalance` successors and
+        // records `s4` in `failedNodes` instead of leaving orphan pending `next` entries.
+        sparks[3]["status"]["conditions"] = json!([{
+            "type": "Ready", "status": "False", "lastTransitionTime": rfc3339(NOW - 300)
+        }]);
+        // Also remove `flash` so we verify no orphan `next` remains when nobody needs space.
+        multi.pop();
+        place(&cluster, &mut sparks, &mut multi, &[], &[], NOW + 20);
+        assert!(multi[0]["status"]["replicas"][0].get("next").is_none());
+        assert_eq!(
+            multi[0]["status"]["replicas"][0]["failedNodes"],
+            json!(["s4"])
+        );
+        assert!(multi[1]["status"]["replicas"][0].get("next").is_none());
+        assert_eq!(
+            multi[1]["status"]["replicas"][0]["failedNodes"],
+            json!(["s4"])
+        );
     }
 
     #[test]
