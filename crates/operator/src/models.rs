@@ -636,6 +636,9 @@ fn pod_detail(p: &Value, state: &str, step: Option<&str>, tail: Option<&str>) ->
                 return step.map(|s| truncate_text(s, 120));
             }
             if state == "fetching" {
+                if let Some(s) = step {
+                    return Some(truncate_text(s, 120));
+                }
                 if let Some(line) = tail.filter(|l| !l.trim().is_empty()) {
                     return Some(truncate_text(line, 180));
                 }
@@ -1467,10 +1470,16 @@ fn replica(
     r
 }
 
+/// True when a running engine's `/health` progress step is downloading model files.
+fn is_fetch_step(step: Option<&str>) -> bool {
+    step.is_some_and(|s| s.starts_with("model-loader ") || s.starts_with("download "))
+}
+
 fn follower_state(head: &str, pod: Option<&Value>) -> &'static str {
     match (head, pod) {
         ("running", _) => "running",
         ("failed", _) => "failed",
+        ("fetching", _) => "fetching",
         (_, Some(p)) if phase(p) == "Running" => "loading",
         _ => "fetching",
     }
@@ -1497,7 +1506,11 @@ fn head_verdict(p: &Value, obs: &HashMap<String, Obs>) -> Verdict {
         Some(Health::Loading(pr, step)) => Verdict {
             progress: pr.as_ref().map(|Progress(a, b)| Progress(*a, *b)),
             step: step.clone(),
-            ..verdict("loading")
+            ..verdict(if is_fetch_step(step.as_deref()) {
+                "fetching"
+            } else {
+                "loading"
+            })
         },
         _ => verdict("fetching"),
     }
@@ -2889,6 +2902,33 @@ mod tests {
         assert_eq!(rep["state"], "loading");
         assert_eq!(rep["ranks"][0]["progress"], json!({"done": 5, "total": 10}));
         assert!(rep.get("endpoint").is_none());
+
+        // Weight downloads reported over /health surface as "fetching" with progress and step detail.
+        for step in [
+            "model-loader kindlingai--demo: the recipe's weights",
+            "download kindlingai/demo",
+        ] {
+            let mut fetching = pod.clone();
+            fetching["status"]["conditions"][0]["status"] = json!("False");
+            let fobs = HashMap::from([(
+                "demo-0-0".into(),
+                Obs {
+                    health: Health::Loading(Some(Progress(43, 100)), Some(step.into())),
+                    card: None,
+                    tail: None,
+                },
+            )]);
+            let rep = &adv(&r, &[fetching], &fobs).replicas[0];
+            assert_eq!(rep["state"], "fetching", "step={step}");
+            assert_eq!(rep["ranks"][0]["state"], "fetching");
+            assert_eq!(
+                rep["ranks"][0]["progress"],
+                json!({"done": 43, "total": 100})
+            );
+            assert_eq!(rep["ranks"][0]["step"], step);
+            assert_eq!(rep["ranks"][0]["detail"], step);
+        }
+        assert_eq!(follower_state("fetching", Some(&pod)), "fetching");
     }
 
     #[test]
