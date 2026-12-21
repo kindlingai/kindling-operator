@@ -456,6 +456,7 @@ struct CardObs {
     load_seconds: Option<f64>,
     bytes: u64,
     card: Option<Value>,
+    oversized: bool,
 }
 
 struct Obs {
@@ -468,6 +469,24 @@ struct Obs {
 
 fn max_model_card_bytes(replicas: u32) -> usize {
     MAX_MODEL_CARD_BYTES.min(MAX_TOTAL_MODEL_CARDS_BYTES / replicas.max(1) as usize)
+}
+
+fn model_card_fits(val: &Value, max_card_bytes: usize) -> bool {
+    val.as_object().is_some_and(|m| !m.is_empty())
+        && serde_json::to_vec(val).is_ok_and(|b| b.len() <= max_card_bytes)
+}
+
+fn source_incarnation(src: &str) -> &str {
+    src.split("@cap=").next().unwrap_or(src)
+}
+
+fn source_rejected_cap(src: &str) -> Option<usize> {
+    src.split_once("@cap=")
+        .and_then(|(_, cap)| cap.parse().ok())
+}
+
+fn rejected_card_source(key: &str, max_card_bytes: usize) -> String {
+    format!("{key}@cap={max_card_bytes}")
 }
 
 /// Reads a JSON HTTP response body up to `max_bytes`, discarding oversized or non-2xx responses.
@@ -515,28 +534,60 @@ fn parse_model_card(body: &Value, max_card_bytes: usize) -> Option<CardObs> {
     for k in ["resident", "bytes", "load_seconds", "loads"] {
         obj.remove(k);
     }
-    let card = if obj.is_empty() {
-        None
+    let (card, oversized) = if obj.is_empty() {
+        (None, false)
     } else {
         let val = Value::Object(obj);
         match serde_json::to_vec(&val) {
-            Ok(encoded) if encoded.len() <= max_card_bytes => Some(val),
+            Ok(encoded) if encoded.len() <= max_card_bytes => (Some(val), false),
             Ok(encoded) => {
                 tracing::warn!(
                     bytes = encoded.len(),
                     max_bytes = max_card_bytes,
                     "discarding oversized engine modelCard to protect status size"
                 );
-                None
+                (None, true)
             }
-            Err(_) => None,
+            Err(_) => (None, true),
         }
     };
     Some(CardObs {
         load_seconds,
         bytes,
         card,
+        oversized,
     })
+}
+
+/// Applies a probed `/v1/models` observation to replica status, always recording the pod
+/// incarnation (and rejected budget cap when oversized) so permanent rejections do not loop.
+fn apply_card_obs(rep: &mut Value, card_obs: &CardObs, key: &str, max_card_bytes: usize) {
+    match &card_obs.card {
+        Some(card) if model_card_fits(card, max_card_bytes) => {
+            put(rep, "modelCard", card.clone());
+            put(rep, "modelCardSource", json!(key));
+        }
+        Some(_) => {
+            del(rep, &["modelCard"]);
+            put(
+                rep,
+                "modelCardSource",
+                json!(rejected_card_source(key, max_card_bytes)),
+            );
+        }
+        None if card_obs.oversized => {
+            del(rep, &["modelCard"]);
+            put(
+                rep,
+                "modelCardSource",
+                json!(rejected_card_source(key, max_card_bytes)),
+            );
+        }
+        None => {
+            del(rep, &["modelCard"]);
+            put(rep, "modelCardSource", json!(key));
+        }
+    }
 }
 
 /// Stable identity token for a running head pod + engine container incarnation.
@@ -554,18 +605,30 @@ fn pod_card_key(p: &Value) -> String {
     format!("{}:{uid}:{restarts}:{cid}", name(p))
 }
 
-/// True when a non-empty model card for this exact head pod/container incarnation is already
-/// recorded in status.
+/// True when this exact head pod/container incarnation has already been observed at a budget
+/// that still applies (re-probes if a previously oversized card now has a larger budget).
 fn card_recorded(model: &Value, p: &Value) -> bool {
     let Some(i) = label(p, mp::LABEL_REPLICA).and_then(|v| v.parse::<u64>().ok()) else {
         return false;
     };
     let key = pod_card_key(p);
+    let max_card_bytes = max_model_card_bytes(spec_u32(model, "replicas", 1));
     array(&model["status"]["replicas"]).iter().any(|r| {
-        r["index"].as_u64() == Some(i)
-            && r["ranks"][0]["pod"].as_str().is_none_or(|pn| pn == name(p))
-            && s(r, "/modelCardSource") == Some(key.as_str())
-            && r["modelCard"].as_object().is_some_and(|m| !m.is_empty())
+        if r["index"].as_u64() != Some(i)
+            || !r["ranks"][0]["pod"].as_str().is_none_or(|pn| pn == name(p))
+        {
+            return false;
+        }
+        let Some(src) = s(r, "/modelCardSource") else {
+            return false;
+        };
+        if source_incarnation(src) != key {
+            return false;
+        }
+        match source_rejected_cap(src) {
+            Some(cap) => max_card_bytes <= cap,
+            None => true,
+        }
     })
 }
 
@@ -1568,10 +1631,11 @@ fn replica(
             _ => del(rv, &["detail"]),
         }
         if k == 0 {
+            let max_card_bytes = max_model_card_bytes(spec_u32(run.model, "replicas", 1));
             let cur_key = pod.map(|p| pod_card_key(p));
-            let stale_source = cur_key
-                .as_deref()
-                .is_some_and(|key| s(&r, "/modelCardSource").is_some_and(|src| src != key));
+            let stale_source = cur_key.as_deref().is_some_and(|key| {
+                s(&r, "/modelCardSource").is_some_and(|src| source_incarnation(src) != key)
+            });
             let card_obs = pod
                 .and_then(|p| obs.get(name(p)))
                 .and_then(|o| o.card.as_ref());
@@ -1584,20 +1648,31 @@ fn replica(
                             None => del(rv, &["loadSeconds"]),
                         }
                     }
-                    match (&c.card, cur_key) {
-                        (Some(card), Some(key)) => {
-                            put(&mut r, "modelCard", card.clone());
-                            put(&mut r, "modelCardSource", json!(key));
-                        }
-                        _ => {
-                            del(&mut r, &["modelCard", "modelCardSource"]);
-                        }
+                    if let Some(key) = cur_key.as_deref() {
+                        apply_card_obs(&mut r, c, key, max_card_bytes);
+                    } else {
+                        del(&mut r, &["modelCard", "modelCardSource"]);
                     }
                 }
                 ("running", None) => {
                     if stale_source {
                         del(rv, &["residentBytes", "loadSeconds"]);
                         del(&mut r, &["modelCard", "modelCardSource"]);
+                    } else if !r["modelCard"].is_null()
+                        && !model_card_fits(&r["modelCard"], max_card_bytes)
+                    {
+                        tracing::warn!(
+                            max_bytes = max_card_bytes,
+                            "pruning retained modelCard exceeding current replica budget"
+                        );
+                        del(&mut r, &["modelCard"]);
+                        if let Some(key) = cur_key.as_deref() {
+                            put(
+                                &mut r,
+                                "modelCardSource",
+                                json!(rejected_card_source(key, max_card_bytes)),
+                            );
+                        }
                     }
                 }
                 _ => {
@@ -1843,10 +1918,8 @@ fn advance_next(
                 if let Some(secs) = c.load_seconds {
                     put(&mut rv, "loadSeconds", json!(secs));
                 }
-                if let Some(card) = &c.card {
-                    put(&mut swapped, "modelCard", card.clone());
-                    put(&mut swapped, "modelCardSource", json!(pod_card_key(np)));
-                }
+                let max_card_bytes = max_model_card_bytes(spec_u32(run.model, "replicas", 1));
+                apply_card_obs(&mut swapped, c, &pod_card_key(np), max_card_bytes);
             }
             put(&mut swapped, "ranks", json!([rv]));
             return Some(swapped);
@@ -5878,9 +5951,36 @@ mod tests {
         assert_eq!(rep["ranks"][0]["residentBytes"], 9_876_543_210u64);
         assert_eq!(rep["ranks"][0]["loadSeconds"], 4.75);
         assert!(rep.get("modelCard").is_none());
-        assert!(rep.get("modelCardSource").is_none());
+        assert_eq!(
+            rep["modelCardSource"],
+            rejected_card_source(&pod_card_key(&pod), MAX_MODEL_CARD_BYTES)
+        );
+        // Oversized rejection records the pod incarnation + cap so probes do not loop.
+        let mut m_over = m.clone();
+        m_over["status"] = json!({"replicas": out.replicas});
+        assert!(card_recorded(&m_over, &pod));
+        // A container restart after an oversized rejection still invalidates stale load metrics.
+        let mut restarted_over = pod.clone();
+        restarted_over["status"]["containerStatuses"] = json!([{
+            "name": "tessera",
+            "containerID": "containerd://restarted-after-over",
+            "restartCount": 1
+        }]);
+        assert!(!card_recorded(&m_over, &restarted_over));
+        let cleared_over = adv(
+            &run(&m_over, &c, &ns, NOW),
+            &[restarted_over],
+            &HashMap::new(),
+        );
+        assert!(
+            cleared_over.replicas[0]["ranks"][0]
+                .get("loadSeconds")
+                .is_none()
+        );
+        assert!(cleared_over.replicas[0].get("modelCardSource").is_none());
 
-        // 2. Empty sanitized card `{}` is treated as None (not persisted) while preserving metrics.
+        // 2. Empty sanitized card `{}` is treated as None (not persisted) while preserving metrics
+        // and recording the pod incarnation so probes do not repeat every reconcile.
         let empty_raw = json!({
             "object": "list",
             "data": [{
@@ -5910,14 +6010,52 @@ mod tests {
         );
         assert_eq!(out_empty.replicas[0]["ranks"][0]["loadSeconds"], 1.25);
         assert!(out_empty.replicas[0].get("modelCard").is_none());
-        assert!(out_empty.replicas[0].get("modelCardSource").is_none());
+        assert_eq!(out_empty.replicas[0]["modelCardSource"], pod_card_key(&pod));
 
-        // Empty card does not suppress retries permanently.
         let mut m_empty = m.clone();
         m_empty["status"] = json!({"replicas": out_empty.replicas});
-        assert!(!card_recorded(&m_empty, &pod));
+        assert!(card_recorded(&m_empty, &pod));
 
-        // 3. Valid non-empty card without load_seconds still marks card_recorded so probing stops.
+        // 3. Scale-up from 8 -> 16 replicas prunes retained 12 KiB cards exceeding the new 8 KiB
+        // budget even with no probe observation; scaling back down to 8 re-enables probing.
+        let medium = parse_model_card(
+            &json!({"object": "list", "data": [{"blob": "y".repeat(12 * 1024)}]}),
+            max_model_card_bytes(8),
+        )
+        .expect("fits at 8 replicas");
+        assert!(medium.card.is_some());
+        let mut m_scale = model(json!({"spec": {"replicas": 8}}));
+        let out_8 = adv(
+            &run(&m_scale, &c, &ns, NOW),
+            std::slice::from_ref(&pod),
+            &HashMap::from([(
+                "demo-0-0".into(),
+                Obs {
+                    health: Health::Ok,
+                    card: Some(medium),
+                    tail: None,
+                },
+            )]),
+        );
+        assert!(out_8.replicas[0].get("modelCard").is_some());
+        m_scale["spec"]["replicas"] = json!(16);
+        m_scale["status"] = json!({"replicas": out_8.replicas});
+        let out_16 = adv(
+            &run(&m_scale, &c, &ns, NOW),
+            std::slice::from_ref(&pod),
+            &HashMap::new(),
+        );
+        assert!(out_16.replicas[0].get("modelCard").is_none());
+        assert_eq!(
+            out_16.replicas[0]["modelCardSource"],
+            rejected_card_source(&pod_card_key(&pod), max_model_card_bytes(16))
+        );
+        m_scale["status"] = json!({"replicas": out_16.replicas});
+        assert!(card_recorded(&m_scale, &pod));
+        m_scale["spec"]["replicas"] = json!(8);
+        assert!(!card_recorded(&m_scale, &pod));
+
+        // 4. Valid non-empty card without load_seconds still marks card_recorded so probing stops.
         let no_metrics = parse_model_card(
             &json!({"object": "list", "data": [{"max_model_len": 8192}]}),
             MAX_MODEL_CARD_BYTES,
