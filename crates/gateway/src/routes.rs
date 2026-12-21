@@ -341,7 +341,7 @@ fn realtime_card_for(
     let resolved = resolve_weights(&recipe, active_profile);
     let has_extra =
         |key: &str| resolved.extra.contains_key(key) || resolved.extra_magnets.contains_key(key);
-    let mut card = serde_json::json!({"object": "model", "owned_by": "kindling", "realtime": true});
+    let mut card = serde_json::json!({"object": "model", "owned_by": "kindling", "realtime": true, "transcribe": true});
     if workload == kindling_api::Workload::LIVE {
         card["conversation"] = true.into();
         card["speech"] = has_extra("tts").into();
@@ -609,23 +609,27 @@ mod tests {
                 workload.as_str(),
                 flag("realtime"),
                 flag("conversation"),
+                flag("transcribe"),
                 flag("speech"),
             )
         };
         assert_eq!(
             flags("voice-i0"),
-            ("live", Some(true), Some(true), Some(true))
+            ("live", Some(true), Some(true), Some(true), Some(true))
         );
         assert_eq!(
             flags("text-i0"),
-            ("live", Some(true), Some(true), Some(false))
+            ("live", Some(true), Some(true), Some(true), Some(false))
         );
-        assert_eq!(flags("off-i0"), ("live", None, None, None));
+        assert_eq!(flags("off-i0"), ("live", None, None, None, None));
         assert_eq!(
             flags("picked-i0"),
-            ("live", Some(true), Some(true), Some(true))
+            ("live", Some(true), Some(true), Some(true), Some(true))
         );
-        assert_eq!(flags("asr-i0"), ("transcribe", Some(true), None, None));
+        assert_eq!(
+            flags("asr-i0"),
+            ("transcribe", Some(true), None, Some(true), None)
+        );
     }
 
     #[tokio::test]
