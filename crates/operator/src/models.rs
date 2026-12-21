@@ -41,6 +41,12 @@ const NOT_JOINED: &str = "node_not_joined";
 const CORDONED: &str = "node_cordoned";
 /// A node agent report older than this counts as missing: the agent reports at least every 30 s.
 const REPORT_STALE_SECS: i64 = 90;
+/// Cap raw `/v1/models` HTTP response reads so a misbehaving engine cannot OOM the operator.
+const MAX_MODELS_RESPONSE_BYTES: usize = 64 * 1024;
+/// Per-replica serialized `modelCard` cap to protect Kubernetes etcd status size.
+const MAX_MODEL_CARD_BYTES: usize = 16 * 1024;
+/// Aggregate serialized `modelCard` budget across all replicas of one `KindlingModel`.
+const MAX_TOTAL_MODEL_CARDS_BYTES: usize = 128 * 1024;
 
 fn s<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
     v.pointer(ptr)
@@ -449,7 +455,7 @@ enum Health {
 struct CardObs {
     load_seconds: Option<f64>,
     bytes: u64,
-    card: Value,
+    card: Option<Value>,
 }
 
 struct Obs {
@@ -460,29 +466,106 @@ struct Obs {
     tail: Option<String>,
 }
 
+fn max_model_card_bytes(replicas: u32) -> usize {
+    MAX_MODEL_CARD_BYTES.min(MAX_TOTAL_MODEL_CARDS_BYTES / replicas.max(1) as usize)
+}
+
+/// Reads a JSON HTTP response body up to `max_bytes`, discarding oversized or non-2xx responses.
+async fn read_bounded_json(mut resp: reqwest::Response, max_bytes: usize) -> Option<Value> {
+    if !resp.status().is_success() {
+        return None;
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        tracing::warn!(
+            content_length = resp.content_length(),
+            max_bytes,
+            "ignoring oversized /v1/models response"
+        );
+        return None;
+    }
+    let mut buf = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    tracing::warn!(
+                        max_bytes,
+                        "ignoring /v1/models response exceeding size limit"
+                    );
+                    return None;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return None,
+        }
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
 /// Extracts load figures and the model card stripped of volatile per-pod keys from `/v1/models`.
-fn parse_model_card(body: &Value) -> Option<CardObs> {
+/// Empty or oversized sanitized cards return `card: None` while still preserving load metrics.
+fn parse_model_card(body: &Value, max_card_bytes: usize) -> Option<CardObs> {
     let mut obj = body.get("data")?.get(0)?.as_object()?.clone();
     let load_seconds = obj.get("load_seconds").and_then(Value::as_f64);
     let bytes = obj.get("bytes").and_then(Value::as_u64).unwrap_or(0);
     for k in ["resident", "bytes", "load_seconds", "loads"] {
         obj.remove(k);
     }
+    let card = if obj.is_empty() {
+        None
+    } else {
+        let val = Value::Object(obj);
+        match serde_json::to_vec(&val) {
+            Ok(encoded) if encoded.len() <= max_card_bytes => Some(val),
+            Ok(encoded) => {
+                tracing::warn!(
+                    bytes = encoded.len(),
+                    max_bytes = max_card_bytes,
+                    "discarding oversized engine modelCard to protect status size"
+                );
+                None
+            }
+            Err(_) => None,
+        }
+    };
     Some(CardObs {
         load_seconds,
         bytes,
-        card: Value::Object(obj),
+        card,
     })
 }
 
-/// True when the head pod's load figures and model card are already recorded in status.
+/// Stable identity token for a running head pod + engine container incarnation.
+/// Changes on pod recreation (`metadata.uid` or name) and in-place container restarts
+/// (`containerID` or `restartCount`).
+fn pod_card_key(p: &Value) -> String {
+    let uid = s(p, "/metadata/uid").unwrap_or_default();
+    let statuses = array(&p["status"]["containerStatuses"]);
+    let cs = statuses
+        .iter()
+        .find(|c| c["name"].as_str() == Some("tessera"))
+        .or_else(|| statuses.first());
+    let cid = cs.and_then(|c| s(c, "/containerID")).unwrap_or_default();
+    let restarts = cs.and_then(|c| c["restartCount"].as_u64()).unwrap_or(0);
+    format!("{}:{uid}:{restarts}:{cid}", name(p))
+}
+
+/// True when a non-empty model card for this exact head pod/container incarnation is already
+/// recorded in status.
 fn card_recorded(model: &Value, p: &Value) -> bool {
-    let i = label(p, mp::LABEL_REPLICA).and_then(|v| v.parse::<u64>().ok());
+    let Some(i) = label(p, mp::LABEL_REPLICA).and_then(|v| v.parse::<u64>().ok()) else {
+        return false;
+    };
+    let key = pod_card_key(p);
     array(&model["status"]["replicas"]).iter().any(|r| {
-        Some(r["index"].as_u64()).flatten() == i
+        r["index"].as_u64() == Some(i)
             && r["ranks"][0]["pod"].as_str().is_none_or(|pn| pn == name(p))
-            && !r["ranks"][0]["loadSeconds"].is_null()
-            && !r["modelCard"].is_null()
+            && s(r, "/modelCardSource") == Some(key.as_str())
+            && r["modelCard"].as_object().is_some_and(|m| !m.is_empty())
     })
 }
 
@@ -721,7 +804,8 @@ async fn observe(ctx: &Context, model: &Value, pods: &[Value]) -> HashMap<String
             .ok(),
         None => None,
     };
-    // The model card is read once: skip heads whose load figures and card are already recorded.
+    let max_card_bytes = max_model_card_bytes(spec_u32(model, "replicas", 1));
+    // The model card is read once per pod/container incarnation: skip heads already recorded.
     let probes = pods
         .iter()
         .filter(|p| {
@@ -747,10 +831,10 @@ async fn observe(ctx: &Context, model: &Value, pods: &[Value]) -> HashMap<String
                 };
                 let obs = if pod_ready(p) {
                     let card = match get("/v1/models").send().await {
-                        Ok(r) => r.json::<Value>().await.ok(),
+                        Ok(r) => read_bounded_json(r, MAX_MODELS_RESPONSE_BYTES).await,
                         Err(_) => None,
                     }
-                    .and_then(|b| parse_model_card(&b));
+                    .and_then(|b| parse_model_card(&b, max_card_bytes));
                     Obs {
                         health: Health::Ok,
                         card,
@@ -1105,6 +1189,7 @@ fn advance(
                         "healthySince",
                         "catalogWait",
                         "modelCard",
+                        "modelCardSource",
                         "next",
                     ],
                 );
@@ -1204,6 +1289,7 @@ fn replica(
                 "retryAt",
                 "catalogWait",
                 "modelCard",
+                "modelCardSource",
                 "next",
             ],
         );
@@ -1288,7 +1374,16 @@ fn replica(
             put(v, "state", json!("failed"));
             del(v, &["pod", "progress"]);
         });
-        del(&mut r, &["endpoint", "catalogWait", "modelCard", "next"]);
+        del(
+            &mut r,
+            &[
+                "endpoint",
+                "catalogWait",
+                "modelCard",
+                "modelCardSource",
+                "next",
+            ],
+        );
         put(&mut r, "ranks", Value::Array(rank_vals));
         return r;
     }
@@ -1328,6 +1423,7 @@ fn replica(
                         "endpoint",
                         "catalogWait",
                         "modelCard",
+                        "modelCardSource",
                     ],
                 );
                 assigned[0] = next_node.clone();
@@ -1360,6 +1456,7 @@ fn replica(
                             "healthySince",
                             "catalogWait",
                             "modelCard",
+                            "modelCardSource",
                         ],
                     );
                     put(&mut r, "startSeq", json!(start_seq));
@@ -1403,6 +1500,7 @@ fn replica(
                         "healthySince",
                         "catalogWait",
                         "modelCard",
+                        "modelCardSource",
                     ],
                 );
                 put(&mut r, "startSeq", json!(start_seq));
@@ -1470,23 +1568,41 @@ fn replica(
             _ => del(rv, &["detail"]),
         }
         if k == 0 {
+            let cur_key = pod.map(|p| pod_card_key(p));
+            let stale_source = cur_key
+                .as_deref()
+                .is_some_and(|key| s(&r, "/modelCardSource").is_some_and(|src| src != key));
             let card_obs = pod
                 .and_then(|p| obs.get(name(p)))
                 .and_then(|o| o.card.as_ref());
             match (v.state, card_obs) {
                 ("running", Some(c)) => {
-                    if rv["loadSeconds"].is_null() {
+                    if stale_source || rv["loadSeconds"].is_null() {
                         put(rv, "residentBytes", json!(c.bytes));
-                        if let Some(secs) = c.load_seconds {
-                            put(rv, "loadSeconds", json!(secs));
+                        match c.load_seconds {
+                            Some(secs) => put(rv, "loadSeconds", json!(secs)),
+                            None => del(rv, &["loadSeconds"]),
                         }
                     }
-                    put(&mut r, "modelCard", c.card.clone());
+                    match (&c.card, cur_key) {
+                        (Some(card), Some(key)) => {
+                            put(&mut r, "modelCard", card.clone());
+                            put(&mut r, "modelCardSource", json!(key));
+                        }
+                        _ => {
+                            del(&mut r, &["modelCard", "modelCardSource"]);
+                        }
+                    }
                 }
-                ("running", None) => {}
+                ("running", None) => {
+                    if stale_source {
+                        del(rv, &["residentBytes", "loadSeconds"]);
+                        del(&mut r, &["modelCard", "modelCardSource"]);
+                    }
+                }
                 _ => {
                     del(rv, &["residentBytes", "loadSeconds"]);
-                    del(&mut r, &["modelCard"]);
+                    del(&mut r, &["modelCard", "modelCardSource"]);
                 }
             }
         }
@@ -1693,7 +1809,14 @@ fn advance_next(
             }
             del(
                 &mut swapped,
-                &["next", "reason", "message", "catalogWait", "modelCard"],
+                &[
+                    "next",
+                    "reason",
+                    "message",
+                    "catalogWait",
+                    "modelCard",
+                    "modelCardSource",
+                ],
             );
             match sv.endpoint {
                 Some(ep) => put(&mut swapped, "endpoint", json!(ep)),
@@ -1720,7 +1843,10 @@ fn advance_next(
                 if let Some(secs) = c.load_seconds {
                     put(&mut rv, "loadSeconds", json!(secs));
                 }
-                put(&mut swapped, "modelCard", c.card.clone());
+                if let Some(card) = &c.card {
+                    put(&mut swapped, "modelCard", card.clone());
+                    put(&mut swapped, "modelCardSource", json!(pod_card_key(np)));
+                }
             }
             put(&mut swapped, "ranks", json!([rv]));
             return Some(swapped);
@@ -5623,16 +5749,17 @@ mod tests {
                 "loads": 1
             }]
         });
-        let parsed = parse_model_card(&raw).expect("parsed card");
+        let parsed = parse_model_card(&raw, MAX_MODEL_CARD_BYTES).expect("parsed card");
         assert_eq!(parsed.load_seconds, Some(3.25));
         assert_eq!(parsed.bytes, 4_200_000_000);
-        assert_eq!(parsed.card["max_model_len"], 32768);
-        assert_eq!(parsed.card["context_length"], 32768);
-        assert_eq!(parsed.card["vision"], true);
-        assert_eq!(parsed.card["default_sampling"]["temperature"], 0.7);
+        let card = parsed.card.as_ref().expect("non-empty card");
+        assert_eq!(card["max_model_len"], 32768);
+        assert_eq!(card["context_length"], 32768);
+        assert_eq!(card["vision"], true);
+        assert_eq!(card["default_sampling"]["temperature"], 0.7);
         for stripped in ["resident", "bytes", "load_seconds", "loads"] {
             assert!(
-                parsed.card.get(stripped).is_none(),
+                card.get(stripped).is_none(),
                 "{stripped} should be stripped"
             );
         }
@@ -5641,7 +5768,7 @@ mod tests {
         let r = run(&m, &c, &ns, NOW);
         let pod = live(&r, 0, 0, 1, 0, 0, "Running", true, 100);
 
-        // Fresh running pod: persists loadSeconds, residentBytes, and sanitized modelCard.
+        // Fresh running pod: persists loadSeconds, residentBytes, sanitized modelCard and source.
         let obs = HashMap::from([(
             "demo-0-0".into(),
             Obs {
@@ -5656,6 +5783,7 @@ mod tests {
         assert_eq!(rep["ranks"][0]["residentBytes"], 4_200_000_000u64);
         assert_eq!(rep["ranks"][0]["loadSeconds"], 3.25);
         assert_eq!(rep["modelCard"]["max_model_len"], 32768);
+        assert_eq!(rep["modelCardSource"], pod_card_key(&pod));
         assert!(rep["modelCard"].get("resident").is_none());
         assert!(rep["modelCard"].get("bytes").is_none());
         assert!(rep["modelCard"].get("load_seconds").is_none());
@@ -5679,10 +5807,14 @@ mod tests {
             upgraded_out.replicas[0]["modelCard"]["max_model_len"],
             32768
         );
+        assert_eq!(
+            upgraded_out.replicas[0]["modelCardSource"],
+            pod_card_key(&pod)
+        );
         upgraded["status"]["replicas"] = Value::Array(upgraded_out.replicas);
         assert!(card_recorded(&upgraded, &pod));
 
-        // Subsequent running pass without a new probe preserves modelCard.
+        // Subsequent running pass without a new probe preserves modelCard and modelCardSource.
         m["status"] = json!({"replicas": out.replicas});
         assert!(card_recorded(&m, &pod));
         let kept = adv(
@@ -5691,18 +5823,288 @@ mod tests {
             &HashMap::new(),
         );
         assert_eq!(kept.replicas[0]["modelCard"]["max_model_len"], 32768);
+        assert_eq!(kept.replicas[0]["modelCardSource"], pod_card_key(&pod));
 
-        // Transitioning out of running clears modelCard alongside residentBytes/loadSeconds.
+        // Transitioning out of running clears modelCard and modelCardSource alongside load metrics.
         let mut loading = pod.clone();
         loading["status"]["conditions"][0]["status"] = json!("False");
         let cleared = adv(&run(&m, &c, &ns, NOW), &[loading], &HashMap::new());
         assert_eq!(cleared.replicas[0]["state"], "fetching");
         assert!(cleared.replicas[0].get("modelCard").is_none());
+        assert!(cleared.replicas[0].get("modelCardSource").is_none());
         assert!(
             cleared.replicas[0]["ranks"][0]
                 .get("residentBytes")
                 .is_none()
         );
         assert!(cleared.replicas[0]["ranks"][0].get("loadSeconds").is_none());
+    }
+
+    #[test]
+    fn model_card_rejects_oversized_and_empty_cards_while_preserving_load_metrics() {
+        let (c, ns, m) = (cluster(), nodes(), model(json!({})));
+        let r = run(&m, &c, &ns, NOW);
+        let pod = live(&r, 0, 0, 1, 0, 0, "Running", true, 100);
+
+        // 1. Oversized card is rejected while load_seconds and bytes are preserved.
+        assert_eq!(max_model_card_bytes(1), MAX_MODEL_CARD_BYTES);
+        assert_eq!(max_model_card_bytes(16), 8 * 1024);
+        let huge = json!({
+            "object": "list",
+            "data": [{
+                "id": "demo",
+                "blob": "x".repeat(MAX_MODEL_CARD_BYTES + 128),
+                "resident": true,
+                "bytes": 9_876_543_210u64,
+                "load_seconds": 4.75,
+                "loads": 1
+            }]
+        });
+        let oversized = parse_model_card(&huge, MAX_MODEL_CARD_BYTES).expect("metrics preserved");
+        assert_eq!(oversized.load_seconds, Some(4.75));
+        assert_eq!(oversized.bytes, 9_876_543_210);
+        assert!(oversized.card.is_none());
+
+        let obs = HashMap::from([(
+            "demo-0-0".into(),
+            Obs {
+                health: Health::Ok,
+                card: Some(oversized),
+                tail: None,
+            },
+        )]);
+        let out = adv(&r, std::slice::from_ref(&pod), &obs);
+        let rep = &out.replicas[0];
+        assert_eq!(rep["ranks"][0]["residentBytes"], 9_876_543_210u64);
+        assert_eq!(rep["ranks"][0]["loadSeconds"], 4.75);
+        assert!(rep.get("modelCard").is_none());
+        assert!(rep.get("modelCardSource").is_none());
+
+        // 2. Empty sanitized card `{}` is treated as None (not persisted) while preserving metrics.
+        let empty_raw = json!({
+            "object": "list",
+            "data": [{
+                "resident": true,
+                "bytes": 1_234_567u64,
+                "load_seconds": 1.25,
+                "loads": 1
+            }]
+        });
+        let empty_parsed = parse_model_card(&empty_raw, MAX_MODEL_CARD_BYTES).expect("metrics");
+        assert_eq!(empty_parsed.load_seconds, Some(1.25));
+        assert_eq!(empty_parsed.bytes, 1_234_567);
+        assert!(empty_parsed.card.is_none());
+
+        let obs_empty = HashMap::from([(
+            "demo-0-0".into(),
+            Obs {
+                health: Health::Ok,
+                card: Some(empty_parsed),
+                tail: None,
+            },
+        )]);
+        let out_empty = adv(&r, std::slice::from_ref(&pod), &obs_empty);
+        assert_eq!(
+            out_empty.replicas[0]["ranks"][0]["residentBytes"],
+            1_234_567u64
+        );
+        assert_eq!(out_empty.replicas[0]["ranks"][0]["loadSeconds"], 1.25);
+        assert!(out_empty.replicas[0].get("modelCard").is_none());
+        assert!(out_empty.replicas[0].get("modelCardSource").is_none());
+
+        // Empty card does not suppress retries permanently.
+        let mut m_empty = m.clone();
+        m_empty["status"] = json!({"replicas": out_empty.replicas});
+        assert!(!card_recorded(&m_empty, &pod));
+
+        // 3. Valid non-empty card without load_seconds still marks card_recorded so probing stops.
+        let no_metrics = parse_model_card(
+            &json!({"object": "list", "data": [{"max_model_len": 8192}]}),
+            MAX_MODEL_CARD_BYTES,
+        )
+        .expect("card");
+        assert_eq!(no_metrics.load_seconds, None);
+        assert!(no_metrics.card.is_some());
+        let obs_no_metrics = HashMap::from([(
+            "demo-0-0".into(),
+            Obs {
+                health: Health::Ok,
+                card: Some(no_metrics),
+                tail: None,
+            },
+        )]);
+        let out_no_metrics = adv(&r, std::slice::from_ref(&pod), &obs_no_metrics);
+        assert!(
+            out_no_metrics.replicas[0]["ranks"][0]
+                .get("loadSeconds")
+                .is_none()
+        );
+        assert_eq!(
+            out_no_metrics.replicas[0]["modelCard"]["max_model_len"],
+            8192
+        );
+        let mut m_no_metrics = m;
+        m_no_metrics["status"] = json!({"replicas": out_no_metrics.replicas});
+        assert!(card_recorded(&m_no_metrics, &pod));
+    }
+
+    #[test]
+    fn model_card_reprobes_and_replaces_stale_card_on_uid_change_or_container_restart() {
+        let (c, ns, mut m) = (cluster(), nodes(), model(json!({})));
+        let r = run(&m, &c, &ns, NOW);
+        let mut pod = live(&r, 0, 0, 1, 0, 0, "Running", true, 100);
+        pod["metadata"]["uid"] = json!("pod-uid-1");
+        pod["status"]["containerStatuses"] = json!([{
+            "name": "tessera",
+            "containerID": "containerd://cid-1",
+            "restartCount": 0
+        }]);
+
+        let first = parse_model_card(
+            &json!({"data": [{"max_model_len": 32768, "vision": true, "bytes": 1000, "load_seconds": 2.0}]}),
+            MAX_MODEL_CARD_BYTES,
+        )
+        .unwrap();
+        let out1 = adv(
+            &r,
+            std::slice::from_ref(&pod),
+            &HashMap::from([(
+                "demo-0-0".into(),
+                Obs {
+                    health: Health::Ok,
+                    card: Some(first),
+                    tail: None,
+                },
+            )]),
+        );
+        m["status"] = json!({"replicas": out1.replicas});
+        assert!(card_recorded(&m, &pod));
+        assert_eq!(m["status"]["replicas"][0]["modelCard"]["vision"], true);
+
+        // 1. In-place tessera container restart invalidates card_recorded and replaces stale fields.
+        let mut restarted = pod.clone();
+        restarted["status"]["containerStatuses"][0]["restartCount"] = json!(1);
+        restarted["status"]["containerStatuses"][0]["containerID"] = json!("containerd://cid-2");
+        assert!(!card_recorded(&m, &restarted));
+
+        let second = parse_model_card(
+            &json!({"data": [{"max_model_len": 16384, "bytes": 2000, "load_seconds": 3.5}]}),
+            MAX_MODEL_CARD_BYTES,
+        )
+        .unwrap();
+        let out2 = adv(
+            &run(&m, &c, &ns, NOW),
+            std::slice::from_ref(&restarted),
+            &HashMap::from([(
+                "demo-0-0".into(),
+                Obs {
+                    health: Health::Ok,
+                    card: Some(second),
+                    tail: None,
+                },
+            )]),
+        );
+        let rep2 = &out2.replicas[0];
+        assert_eq!(rep2["modelCard"]["max_model_len"], 16384);
+        assert!(rep2["modelCard"].get("vision").is_none());
+        assert_eq!(rep2["modelCardSource"], pod_card_key(&restarted));
+        assert_eq!(rep2["ranks"][0]["residentBytes"], 2000);
+        assert_eq!(rep2["ranks"][0]["loadSeconds"], 3.5);
+        m["status"] = json!({"replicas": out2.replicas});
+        assert!(card_recorded(&m, &restarted));
+
+        // 2. Same-name pod recreation (new UID) invalidates card_recorded; a failed probe clears
+        // stale fields instead of keeping the old incarnation's card.
+        let mut recreated = restarted.clone();
+        recreated["metadata"]["uid"] = json!("pod-uid-2");
+        recreated["status"]["containerStatuses"][0]["restartCount"] = json!(0);
+        recreated["status"]["containerStatuses"][0]["containerID"] = json!("containerd://cid-3");
+        assert!(!card_recorded(&m, &recreated));
+
+        let out_failed = adv(
+            &run(&m, &c, &ns, NOW),
+            std::slice::from_ref(&recreated),
+            &HashMap::new(),
+        );
+        assert!(out_failed.replicas[0].get("modelCard").is_none());
+        assert!(out_failed.replicas[0].get("modelCardSource").is_none());
+        assert!(
+            out_failed.replicas[0]["ranks"][0]
+                .get("loadSeconds")
+                .is_none()
+        );
+
+        // Subsequent successful probe records the recreated pod's card.
+        let third = parse_model_card(
+            &json!({"data": [{"max_model_len": 65536, "bytes": 3000, "load_seconds": 4.0}]}),
+            MAX_MODEL_CARD_BYTES,
+        )
+        .unwrap();
+        let out3 = adv(
+            &run(&m, &c, &ns, NOW),
+            std::slice::from_ref(&recreated),
+            &HashMap::from([(
+                "demo-0-0".into(),
+                Obs {
+                    health: Health::Ok,
+                    card: Some(third),
+                    tail: None,
+                },
+            )]),
+        );
+        assert_eq!(out3.replicas[0]["modelCard"]["max_model_len"], 65536);
+        assert_eq!(
+            out3.replicas[0]["modelCardSource"],
+            pod_card_key(&recreated)
+        );
+        m["status"] = json!({"replicas": out3.replicas});
+        assert!(card_recorded(&m, &recreated));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_json_enforces_response_size_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(body: String, send_content_length: bool) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = if send_content_length {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                        body
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+            format!("http://{addr}/v1/models")
+        }
+
+        let client = reqwest::Client::new();
+        let small = json!({"data": [{"id": "ok"}]}).to_string();
+        let url_ok = serve_once(small, true).await;
+        let resp_ok = client.get(url_ok).send().await.unwrap();
+        let parsed = read_bounded_json(resp_ok, 1024).await;
+        assert_eq!(parsed.unwrap()["data"][0]["id"], "ok");
+
+        let huge = json!({"data": [{"blob": "a".repeat(2048)}]}).to_string();
+        // Rejected via Content-Length header.
+        let url_cl = serve_once(huge.clone(), true).await;
+        let resp_cl = client.get(url_cl).send().await.unwrap();
+        assert!(read_bounded_json(resp_cl, 1024).await.is_none());
+
+        // Rejected via streaming chunk cap when Content-Length is omitted.
+        let url_stream = serve_once(huge, false).await;
+        let resp_stream = client.get(url_stream).send().await.unwrap();
+        assert!(read_bounded_json(resp_stream, 1024).await.is_none());
     }
 }
