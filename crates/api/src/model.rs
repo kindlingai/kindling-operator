@@ -119,7 +119,8 @@ pub struct VariantMatch {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        rename = "sharesHostMemory"
+        rename = "sharesHostMemory",
+        alias = "shares_host_memory"
     )]
     pub shares_host_memory: Option<bool>,
 }
@@ -464,5 +465,13 @@ mod tests {
             serde_json::from_str(r#"{"index":0,"variant":"clef-spark"}"#).unwrap();
         assert_eq!(st.variant.as_deref(), Some("clef-spark"));
         assert_eq!(serde_json::to_value(&st).unwrap()["variant"], "clef-spark");
+
+        // VariantMatch accepts snake_case alias and serializes canonical sharesHostMemory.
+        let snake: VariantMatch =
+            serde_json::from_str(r#"{"backend":"cuda","shares_host_memory":true}"#).unwrap();
+        assert_eq!(snake.shares_host_memory, Some(true));
+        let snake_v = serde_json::to_value(&snake).unwrap();
+        assert_eq!(snake_v["sharesHostMemory"], true);
+        assert!(snake_v.get("shares_host_memory").is_none());
     }
 }

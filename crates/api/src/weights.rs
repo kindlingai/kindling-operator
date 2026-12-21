@@ -118,6 +118,9 @@ pub fn magnet_info_hash(uri: &str) -> Option<String> {
 }
 
 fn parse_magnet_hash(uri: &str) -> Result<String, String> {
+    if uri.bytes().any(|b| b.is_ascii_control()) {
+        return Err("peer-to-peer magnet URI must not contain control characters".into());
+    }
     let trimmed = uri.trim();
     let Some(query) = trimmed.strip_prefix("magnet:?") else {
         return Err("peer-to-peer magnet URI must start with \"magnet:?\"".into());
@@ -416,5 +419,6 @@ mod tests {
             .validate()
             .is_err()
         );
+        assert!(validate_magnet(&format!("magnet:?xt=urn:btmh:1220{}\n", "a".repeat(64))).is_err());
     }
 }
