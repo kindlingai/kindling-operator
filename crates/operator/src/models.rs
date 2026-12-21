@@ -668,6 +668,41 @@ fn crashed(p: &Value, now: i64) -> bool {
 
 fn parse_progress(body: &Value) -> (Option<Progress>, Option<String>) {
     let all = array(&body["progress"]);
+    fn step_label(st: &Value) -> Option<&str> {
+        st["label"]
+            .as_str()
+            .or_else(|| st["name"].as_str())
+            .or_else(|| st["step"].as_str())
+            .filter(|s| !s.is_empty())
+    }
+    fn unfinished(st: &Value) -> bool {
+        st["total"]
+            .as_u64()
+            .is_none_or(|tot| tot == 0 || st["done"].as_u64().unwrap_or(0) < tot)
+    }
+    fn is_compile_label(s: &str) -> bool {
+        s.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w.starts_with("compil"))
+    }
+    let has_fetch = all
+        .iter()
+        .any(|st| unfinished(st) && step_label(st).is_some_and(|l| is_fetch_step(Some(l))));
+    // Prefer an active kernel-compilation step (whether top-level alongside `load <model>` or
+    // nested under `load <model>` / `join ranks`) unless a weight fetch is active.
+    if !has_fetch
+        && let Some(compile) = all
+            .iter()
+            .rev()
+            .find(|st| unfinished(st) && step_label(st).is_some_and(is_compile_label))
+    {
+        let pr = compile["total"]
+            .as_u64()
+            .filter(|&tot| tot > 0)
+            .map(|tot| Progress(compile["done"].as_u64().unwrap_or(0), tot));
+        let step = step_label(compile).map(|s| truncate_text(s, 80));
+        return (pr, step);
+    }
     let steps: Vec<&Value> = all
         .iter()
         .filter(|st| st["unit"] == "bytes" && st["parent"].is_null())
@@ -679,22 +714,9 @@ fn parse_progress(body: &Value) -> (Option<Progress>, Option<String>) {
         )
     });
     // Prefer the active unfinished top-level step label/name; fall back to the last step or top-level status string.
-    fn step_label(st: &Value) -> Option<&str> {
-        st["label"]
-            .as_str()
-            .or_else(|| st["name"].as_str())
-            .or_else(|| st["step"].as_str())
-            .filter(|s| !s.is_empty())
-    }
     let step = all
         .iter()
-        .find(|st| {
-            st["parent"].is_null()
-                && step_label(st).is_some()
-                && st["total"]
-                    .as_u64()
-                    .is_none_or(|tot| tot == 0 || st["done"].as_u64().unwrap_or(0) < tot)
-        })
+        .find(|st| st["parent"].is_null() && step_label(st).is_some() && unfinished(st))
         .and_then(step_label)
         .or_else(|| all.iter().rev().find_map(step_label))
         .or_else(|| {
@@ -4068,6 +4090,56 @@ mod tests {
         let (pr, step) = parse_progress(&health_body);
         assert_eq!(pr.map(|Progress(a, b)| (a, b)), Some((4, 10)));
         assert_eq!(step.as_deref(), Some("Loading weights"));
+
+        // Active kernel compilation surfaces its step and item progress even behind `load <model>`.
+        let nested_compile = json!({
+            "progress": [
+                {"id": 11, "parent": null, "name": "load glm-5.3-flash", "unit": "items", "done": 0, "total": null},
+                {"id": 12, "parent": 11, "name": "join ranks", "unit": "items", "done": 0, "total": null},
+                {"id": 13, "parent": 12, "name": "compiling kernels", "unit": "items", "done": 14, "total": 71}
+            ]
+        });
+        let (pr, step) = parse_progress(&nested_compile);
+        assert_eq!(pr.map(|Progress(a, b)| (a, b)), Some((14, 71)));
+        assert_eq!(step.as_deref(), Some("compiling kernels"));
+
+        let root_compile = json!({
+            "progress": [
+                {"id": 11, "parent": null, "name": "load glm-5.3-flash", "unit": "items", "done": 0, "total": null},
+                {"id": 15, "parent": null, "name": "compiling kernels (14 ready, arx 2 s)", "unit": "items", "done": 14, "total": 71}
+            ]
+        });
+        let (pr, step) = parse_progress(&root_compile);
+        assert_eq!(pr.map(|Progress(a, b)| (a, b)), Some((14, 71)));
+        assert_eq!(
+            step.as_deref(),
+            Some("compiling kernels (14 ready, arx 2 s)")
+        );
+
+        // An indeterminate `compile` step surfaces its label with no progress bar.
+        let indet_compile = json!({
+            "progress": [
+                {"id": 11, "parent": null, "name": "load demo", "unit": "items", "done": 0, "total": null},
+                {"id": 12, "parent": 11, "name": "compile", "unit": "items", "done": 0, "total": null}
+            ]
+        });
+        let (pr, step) = parse_progress(&indet_compile);
+        assert!(pr.is_none());
+        assert_eq!(step.as_deref(), Some("compile"));
+
+        // A weight download is never masked by a compile step.
+        let fetch_wins = json!({
+            "progress": [
+                {"id": 1, "parent": null, "name": "model-loader kindlingai--demo: the recipe's weights", "unit": "bytes", "done": 50, "total": 100},
+                {"id": 2, "parent": null, "name": "compile", "unit": "items", "done": 0, "total": null}
+            ]
+        });
+        let (pr, step) = parse_progress(&fetch_wins);
+        assert_eq!(pr.map(|Progress(a, b)| (a, b)), Some((50, 100)));
+        assert_eq!(
+            step.as_deref(),
+            Some("model-loader kindlingai--demo: the recipe's weights")
+        );
     }
 
     #[test]
