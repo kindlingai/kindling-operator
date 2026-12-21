@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.33](https://github.com/kindlingai/kindling-operator/compare/v0.3.32...v0.3.33) (2026-12-21)
+
+
+### Features
+
+* **gateway:** advertise transcribe capability on live and streaming ASR model cards ([#103](https://github.com/kindlingai/kindling-operator/issues/103)) ([835a7df](https://github.com/kindlingai/kindling-operator/commit/835a7dfb1abf93bfa85db69673d24ff911d92c71))
+* **operator,gateway:** persist and serve engine /v1/models cards ([#107](https://github.com/kindlingai/kindling-operator/issues/107)) ([8a886da](https://github.com/kindlingai/kindling-operator/commit/8a886da79742926015879df4329eb9f2a6273e85))
+* **operator:** Recipes 2.0 node class, unified-memory match, floating parity, and P2P recipe pins ([#101](https://github.com/kindlingai/kindling-operator/issues/101)) ([6b4eaa4](https://github.com/kindlingai/kindling-operator/commit/6b4eaa4c56a5e20d9d05749a9fd5d1ab32fadc49))
+
+
+### Bug Fixes
+
+* **operator:** bump default engine image to 0.8.14 and normalize VariantMatch ([#102](https://github.com/kindlingai/kindling-operator/issues/102)) ([870062a](https://github.com/kindlingai/kindling-operator/commit/870062a32f2d526b6354ff9bf1e9eddaff9e3542))
+* **operator:** enforce &gt;= min_tesserax gates and discrete-GPU hostMemoryBytes ([#98](https://github.com/kindlingai/kindling-operator/issues/98)) ([68ce5f0](https://github.com/kindlingai/kindling-operator/commit/68ce5f045fdd2f11e3853e4ea40095fe95de94c3))
+* **operator:** report fetching state during engine weight downloads ([#105](https://github.com/kindlingai/kindling-operator/issues/105)) ([f808731](https://github.com/kindlingai/kindling-operator/commit/f808731d8d9ff2231b22fe224291472a2a68ce81))
+* **operator:** skip TESSERA_MEMORY cap on fixed-shape non-LLM workloads ([#106](https://github.com/kindlingai/kindling-operator/issues/106)) ([612c034](https://github.com/kindlingai/kindling-operator/commit/612c0349e6464521219adb5a3298cfb8d40af7b1))
+
 ## [0.3.32](https://github.com/kindlingai/kindling-operator/compare/v0.3.31...v0.3.32) (2026-12-19)
 
 
