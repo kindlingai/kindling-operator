@@ -288,6 +288,7 @@ async fn handle(mut sock: TcpStream, st: Arc<State>) {
         json_reply(
             200,
             json!({"object": "list", "data": [{"id": st.name, "object": "model", "owned_by": "tessera",
+                   "max_model_len": 4096,
                    "resident": ready, "bytes": st.bytes, "load_seconds": st.load_ms as f64 / 1000.0, "loads": 1}]}),
         )
     } else if method == "GET" && path == "/metrics" {

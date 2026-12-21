@@ -446,12 +446,44 @@ enum Health {
     Down,
 }
 
+struct CardObs {
+    load_seconds: Option<f64>,
+    bytes: u64,
+    card: Value,
+}
+
 struct Obs {
     health: Health,
-    /// `(load_seconds, bytes)` from `GET /v1/models`.
-    card: Option<(Option<f64>, u64)>,
+    /// Load metrics and sanitized model card from `GET /v1/models`.
+    card: Option<CardObs>,
     /// Last non-empty engine container log line when `/health` is not reachable yet.
     tail: Option<String>,
+}
+
+/// Extracts load figures and the model card stripped of volatile per-pod keys from `/v1/models`.
+fn parse_model_card(body: &Value) -> Option<CardObs> {
+    let mut obj = body.get("data")?.get(0)?.as_object()?.clone();
+    let load_seconds = obj.get("load_seconds").and_then(Value::as_f64);
+    let bytes = obj.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+    for k in ["resident", "bytes", "load_seconds", "loads"] {
+        obj.remove(k);
+    }
+    Some(CardObs {
+        load_seconds,
+        bytes,
+        card: Value::Object(obj),
+    })
+}
+
+/// True when the head pod's load figures and model card are already recorded in status.
+fn card_recorded(model: &Value, p: &Value) -> bool {
+    let i = label(p, mp::LABEL_REPLICA).and_then(|v| v.parse::<u64>().ok());
+    array(&model["status"]["replicas"]).iter().any(|r| {
+        Some(r["index"].as_u64()).flatten() == i
+            && r["ranks"][0]["pod"].as_str().is_none_or(|pn| pn == name(p))
+            && !r["ranks"][0]["loadSeconds"].is_null()
+            && !r["modelCard"].is_null()
+    })
 }
 
 fn phase(p: &Value) -> &str {
@@ -689,22 +721,14 @@ async fn observe(ctx: &Context, model: &Value, pods: &[Value]) -> HashMap<String
             .ok(),
         None => None,
     };
-    // The model card is read once: skip heads whose load figures are already recorded.
-    let recorded = |p: &Value| {
-        let i = label(p, mp::LABEL_REPLICA).and_then(|v| v.parse::<u64>().ok());
-        array(&model["status"]["replicas"]).iter().any(|r| {
-            Some(r["index"].as_u64()).flatten() == i
-                && r["ranks"][0]["pod"].as_str().is_none_or(|pn| pn == name(p))
-                && !r["ranks"][0]["loadSeconds"].is_null()
-        })
-    };
+    // The model card is read once: skip heads whose load figures and card are already recorded.
     let probes = pods
         .iter()
         .filter(|p| {
             label(p, mp::LABEL_RANK) == Some("0")
                 && phase(p) == "Running"
                 && !deleting(p)
-                && !(pod_ready(p) && recorded(p))
+                && !(pod_ready(p) && card_recorded(model, p))
         })
         .map(|p| {
             let key = key.clone();
@@ -726,13 +750,7 @@ async fn observe(ctx: &Context, model: &Value, pods: &[Value]) -> HashMap<String
                         Ok(r) => r.json::<Value>().await.ok(),
                         Err(_) => None,
                     }
-                    .and_then(|b| b["data"][0].as_object().cloned())
-                    .map(|c| {
-                        (
-                            c.get("load_seconds").and_then(Value::as_f64),
-                            c.get("bytes").and_then(Value::as_u64).unwrap_or(0),
-                        )
-                    });
+                    .and_then(|b| parse_model_card(&b));
                     Obs {
                         health: Health::Ok,
                         card,
@@ -1086,6 +1104,7 @@ fn advance(
                         "retryAt",
                         "healthySince",
                         "catalogWait",
+                        "modelCard",
                         "next",
                     ],
                 );
@@ -1179,7 +1198,14 @@ fn replica(
         // Placement owns state and reason of an unplaced replica (`pending`/`no_fit`, or the old failure).
         del(
             &mut r,
-            &["endpoint", "healthySince", "retryAt", "catalogWait", "next"],
+            &[
+                "endpoint",
+                "healthySince",
+                "retryAt",
+                "catalogWait",
+                "modelCard",
+                "next",
+            ],
         );
         put(&mut r, "ranks", json!([]));
         if r["state"].is_null() {
@@ -1262,7 +1288,7 @@ fn replica(
             put(v, "state", json!("failed"));
             del(v, &["pod", "progress"]);
         });
-        del(&mut r, &["endpoint", "catalogWait", "next"]);
+        del(&mut r, &["endpoint", "catalogWait", "modelCard", "next"]);
         put(&mut r, "ranks", Value::Array(rank_vals));
         return r;
     }
@@ -1295,7 +1321,14 @@ fn replica(
                 }
                 del(
                     &mut r,
-                    &["next", "reason", "message", "endpoint", "catalogWait"],
+                    &[
+                        "next",
+                        "reason",
+                        "message",
+                        "endpoint",
+                        "catalogWait",
+                        "modelCard",
+                    ],
                 );
                 assigned[0] = next_node.clone();
                 put(&mut rank_vals[0], "node", json!(next_node));
@@ -1326,6 +1359,7 @@ fn replica(
                             "retryAt",
                             "healthySince",
                             "catalogWait",
+                            "modelCard",
                         ],
                     );
                     put(&mut r, "startSeq", json!(start_seq));
@@ -1368,6 +1402,7 @@ fn replica(
                         "retryAt",
                         "healthySince",
                         "catalogWait",
+                        "modelCard",
                     ],
                 );
                 put(&mut r, "startSeq", json!(start_seq));
@@ -1435,18 +1470,24 @@ fn replica(
             _ => del(rv, &["detail"]),
         }
         if k == 0 {
-            match (
-                v.state,
-                pod.and_then(|p| obs.get(name(p))).and_then(|o| o.card),
-            ) {
-                ("running", Some((secs, bytes))) if rv["loadSeconds"].is_null() => {
-                    put(rv, "residentBytes", json!(bytes));
-                    if let Some(secs) = secs {
-                        put(rv, "loadSeconds", json!(secs));
+            let card_obs = pod
+                .and_then(|p| obs.get(name(p)))
+                .and_then(|o| o.card.as_ref());
+            match (v.state, card_obs) {
+                ("running", Some(c)) => {
+                    if rv["loadSeconds"].is_null() {
+                        put(rv, "residentBytes", json!(c.bytes));
+                        if let Some(secs) = c.load_seconds {
+                            put(rv, "loadSeconds", json!(secs));
+                        }
                     }
+                    put(&mut r, "modelCard", c.card.clone());
                 }
-                ("running", _) => {}
-                _ => del(rv, &["residentBytes", "loadSeconds"]),
+                ("running", None) => {}
+                _ => {
+                    del(rv, &["residentBytes", "loadSeconds"]);
+                    del(&mut r, &["modelCard"]);
+                }
             }
         }
     }
@@ -1650,7 +1691,10 @@ fn advance_next(
                 Some(v) => put(&mut swapped, "variant", json!(v)),
                 None => del(&mut swapped, &["variant"]),
             }
-            del(&mut swapped, &["next", "reason", "message", "catalogWait"]);
+            del(
+                &mut swapped,
+                &["next", "reason", "message", "catalogWait", "modelCard"],
+            );
             match sv.endpoint {
                 Some(ep) => put(&mut swapped, "endpoint", json!(ep)),
                 None => del(&mut swapped, &["endpoint"]),
@@ -1671,6 +1715,13 @@ fn advance_next(
                     "nodeNotReadySince",
                 ],
             );
+            if let Some(c) = obs.get(name(np)).and_then(|o| o.card.as_ref()) {
+                put(&mut rv, "residentBytes", json!(c.bytes));
+                if let Some(secs) = c.load_seconds {
+                    put(&mut rv, "loadSeconds", json!(secs));
+                }
+                put(&mut swapped, "modelCard", c.card.clone());
+            }
             put(&mut swapped, "ranks", json!([rv]));
             return Some(swapped);
         }
@@ -5552,5 +5603,106 @@ mod tests {
         let mut models2 = vec![m];
         crate::placement::place(&c, &mut nodes2, &mut models2, &[], &[], NOW + 1);
         assert_eq!(models2[0]["status"]["replicas"][0]["ranks"], json!([]));
+    }
+
+    #[test]
+    fn model_card_probe_extracts_persists_sanitized_and_clears_when_not_running() {
+        let raw = json!({
+            "object": "list",
+            "data": [{
+                "id": "demo",
+                "object": "model",
+                "owned_by": "tessera",
+                "max_model_len": 32768,
+                "context_length": 32768,
+                "vision": true,
+                "default_sampling": {"temperature": 0.7},
+                "resident": true,
+                "bytes": 4_200_000_000u64,
+                "load_seconds": 3.25,
+                "loads": 1
+            }]
+        });
+        let parsed = parse_model_card(&raw).expect("parsed card");
+        assert_eq!(parsed.load_seconds, Some(3.25));
+        assert_eq!(parsed.bytes, 4_200_000_000);
+        assert_eq!(parsed.card["max_model_len"], 32768);
+        assert_eq!(parsed.card["context_length"], 32768);
+        assert_eq!(parsed.card["vision"], true);
+        assert_eq!(parsed.card["default_sampling"]["temperature"], 0.7);
+        for stripped in ["resident", "bytes", "load_seconds", "loads"] {
+            assert!(
+                parsed.card.get(stripped).is_none(),
+                "{stripped} should be stripped"
+            );
+        }
+
+        let (c, ns, mut m) = (cluster(), nodes(), model(json!({})));
+        let r = run(&m, &c, &ns, NOW);
+        let pod = live(&r, 0, 0, 1, 0, 0, "Running", true, 100);
+
+        // Fresh running pod: persists loadSeconds, residentBytes, and sanitized modelCard.
+        let obs = HashMap::from([(
+            "demo-0-0".into(),
+            Obs {
+                health: Health::Ok,
+                card: Some(parsed),
+                tail: None,
+            },
+        )]);
+        let out = adv(&r, std::slice::from_ref(&pod), &obs);
+        let rep = &out.replicas[0];
+        assert_eq!(rep["state"], "running");
+        assert_eq!(rep["ranks"][0]["residentBytes"], 4_200_000_000u64);
+        assert_eq!(rep["ranks"][0]["loadSeconds"], 3.25);
+        assert_eq!(rep["modelCard"]["max_model_len"], 32768);
+        assert!(rep["modelCard"].get("resident").is_none());
+        assert!(rep["modelCard"].get("bytes").is_none());
+        assert!(rep["modelCard"].get("load_seconds").is_none());
+        assert!(rep["modelCard"].get("loads").is_none());
+
+        // Smooth upgrade: already-running pod with loadSeconds but missing modelCard is probed once.
+        let mut upgraded = m.clone();
+        upgraded["status"] = json!({"replicas": [{
+            "index": 0, "startSeq": 1, "state": "running", "endpoint": "10.1.1.1:8080",
+            "ranks": [{"rank": 0, "node": "a", "pod": "demo-0-0", "instanceId": "keep12345678",
+                       "state": "running", "residentBytes": 1234, "loadSeconds": 1.5}]
+        }]});
+        assert!(!card_recorded(&upgraded, &pod));
+        let upgraded_out = adv(
+            &run(&upgraded, &c, &ns, NOW),
+            std::slice::from_ref(&pod),
+            &obs,
+        );
+        assert_eq!(upgraded_out.replicas[0]["ranks"][0]["loadSeconds"], 1.5);
+        assert_eq!(
+            upgraded_out.replicas[0]["modelCard"]["max_model_len"],
+            32768
+        );
+        upgraded["status"]["replicas"] = Value::Array(upgraded_out.replicas);
+        assert!(card_recorded(&upgraded, &pod));
+
+        // Subsequent running pass without a new probe preserves modelCard.
+        m["status"] = json!({"replicas": out.replicas});
+        assert!(card_recorded(&m, &pod));
+        let kept = adv(
+            &run(&m, &c, &ns, NOW),
+            std::slice::from_ref(&pod),
+            &HashMap::new(),
+        );
+        assert_eq!(kept.replicas[0]["modelCard"]["max_model_len"], 32768);
+
+        // Transitioning out of running clears modelCard alongside residentBytes/loadSeconds.
+        let mut loading = pod.clone();
+        loading["status"]["conditions"][0]["status"] = json!("False");
+        let cleared = adv(&run(&m, &c, &ns, NOW), &[loading], &HashMap::new());
+        assert_eq!(cleared.replicas[0]["state"], "fetching");
+        assert!(cleared.replicas[0].get("modelCard").is_none());
+        assert!(
+            cleared.replicas[0]["ranks"][0]
+                .get("residentBytes")
+                .is_none()
+        );
+        assert!(cleared.replicas[0]["ranks"][0].get("loadSeconds").is_none());
     }
 }

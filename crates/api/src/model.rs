@@ -306,6 +306,10 @@ pub struct ReplicaStatus {
     /// Variant name chosen for this replica when `spec.variants` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
+    /// Sanitized engine `/v1/models` card reported by the running head pod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
+    pub model_card: Option<serde_json::Value>,
     #[serde(default)]
     pub ranks: Vec<RankStatus>,
     /// In-flight HA replacement for this replica. Present only while a successor is starting.
@@ -461,10 +465,25 @@ mod tests {
         assert_eq!(v["variants"][0]["match"]["sharesHostMemory"], true);
         assert_eq!(v["variants"][0]["minTesserax"], "0.8.0");
 
-        let st: ReplicaStatus =
-            serde_json::from_str(r#"{"index":0,"variant":"clef-spark"}"#).unwrap();
+        let st: ReplicaStatus = serde_json::from_str(
+            r#"{"index":0,"variant":"clef-spark","modelCard":{"max_model_len":8192}}"#,
+        )
+        .unwrap();
         assert_eq!(st.variant.as_deref(), Some("clef-spark"));
-        assert_eq!(serde_json::to_value(&st).unwrap()["variant"], "clef-spark");
+        assert_eq!(
+            st.model_card,
+            Some(serde_json::json!({"max_model_len": 8192}))
+        );
+        let st_v = serde_json::to_value(&st).unwrap();
+        assert_eq!(st_v["variant"], "clef-spark");
+        assert_eq!(st_v["modelCard"]["max_model_len"], 8192);
+        let empty_st: ReplicaStatus = serde_json::from_str(r#"{"index":0}"#).unwrap();
+        assert!(
+            serde_json::to_value(&empty_st)
+                .unwrap()
+                .get("modelCard")
+                .is_none()
+        );
 
         // VariantMatch accepts snake_case alias and serializes canonical sharesHostMemory.
         let snake: VariantMatch =
