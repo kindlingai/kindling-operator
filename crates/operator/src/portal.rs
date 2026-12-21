@@ -834,7 +834,10 @@ fn node_occupancy(models: &[Value], pods: &[Value]) -> HashMap<String, NodeOccup
         if !pod["metadata"]["labels"]["kindlingai.dev/model"].is_string() {
             continue;
         }
-        if matches!(pod["status"]["phase"].as_str(), Some("Succeeded" | "Failed")) {
+        if matches!(
+            pod["status"]["phase"].as_str(),
+            Some("Succeeded" | "Failed")
+        ) {
             continue;
         }
         let Some(node_name) = pod["spec"]["nodeName"].as_str().filter(|s| !s.is_empty()) else {
@@ -2307,7 +2310,14 @@ mod tests {
         let mut cache = HashMap::new();
         let spark0 = make_spark("spark-0", 111);
         let spark3 = make_spark("spark-3", 111);
-        let r = nodes_report(&Value::Null, &[spark0.clone(), spark3.clone()], &[], &[], &mut cache, now);
+        let r = nodes_report(
+            &Value::Null,
+            &[spark0.clone(), spark3.clone()],
+            &[],
+            &[],
+            &mut cache,
+            now,
+        );
         assert_eq!(r[0]["headroom_bytes"], 2 * GIB);
         assert_eq!(r[0]["live"]["allocatable_bytes"], 109 * GIB);
         assert_eq!(r[1]["live"]["allocatable_bytes"], 109 * GIB);
@@ -2322,13 +2332,27 @@ mod tests {
                 "ranks": [{"rank": 0, "node": "spark-3", "pod": "qwen4-live-0-0", "state": "fetching"}]
             }]}
         });
-        let r2 = nodes_report(&Value::Null, &[spark0.clone(), spark3.clone()], std::slice::from_ref(&fetching_model), &[], &mut cache, now);
+        let r2 = nodes_report(
+            &Value::Null,
+            &[spark0.clone(), spark3.clone()],
+            std::slice::from_ref(&fetching_model),
+            &[],
+            &mut cache,
+            now,
+        );
         assert_eq!(r2[1]["live"]["allocatable_bytes"], 109 * GIB);
 
         // 3. Fresh operator restart (empty cache) while spark-3 is fetching: omits allocatable_bytes
         // on spark-3 rather than poisoning the class; idle spark-0 still reports 109 GiB.
         let mut fresh_cache = HashMap::new();
-        let r3 = nodes_report(&Value::Null, &[spark0.clone(), spark3.clone()], &[fetching_model], &[], &mut fresh_cache, now);
+        let r3 = nodes_report(
+            &Value::Null,
+            &[spark0.clone(), spark3.clone()],
+            &[fetching_model],
+            &[],
+            &mut fresh_cache,
+            now,
+        );
         assert_eq!(r3[0]["live"]["allocatable_bytes"], 109 * GIB);
         assert!(r3[1]["live"].get("allocatable_bytes").is_none());
 
@@ -2348,7 +2372,14 @@ mod tests {
             "spec": {"nodeName": "spark-3"},
             "status": {"phase": "Running"}
         });
-        let r4 = nodes_report(&Value::Null, &[spark3_busy], &[running_model], &[running_pod], &mut fresh_cache, now);
+        let r4 = nodes_report(
+            &Value::Null,
+            &[spark3_busy],
+            &[running_model],
+            &[running_pod],
+            &mut fresh_cache,
+            now,
+        );
         assert_eq!(r4[0]["live"]["allocatable_bytes"], 109 * GIB);
 
         // 5. Custom nodeClasses[*].headroomBytes (8 GiB) flows directly into headroom_bytes and allocatable_bytes.
