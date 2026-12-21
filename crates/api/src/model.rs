@@ -325,7 +325,7 @@ pub struct ReplicaStatus {
 #[serde(rename_all = "camelCase")]
 #[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
 pub struct ReplicaNextStatus {
-    /// Why this replacement was started (`update`, `restart`, or `move`).
+    /// Why this replacement was started (`update`, `restart`, `move`, or `rebalance`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// `startSeq` the successor runs.

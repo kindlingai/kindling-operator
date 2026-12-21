@@ -529,7 +529,7 @@ spec:
                             x-kubernetes-preserve-unknown-fields: true
                           type: array
                         reason:
-                          description: Why this replacement was started (`update`, `restart`, or `move`).
+                          description: Why this replacement was started (`update`, `restart`, `move`, or `rebalance`).
                           nullable: true
                           type: string
                         startSeq:
