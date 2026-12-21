@@ -296,6 +296,17 @@ fn args(i: &PodIn, v: &EffectiveVariant, port: u16, multi: bool, key_args: &[&st
     a
 }
 
+/// Workloads whose engine adapts an elastic KV pool to `TESSERA_MEMORY`. Fixed-shape workloads
+/// (`embed`, `detect`, `transcribe`, `speech`, `image`, `decide`, `diarize`, `video`) cannot
+/// shrink to fit a tighter cap, so passing static recipe `memoryBytes` as `TESSERA_MEMORY` only
+/// causes false startup or mid-request OOMs when activation scratch shifts across releases.
+fn enforces_engine_memory(model: &Value) -> bool {
+    matches!(
+        str_at(model, "/spec/workload").unwrap_or("llm"),
+        "" | "llm" | "live"
+    )
+}
+
 pub fn pod(i: &PodIn) -> Value {
     pod_named(i, None)
 }
@@ -336,7 +347,7 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
     let memory = v
         .memory_bytes
         .filter(|_| str_at(i.model, "/spec/memoryPolicy") != Some("Reservation"));
-    if let Some(m) = memory {
+    if let Some(m) = memory.filter(|_| enforces_engine_memory(i.model)) {
         env.push(json!({"name": "TESSERA_MEMORY", "value": m.to_string()}));
     }
     if multi {
@@ -994,6 +1005,53 @@ mod tests {
                 .iter()
                 .all(|e| e["name"] != "TESSERA_MEMORY")
         );
+    }
+
+    #[test]
+    fn non_llm_workloads_skip_engine_memory_cap_but_keep_pod_reservation() {
+        let (cl, cluster, n) = (class(json!({})), cluster(), node("n", true));
+        for wl in [
+            "embed",
+            "detect",
+            "transcribe",
+            "speech",
+            "image",
+            "decide",
+            "diarize",
+            "video",
+        ] {
+            let m = json!({"metadata": {"name": "m"}, "spec": {
+                "workload": wl, "recipe": {"toml": "x"}, "memoryBytes": 6_000_000_000u64}});
+            let p = pod(&input(&m, &cluster, &cl, &n, 0, 1));
+            let c = &p["spec"]["containers"][0];
+            assert!(
+                c["env"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|e| e["name"] != "TESSERA_MEMORY"),
+                "workload {wl} should not inject TESSERA_MEMORY"
+            );
+            assert_eq!(c["resources"]["requests"]["memory"], "6000000000");
+            assert_eq!(
+                c["resources"]["limits"]["memory"],
+                (6_000_000_000u64 + CGROUP_EXTRA_BYTES).to_string()
+            );
+        }
+        for wl in ["llm", "live"] {
+            let m = json!({"metadata": {"name": "m"}, "spec": {
+                "workload": wl, "recipe": {"toml": "x"}, "memoryBytes": 6_000_000_000u64}});
+            let p = pod(&input(&m, &cluster, &cl, &n, 0, 1));
+            let c = &p["spec"]["containers"][0];
+            assert!(
+                c["env"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["name"] == "TESSERA_MEMORY" && e["value"] == "6000000000"),
+                "workload {wl} should keep TESSERA_MEMORY"
+            );
+        }
     }
 
     #[test]
