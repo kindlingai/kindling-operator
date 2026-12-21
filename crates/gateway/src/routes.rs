@@ -39,7 +39,7 @@ const INTERNAL_KEY_FIELD: &str = "api-key";
 /// One replica of a routable model, keyed by its head rank.
 struct Replica {
     model: String,
-    /// Capabilities of a streaming model: transcription (`diarize`) or live voice (`conversation`, `speech`).
+    /// Reported `/v1/models` card merged with streaming capability flags, or streaming fallback.
     card: Option<serde_json::Value>,
     workload: String,
     instance_id: String,
@@ -158,12 +158,13 @@ impl KubeRouteTable {
                 else {
                     continue;
                 };
-                let card = r
+                let fallback = r
                     .variant
                     .as_deref()
                     .and_then(|v| entry.variant_cards.get(v))
                     .cloned()
                     .unwrap_or_else(|| entry.card.clone());
+                let card = merge_model_card(r.model_card.as_ref(), fallback);
                 out.push(Replica {
                     model: entry.name.clone(),
                     card,
@@ -312,6 +313,33 @@ fn routable(m: &KindlingModel) -> Option<&ModelStatus> {
         .iter()
         .any(|c| matches!(c.r#type.as_str(), "NotInPortal" | "Conflict") && c.status == "True");
     (portal && internal_key && !blocked).then_some(status)
+}
+
+/// Combines a replica's persisted engine `/v1/models` card with any missing streaming capability
+/// flags from `realtime_card_for`, falling back to `fallback` when no non-empty card object was
+/// reported. Ensures partial reported cards always include default `object` and `owned_by`.
+fn merge_model_card(
+    reported: Option<&serde_json::Value>,
+    fallback: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let Some(serde_json::Value::Object(obj)) =
+        reported.filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+    else {
+        return fallback;
+    };
+    let mut merged = obj.clone();
+    if let Some(serde_json::Value::Object(rt)) = fallback {
+        for (k, v) in rt {
+            merged.entry(k).or_insert(v);
+        }
+    }
+    merged
+        .entry("object".to_string())
+        .or_insert_with(|| serde_json::Value::String("model".into()));
+    merged
+        .entry("owned_by".to_string())
+        .or_insert_with(|| serde_json::Value::String("kindling".into()));
+    Some(serde_json::Value::Object(merged))
 }
 
 /// The card of a streaming model, from its active profile (`spec.profile`, else `default_profile`,
@@ -1141,5 +1169,212 @@ mod tests {
             .collect();
         assert_eq!(cards.get("base-asr").copied().flatten(), Some(false));
         assert_eq!(cards.get("float-asr").copied().flatten(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn gateway_serves_reported_model_cards_and_merges_streaming_and_variant_flags() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::{Method, Request, StatusCode};
+        use kindling_core::{idle::IdleTracker, metrics::MetricsStore};
+        use kindling_proxy::{ProxyContext, handle_request};
+
+        let diar = "diarizer = \"demo/diar@0123456789abcdef0123456789abcdef01234567\"\n";
+        let with_diar = format!("{RECIPE}[weights.extra]\n{diar}");
+        let live_with_tts = format!(
+            "{RECIPE}[weights.extra]\nasr = \"demo/asr@0123456789abcdef0123456789abcdef01234567\"\ntts = \"demo/tts@0123456789abcdef0123456789abcdef01234567\"\n"
+        );
+
+        let llm = model(
+            "qwen-vl",
+            json!({
+                "spec": {"workload": "llm", "servedModelName": "qwen-vl"},
+                "status": {"replicas": [{
+                    "index": 0, "state": "running", "endpoint": "10.0.0.10:8080",
+                    "modelCard": {
+                        "id": "qwen-vl",
+                        "object": "model",
+                        "owned_by": "tessera",
+                        "max_model_len": 32768,
+                        "context_length": 32768,
+                        "vision": true,
+                        "audio": false,
+                        "default_sampling": {"temperature": 0.6, "top_p": 0.95}
+                    },
+                    "ranks": [{"rank": 0, "instanceId": "qwen-i0"}]
+                }]}
+            }),
+        );
+        let live = model(
+            "voice",
+            json!({
+                "spec": {
+                    "workload": "live", "realtime": true, "servedModelName": "voice",
+                    "recipe": {"toml": live_with_tts}
+                },
+                "status": {"replicas": [{
+                    "index": 0, "state": "running", "endpoint": "10.0.0.11:8080",
+                    "modelCard": {
+                        "id": "voice",
+                        "object": "model",
+                        "owned_by": "tessera",
+                        "max_model_len": 8192
+                    },
+                    "ranks": [{"rank": 0, "instanceId": "voice-i0"}]
+                }]}
+            }),
+        );
+        let float_asr = model(
+            "float-asr",
+            json!({
+                "spec": {
+                    "workload": "transcribe", "realtime": true, "replicas": 2,
+                    "servedModelName": "float-asr",
+                    "recipe": {"toml": RECIPE},
+                    "variants": [
+                        {"name": "asr/base:plain", "recipe": {"toml": RECIPE}, "memoryBytes": 1000},
+                        {"name": "asr/pro:diar", "recipe": {"toml": with_diar}, "memoryBytes": 2000}
+                    ]
+                },
+                "status": {"replicas": [
+                    {"index": 0, "state": "running", "endpoint": "10.0.0.12:8080", "variant": "asr/base:plain",
+                     "modelCard": {"object": "model", "owned_by": "tessera", "audio": true},
+                     "ranks": [{"rank": 0, "instanceId": "asr-rep0"}]},
+                    {"index": 1, "state": "running", "endpoint": "10.0.0.13:8080", "variant": "asr/pro:diar",
+                     "modelCard": {"object": "model", "owned_by": "tessera", "audio": true},
+                     "ranks": [{"rank": 0, "instanceId": "asr-rep1"}]}
+                ]}
+            }),
+        );
+
+        let t = Arc::new(table(vec![llm, live, float_asr]));
+        let eps = t.endpoints().await;
+        let by_id: HashMap<_, _> = eps
+            .iter()
+            .map(|u| (u.instance_id.as_str(), u.model_card.as_ref().unwrap()))
+            .collect();
+        assert_eq!(by_id["asr-rep0"]["audio"], true);
+        assert_eq!(by_id["asr-rep0"]["diarize"], false);
+        assert_eq!(by_id["asr-rep1"]["audio"], true);
+        assert_eq!(by_id["asr-rep1"]["diarize"], true);
+
+        t.settings.send_modify(|s| s.bind = "127.0.0.1".into());
+        let ctx = ProxyContext::with_route_table(
+            Arc::clone(&t) as Arc<dyn RouteTable>,
+            None,
+            MetricsStore::new(),
+            IdleTracker::new(),
+        );
+        let get = |uri: &str| {
+            let ctx = ctx.clone();
+            let uri = uri.to_string();
+            async move {
+                let req = Request::builder()
+                    .method(Method::GET)
+                    .uri(&uri)
+                    .body(Full::new(Bytes::new()).map_err(|e| match e {}).boxed())
+                    .unwrap();
+                let resp = handle_request(ctx, "127.0.0.1:40000".parse().unwrap(), req).await;
+                assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+                serde_json::from_slice::<Value>(
+                    &resp.into_body().collect().await.unwrap().to_bytes(),
+                )
+                .unwrap()
+            }
+        };
+
+        let list = get("/v1/models").await;
+        let by_model: HashMap<_, _> = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["id"].as_str().unwrap().to_string(), c.clone()))
+            .collect();
+
+        for card in [&by_model["qwen-vl"], &get("/v1/models/qwen-vl").await] {
+            assert_eq!(card["id"], "qwen-vl");
+            assert_eq!(card["owned_by"], "tessera");
+            assert_eq!(card["max_model_len"], 32768);
+            assert_eq!(card["context_length"], 32768);
+            assert_eq!(card["vision"], true);
+            assert_eq!(card["audio"], false);
+            assert_eq!(
+                card["default_sampling"],
+                json!({"temperature": 0.6, "top_p": 0.95})
+            );
+            assert_eq!(card["kindling_workload"], "llm");
+        }
+
+        let voice_card = get("/v1/models/voice").await;
+        assert_eq!(voice_card["owned_by"], "tessera");
+        assert_eq!(voice_card["max_model_len"], 8192);
+        assert_eq!(voice_card["realtime"], true);
+        assert_eq!(voice_card["transcribe"], true);
+        assert_eq!(voice_card["conversation"], true);
+        assert_eq!(voice_card["speech"], true);
+
+        let asr_card = get("/v1/models/float-asr").await;
+        assert_eq!(asr_card["audio"], true);
+        assert_eq!(asr_card["diarize"], true);
+        assert_eq!(asr_card["realtime"], true);
+        assert_eq!(asr_card["transcribe"], true);
+    }
+
+    #[test]
+    fn merge_model_card_defaults_object_owned_by_handles_empty_and_prefers_explicit_flags() {
+        // 1. Partial reported card without object/owned_by gets defaults.
+        let partial = json!({"max_model_len": 8192, "vision": true});
+        let merged = merge_model_card(Some(&partial), None).expect("merged card");
+        assert_eq!(merged["object"], "model");
+        assert_eq!(merged["owned_by"], "kindling");
+        assert_eq!(merged["max_model_len"], 8192);
+        assert_eq!(merged["vision"], true);
+
+        // Reported object/owned_by values are preserved over defaults.
+        let custom =
+            json!({"object": "custom-model", "owned_by": "tessera", "max_model_len": 4096});
+        let merged_custom = merge_model_card(Some(&custom), None).expect("custom card");
+        assert_eq!(merged_custom["object"], "custom-model");
+        assert_eq!(merged_custom["owned_by"], "tessera");
+
+        // 2. Empty reported object `{}` falls back cleanly.
+        let empty = json!({});
+        assert_eq!(merge_model_card(Some(&empty), None), None);
+        let live_with_tts = format!(
+            "{RECIPE}[weights.extra]\nasr = \"demo/asr@0123456789abcdef0123456789abcdef01234567\"\ntts = \"demo/tts@0123456789abcdef0123456789abcdef01234567\"\n"
+        );
+        let live_fallback = realtime_card_for("live", true, &live_with_tts, None);
+        assert_eq!(
+            merge_model_card(Some(&empty), live_fallback.clone()),
+            live_fallback
+        );
+
+        // 3. Conflicting flags: explicit engine capability flags take precedence over
+        // `realtime_card_for` fallback, while omitted flags inherit from fallback.
+        let engine_override = json!({
+            "owned_by": "tessera",
+            "speech": false,
+            "max_model_len": 16384
+        });
+        let resolved_live =
+            merge_model_card(Some(&engine_override), live_fallback).expect("live card");
+        assert_eq!(resolved_live["object"], "model");
+        assert_eq!(resolved_live["owned_by"], "tessera");
+        assert_eq!(resolved_live["speech"], false);
+        assert_eq!(resolved_live["realtime"], true);
+        assert_eq!(resolved_live["transcribe"], true);
+        assert_eq!(resolved_live["conversation"], true);
+        assert_eq!(resolved_live["max_model_len"], 16384);
+
+        // Reverse conflict on transcribe: fallback says diarize=false, engine explicitly says true.
+        let asr_fallback = realtime_card_for("transcribe", true, RECIPE, None);
+        assert_eq!(asr_fallback.as_ref().unwrap()["diarize"], false);
+        let engine_diar = json!({"diarize": true});
+        let resolved_asr = merge_model_card(Some(&engine_diar), asr_fallback).expect("asr card");
+        assert_eq!(resolved_asr["object"], "model");
+        assert_eq!(resolved_asr["owned_by"], "kindling");
+        assert_eq!(resolved_asr["diarize"], true);
+        assert_eq!(resolved_asr["realtime"], true);
+        assert_eq!(resolved_asr["transcribe"], true);
     }
 }

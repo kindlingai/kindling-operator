@@ -450,6 +450,13 @@ spec:
                     message:
                       nullable: true
                       type: string
+                    modelCard:
+                      description: Sanitized engine `/v1/models` card reported by the running head pod.
+                      x-kubernetes-preserve-unknown-fields: true
+                    modelCardSource:
+                      description: Identity token of the head pod/container incarnation that produced `modelCard`.
+                      nullable: true
+                      type: string
                     next:
                       description: In-flight HA replacement for this replica. Present only while a successor is starting.
                       nullable: true
