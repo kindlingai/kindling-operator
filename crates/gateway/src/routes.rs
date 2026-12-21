@@ -948,6 +948,23 @@ mod tests {
         let mut models: Vec<_> = body["models"].as_array().unwrap().iter().collect();
         models.sort_by_key(|m| m.as_str());
         assert_eq!(models, ["also", "text", "voice"]);
+        // Live models also answer offline transcription when named.
+        let mp = "--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nvoice\r\n--b--\r\n";
+        let asr_req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/audio/transcriptions")
+            .header("authorization", "Bearer voice-key")
+            .header("content-type", "multipart/form-data; boundary=b")
+            .body(
+                Full::new(Bytes::from_static(mp.as_bytes()))
+                    .map_err(|e| match e {})
+                    .boxed(),
+            )
+            .unwrap();
+        let (code, body) = status(asr_req).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["path"], json!("/v1/audio/transcriptions"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
         // No credential, no pod traffic.
         for (uri, upgrade) in [
             ("/v1/audio/voices?model=voice", false),
@@ -959,7 +976,7 @@ mod tests {
                 "{uri}"
             );
         }
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
         backend.abort();
     }
 

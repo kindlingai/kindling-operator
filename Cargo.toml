@@ -10,11 +10,11 @@ repository = "https://github.com/kindlingai/kindling-operator"
 
 [workspace.dependencies]
 kindling-api = { path = "crates/api" }
-kindling-core = { git = "https://github.com/kindlingai/kindling-common", tag = "v0.1.0" }
-kindling-donate = { git = "https://github.com/kindlingai/kindling-common", tag = "v0.1.0" }
-kindling-proxy = { git = "https://github.com/kindlingai/kindling-common", tag = "v0.1.0" }
-kindling-release = { git = "https://github.com/kindlingai/kindling-common", tag = "v0.1.0" }
-kindling-tunnel = { git = "https://github.com/kindlingai/kindling-common", tag = "v0.1.0" }
+kindling-core = { git = "https://github.com/kindlingai/kindling-common", tag = "v0.1.2" }
+kindling-donate = { git = "https://github.com/kindlingai/kindling-common", tag = "v0.1.2" }
+kindling-proxy = { git = "https://github.com/kindlingai/kindling-common", tag = "v0.1.2" }
+kindling-release = { git = "https://github.com/kindlingai/kindling-common", tag = "v0.1.2" }
+kindling-tunnel = { git = "https://github.com/kindlingai/kindling-common", tag = "v0.1.2" }
 kube = { version = "5.3", features = ["derive", "runtime"] }
 k8s-openapi = { version = "0.29", features = ["v1_33", "schemars"] }
 schemars = "1"
