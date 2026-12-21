@@ -60,27 +60,58 @@ struct Node {
     host_fresh: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NodeMemory {
+    pub(crate) total: Option<u64>,
+    pub(crate) host: Option<u64>,
+    pub(crate) host_free: Option<u64>,
+    pub(crate) free: Option<u64>,
+    pub(crate) shares_host: bool,
+    pub(crate) headroom: u64,
+}
+
+/// Shared node memory view used by both placement and Portal reporting so both sides agree on
+/// installed capacity, live free memory, and configured class headroom.
+pub(crate) fn node_memory(spec: &Value, node: &Value) -> NodeMemory {
+    let status = &node["status"];
+    let inv = &status["inventory"];
+    let cls = class(spec, node);
+    let backend = inv["backend"].as_str().unwrap_or_default().to_lowercase();
+    let is_host = backend == "host";
+    let shares = crate::shares_host_memory(inv);
+    let host = inv["hostMemoryBytes"].as_u64().filter(|h| *h > 0);
+    let total = inv["deviceMemoryBytes"]
+        .as_u64()
+        .filter(|b| *b > 0 || !is_host)
+        .or(if is_host { host } else { None });
+    let live = &status["live"];
+    let host_free = live["hostAvailableBytes"].as_u64();
+    let free = match (live["deviceFreeBytes"].as_u64(), host_free) {
+        (Some(d), Some(h)) if shares => Some(d.min(h)),
+        (None, Some(h)) if is_host => Some(h),
+        (Some(d), _) if !shares => Some(d),
+        _ => None,
+    };
+    let headroom = cls["headroomBytes"].as_u64().unwrap_or_else(|| {
+        kindling_core::proto::default_headroom_bytes(total.unwrap_or(0), shares)
+    });
+    NodeMemory {
+        total,
+        host,
+        host_free,
+        free,
+        shares_host: shares,
+        headroom,
+    }
+}
+
 impl Node {
     fn new(spec: &Value, node: &Value, kube_nodes: &[Value]) -> Self {
         let status = &node["status"];
         let inv = &status["inventory"];
         let cls = class(spec, node);
         let backend = inv["backend"].as_str().unwrap_or_default().to_lowercase();
-        let is_host = backend == "host";
-        let shares = crate::shares_host_memory(inv);
-        let host = inv["hostMemoryBytes"].as_u64().filter(|h| *h > 0);
-        let total = inv["deviceMemoryBytes"]
-            .as_u64()
-            .filter(|b| *b > 0 || !is_host)
-            .or(if is_host { host } else { None });
-        let live = &status["live"];
-        let host_free = live["hostAvailableBytes"].as_u64();
-        let free = match (live["deviceFreeBytes"].as_u64(), host_free) {
-            (Some(d), Some(h)) if shares => Some(d.min(h)),
-            (None, Some(h)) if is_host => Some(h),
-            (Some(d), _) if !shares => Some(d),
-            _ => None,
-        };
+        let mem = node_memory(spec, node);
         let resource = if cls["gpu"]["access"].as_str().unwrap_or("Resource") == "Resource" {
             cls["gpu"]["resourceName"]
                 .as_str()
@@ -124,14 +155,12 @@ impl Node {
                     .as_str()
                     .unwrap_or_default()
                     .is_empty(),
-            total,
-            host,
-            host_free,
-            shares_host: shares,
-            headroom: cls["headroomBytes"].as_u64().unwrap_or_else(|| {
-                kindling_core::proto::default_headroom_bytes(total.unwrap_or(0), shares)
-            }),
-            free,
+            total: mem.total,
+            host: mem.host,
+            host_free: mem.host_free,
+            shares_host: mem.shares_host,
+            headroom: mem.headroom,
+            free: mem.free,
             device: inv["device"].as_str().unwrap_or_default().to_lowercase(),
             backend,
             arch: inv["deviceArch"].as_str().unwrap_or_default().to_string(),
