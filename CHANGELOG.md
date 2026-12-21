@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.36](https://github.com/kindlingai/kindling-operator/compare/v0.3.35...v0.3.36) (2026-12-21)
+
+
+### Bug Fixes
+
+* **operator:** rebalance HA-eligible replicas via zero-downtime successors ([#114](https://github.com/kindlingai/kindling-operator/issues/114)) ([6fdda95](https://github.com/kindlingai/kindling-operator/commit/6fdda958fe9700877116799a9e83992b36026403))
+* **operator:** surface active kernel compilation steps and item progress ([#113](https://github.com/kindlingai/kindling-operator/issues/113)) ([3e47009](https://github.com/kindlingai/kindling-operator/commit/3e47009c95ae0fa123ef0249b717a5253e9351b1))
+
 ## [0.3.35](https://github.com/kindlingai/kindling-operator/compare/v0.3.34...v0.3.35) (2026-12-21)
 
 
