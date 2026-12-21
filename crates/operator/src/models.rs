@@ -6,7 +6,7 @@
 //! it is unit-tested without a cluster. Placement owns `ranks[].{rank,node}` of `Auto` models;
 //! everything else in a replica status is written here.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -852,7 +852,46 @@ fn pod_detail(p: &Value, state: &str, step: Option<&str>, tail: Option<&str>) ->
     step.map(|s| truncate_text(s, 120))
 }
 
-/// Probes the head pods that need it: `/health` while starting, the model card once running.
+/// `(replica, start_seq, attempt)` keys of live head pods that are already Ready.
+fn ready_head_keys(pods: &[Value]) -> HashSet<(&str, &str, &str)> {
+    pods.iter()
+        .filter(|p| label(p, mp::LABEL_RANK) == Some("0") && !deleting(p) && pod_ready(p))
+        .filter_map(|p| {
+            Some((
+                label(p, mp::LABEL_REPLICA)?,
+                ann(p, mp::ANN_START_SEQ)?,
+                ann(p, mp::ANN_ATTEMPT)?,
+            ))
+        })
+        .collect()
+}
+
+/// Whether `observe` should probe `p`.
+///
+/// Heads are probed on `/health` until Ready and once on `/v1/models` to record their model card.
+/// Followers have no readiness probe (so `pod_ready` is immediately true once `Running`), and they
+/// serve `/health` during weight fetch and preflight before `start_mentat` resolves ranks; probe
+/// them until their head pod is Ready so per-rank download progress surfaces on follower nodes.
+fn should_probe_pod(model: &Value, p: &Value, ready_heads: &HashSet<(&str, &str, &str)>) -> bool {
+    if phase(p) != "Running" || deleting(p) {
+        return false;
+    }
+    match label(p, mp::LABEL_RANK) {
+        Some("0") => !(pod_ready(p) && card_recorded(model, p)),
+        Some(_) => {
+            let key = (
+                label(p, mp::LABEL_REPLICA),
+                ann(p, mp::ANN_START_SEQ),
+                ann(p, mp::ANN_ATTEMPT),
+            );
+            !matches!(key, (Some(rep), Some(seq), Some(att)) if ready_heads.contains(&(rep, seq, att)))
+        }
+        None => false,
+    }
+}
+
+/// Probes rank pods that need it: `/health` while starting (including followers), `/v1/models` on
+/// ready heads whose model card is not yet recorded.
 async fn observe(ctx: &Context, model: &Value, pods: &[Value]) -> HashMap<String, Obs> {
     let key = match model
         .pointer("/spec/apiKeySecretRef")
@@ -868,17 +907,14 @@ async fn observe(ctx: &Context, model: &Value, pods: &[Value]) -> HashMap<String
         None => None,
     };
     let max_card_bytes = max_model_card_bytes(spec_u32(model, "replicas", 1));
+    let ready_heads = ready_head_keys(pods);
     // The model card is read once per pod/container incarnation: skip heads already recorded.
     let probes = pods
         .iter()
-        .filter(|p| {
-            label(p, mp::LABEL_RANK) == Some("0")
-                && phase(p) == "Running"
-                && !deleting(p)
-                && !(pod_ready(p) && card_recorded(model, p))
-        })
+        .filter(|p| should_probe_pod(model, p, &ready_heads))
         .map(|p| {
             let key = key.clone();
+            let is_head = label(p, mp::LABEL_RANK) == Some("0");
             async move {
                 let ip = pod_ip(p)?;
                 let base = format!("http://{ip}:{}", ann(p, mp::ANN_PORT)?);
@@ -892,7 +928,7 @@ async fn observe(ctx: &Context, model: &Value, pods: &[Value]) -> HashMap<String
                         _ => req,
                     }
                 };
-                let obs = if pod_ready(p) {
+                let obs = if is_head && pod_ready(p) {
                     let card = match get("/v1/models").send().await {
                         Ok(r) => read_bounded_json(r, MAX_MODELS_RESPONSE_BYTES).await,
                         Err(_) => None,
@@ -918,7 +954,7 @@ async fn observe(ctx: &Context, model: &Value, pods: &[Value]) -> HashMap<String
                         }
                         _ => Health::Down,
                     };
-                    let tail = if matches!(health, Health::Down) {
+                    let tail = if is_head && matches!(health, Health::Down) {
                         ctx.pod_log_tail(name(p), "tessera").await
                     } else {
                         None
@@ -1582,7 +1618,8 @@ fn replica(
         )
     };
 
-    // Fold the head's observation into the rank statuses.
+    // Fold each rank's observation into its status, falling back to the head when a follower
+    // has not reported its own `/health` progress (e.g. after closing HTTP to follow rank 0).
     for (k, rv) in rank_vals.iter_mut().enumerate() {
         let pod = keep
             .iter()
@@ -1591,30 +1628,33 @@ fn replica(
             Some(p) => put(rv, "pod", json!(name(p))),
             None => del(rv, &["pod"]),
         }
-        let state = if k == 0 || v.reason == Some(WAITING) {
-            v.state
+        let (state, rank_progress, rank_step) = if k == 0 || v.reason == Some(WAITING) {
+            (
+                v.state,
+                if k == 0 {
+                    v.progress.as_ref().map(|Progress(a, b)| Progress(*a, *b))
+                } else {
+                    None
+                },
+                if k == 0 { v.step.clone() } else { None },
+            )
         } else {
-            follower_state(v.state, pod.copied())
+            follower_verdict(v.state, pod.copied(), obs)
         };
         put(rv, "state", json!(state));
-        match (&v.progress, k) {
-            (Some(Progress(done, total)), 0) => {
+        match rank_progress {
+            Some(Progress(done, total)) => {
                 put(rv, "progress", json!({"done": done, "total": total}))
             }
-            _ => del(rv, &["progress"]),
+            None => del(rv, &["progress"]),
         }
-        match (v.step.as_deref(), k, state) {
-            (Some(step), 0, "loading" | "fetching") => put(rv, "step", json!(step)),
+        match (rank_step.as_deref(), state) {
+            (Some(step), "loading" | "fetching") => put(rv, "step", json!(step)),
             _ => del(rv, &["step"]),
         }
         let rank_detail = if let Some(p) = pod {
             let tail = obs.get(name(p)).and_then(|o| o.tail.as_deref());
-            pod_detail(
-                p,
-                state,
-                if k == 0 { v.step.as_deref() } else { None },
-                tail,
-            )
+            pod_detail(p, state, rank_step.as_deref(), tail)
         } else if v.reason == Some(WAITING) {
             v.waiting
                 .iter()
@@ -1682,8 +1722,14 @@ fn replica(
             }
         }
     }
+    let replica_state =
+        if v.state == "loading" && rank_vals.iter().any(|rv| rv["state"] == "fetching") {
+            "fetching"
+        } else {
+            v.state
+        };
     put(&mut r, "ranks", Value::Array(rank_vals));
-    put(&mut r, "state", json!(v.state));
+    put(&mut r, "state", json!(replica_state));
     for (k, x) in [
         ("reason", v.reason.map(String::from)),
         ("message", v.message),
@@ -1715,6 +1761,35 @@ fn follower_state(head: &str, pod: Option<&Value>) -> &'static str {
         (_, Some(p)) if phase(p) == "Running" => "loading",
         _ => "fetching",
     }
+}
+
+/// State, progress, and step of a follower rank from its own `/health`, falling back to the head.
+fn follower_verdict(
+    head: &str,
+    pod: Option<&Value>,
+    obs: &HashMap<String, Obs>,
+) -> (&'static str, Option<Progress>, Option<String>) {
+    match head {
+        "running" => return ("running", None, None),
+        "failed" => return ("failed", None, None),
+        _ => {}
+    }
+    if let Some(p) = pod
+        && phase(p) == "Running"
+        && let Some(Health::Loading(pr, step)) = obs.get(name(p)).map(|o| &o.health)
+    {
+        let state = if is_fetch_step(step.as_deref()) {
+            "fetching"
+        } else {
+            "loading"
+        };
+        return (
+            state,
+            pr.as_ref().map(|Progress(a, b)| Progress(*a, *b)),
+            step.clone(),
+        );
+    }
+    (follower_state(head, pod), None, None)
 }
 
 /// State of a head pod from its phase, readiness and `/health`.
@@ -3340,6 +3415,119 @@ mod tests {
         assert_eq!(out.replicas[0]["attempts"], 0);
         assert_eq!(out.replicas[0]["state"], "running");
         assert_eq!(out.replicas[0]["endpoint"], "10.1.1.1:29600");
+    }
+
+    #[test]
+    fn multi_box_follower_health_reports_per_rank_fetch_and_progress() {
+        let (c, ns, mut m) = (cluster(), nodes(), multi_model());
+        m["status"] =
+            json!({"replicas": [{"index": 0, "startSeq": 1, "peerPort": 29500, "attempts": 0}]});
+        let r = run(&m, &c, &ns, NOW);
+        let head = live(&r, 0, 0, 2, 0, 29500, "Running", false, 100);
+        // Followers have no readinessProbe so Kubernetes marks them Ready as soon as they start.
+        let follower = live(&r, 0, 1, 2, 0, 29500, "Running", true, 100);
+        let pods = [head.clone(), follower.clone()];
+
+        // While the head is not Ready, both head and follower pods are eligible for /health probing.
+        let ready_heads = ready_head_keys(&pods);
+        assert!(should_probe_pod(&m, &head, &ready_heads));
+        assert!(should_probe_pod(&m, &follower, &ready_heads));
+
+        // Rank 0 already has weights cached and waits in join ranks, while rank 1 downloads weights.
+        let step = "model-loader kindlingai--demo: the recipe's weights";
+        let obs = HashMap::from([
+            (
+                "demo-0-0".into(),
+                Obs {
+                    health: Health::Loading(None, Some("join ranks".into())),
+                    card: None,
+                    tail: None,
+                },
+            ),
+            (
+                "demo-0-1".into(),
+                Obs {
+                    health: Health::Loading(Some(Progress(40, 100)), Some(step.into())),
+                    card: None,
+                    tail: None,
+                },
+            ),
+        ]);
+        let rep = &adv(&r, &pods, &obs).replicas[0];
+        assert_eq!(rep["state"], "fetching");
+        assert_eq!(rep["ranks"][0]["state"], "loading");
+        assert_eq!(rep["ranks"][0]["step"], "join ranks");
+        assert!(rep["ranks"][0].get("progress").is_none());
+        assert_eq!(rep["ranks"][1]["state"], "fetching");
+        assert_eq!(
+            rep["ranks"][1]["progress"],
+            json!({"done": 40, "total": 100})
+        );
+        assert_eq!(rep["ranks"][1]["step"], step);
+        assert_eq!(rep["ranks"][1]["detail"], step);
+
+        // Follower moves to kernel compilation / loading: both ranks and replica report loading.
+        let obs_loading = HashMap::from([
+            (
+                "demo-0-0".into(),
+                Obs {
+                    health: Health::Loading(None, Some("join ranks".into())),
+                    card: None,
+                    tail: None,
+                },
+            ),
+            (
+                "demo-0-1".into(),
+                Obs {
+                    health: Health::Loading(Some(Progress(2, 4)), Some("compile".into())),
+                    card: None,
+                    tail: None,
+                },
+            ),
+        ]);
+        let rep = &adv(&r, &pods, &obs_loading).replicas[0];
+        assert_eq!(rep["state"], "loading");
+        assert_eq!(rep["ranks"][1]["state"], "loading");
+        assert_eq!(rep["ranks"][1]["progress"], json!({"done": 2, "total": 4}));
+        assert_eq!(rep["ranks"][1]["step"], "compile");
+
+        // Once the follower closes its HTTP server after start_mentat (Health::Down), it falls back
+        // to the head's loading state with stale progress/step cleared.
+        let obs_down = HashMap::from([
+            (
+                "demo-0-0".into(),
+                Obs {
+                    health: Health::Loading(Some(Progress(3, 10)), Some("load demo".into())),
+                    card: None,
+                    tail: None,
+                },
+            ),
+            (
+                "demo-0-1".into(),
+                Obs {
+                    health: Health::Down,
+                    card: None,
+                    tail: None,
+                },
+            ),
+        ]);
+        let rep = &adv(&r, &pods, &obs_down).replicas[0];
+        assert_eq!(rep["state"], "loading");
+        assert_eq!(rep["ranks"][1]["state"], "loading");
+        assert!(rep["ranks"][1].get("progress").is_none());
+        assert!(rep["ranks"][1].get("step").is_none());
+
+        // Once the head becomes Ready, follower probing stops and both ranks report running.
+        let ready_head = live(&r, 0, 0, 2, 0, 29500, "Running", true, 100);
+        let ready_pods = [ready_head.clone(), follower.clone()];
+        let ready_heads = ready_head_keys(&ready_pods);
+        assert!(!should_probe_pod(&m, &follower, &ready_heads));
+        let rep = &adv(&r, &ready_pods, &obs).replicas[0];
+        assert_eq!(rep["state"], "running");
+        assert_eq!(rep["ranks"][0]["state"], "running");
+        assert_eq!(rep["ranks"][1]["state"], "running");
+        assert!(rep["ranks"][1].get("progress").is_none());
+        assert!(rep["ranks"][1].get("step").is_none());
     }
 
     #[test]
