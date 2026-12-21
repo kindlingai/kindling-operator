@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.35](https://github.com/kindlingai/kindling-operator/compare/v0.3.34...v0.3.35) (2026-12-21)
+
+
+### Bug Fixes
+
+* **operator:** probe follower rank /health for per-rank fetch progress ([#111](https://github.com/kindlingai/kindling-operator/issues/111)) ([7c4d18a](https://github.com/kindlingai/kindling-operator/commit/7c4d18a89dc28c39dfb9f423fd8c162e4c673a4e))
+
 ## [0.3.34](https://github.com/kindlingai/kindling-operator/compare/v0.3.33...v0.3.34) (2026-12-21)
 
 
