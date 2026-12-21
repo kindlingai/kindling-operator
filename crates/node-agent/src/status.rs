@@ -207,6 +207,8 @@ mod tests {
                 shares_host_memory: shares,
                 device_memory_bytes: device_mem,
                 host_memory_bytes: 1,
+                class: None,
+                ram_step: None,
             },
             device_free_bytes: None,
             host_available_bytes: 0,
