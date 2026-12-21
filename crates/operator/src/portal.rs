@@ -109,6 +109,10 @@ pub struct Portal {
     apply_errors: HashMap<String, String>,
     /// Which repo each loader model name came from (`kindling-download-index`); `None` until read.
     index: Option<downloads::Index>,
+    /// Last clean measured `(total, headroom, allocatable_bytes)` per node, used so transient
+    /// downloading/loading pods or unmeasured multi-rank pods never poison the node's reported
+    /// allocatable memory ceiling.
+    node_allocatable: HashMap<String, (u64, u64, u64)>,
 }
 
 impl Portal {
@@ -449,6 +453,8 @@ impl Portal {
             cluster,
             nodes,
             models,
+            pods,
+            &mut self.node_allocatable,
             &self.desired,
             &self.apply_errors,
             &kube_version,
@@ -734,6 +740,8 @@ fn sync_body(
     cluster: &Value,
     nodes: &[Value],
     models: &[Value],
+    pods: &[Value],
+    node_allocatable: &mut HashMap<String, (u64, u64, u64)>,
     desired: &Value,
     apply_errors: &HashMap<String, String>,
     kube_version: &str,
@@ -762,7 +770,7 @@ fn sync_body(
             "ha": maintenance::resolve_ha(&cluster["spec"], desired).portal_report(),
         },
         "lend": {"enabled": cluster["spec"]["lend"]["enabled"] == true, "sessions": sessions},
-        "nodes": nodes_report(&cluster["spec"], nodes, now),
+        "nodes": nodes_report(&cluster["spec"], nodes, models, pods, node_allocatable, now),
         "replicas": replicas_report(cluster, models, desired, apply_errors),
         "buckets": buckets,
     })
@@ -772,21 +780,104 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
 
-fn nodes_report(spec: &Value, nodes: &[Value], now: DateTime<Utc>) -> Vec<Value> {
+#[derive(Default)]
+struct NodeOccupancy {
+    has_models: bool,
+    unmeasured: bool,
+    resident_bytes: u64,
+}
+
+/// Summarizes Kindling model occupancy per node from all cluster models (Portal + manual) and live
+/// model pods so `nodes_report` can compute each node's real empty-node `allocatable_bytes` without
+/// ever adding back reserved `budget_bytes` of downloading/loading pods.
+fn node_occupancy(models: &[Value], pods: &[Value]) -> HashMap<String, NodeOccupancy> {
+    let mut map: HashMap<String, NodeOccupancy> = HashMap::new();
+    let mut measured_pods: HashSet<(String, String)> = HashSet::new();
+
+    let mut absorb_ranks = |ranks: &[Value], rep_state: Option<&str>| {
+        let single_rank = ranks.len() == 1;
+        for r in ranks {
+            let Some(node_name) = r["node"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let entry = map.entry(node_name.to_owned()).or_default();
+            entry.has_models = true;
+            let state = r["state"].as_str().or(rep_state);
+            let resident = r["residentBytes"].as_u64().unwrap_or(0);
+            if single_rank && state == Some("running") && resident > 0 {
+                entry.resident_bytes = entry.resident_bytes.saturating_add(resident);
+                if let Some(pod) = r["pod"].as_str().filter(|s| !s.is_empty()) {
+                    measured_pods.insert((node_name.to_owned(), pod.to_owned()));
+                }
+            } else {
+                entry.unmeasured = true;
+            }
+        }
+    };
+
+    for m in models {
+        for rep in array(&m["status"]["replicas"]) {
+            let rep_state = rep["state"].as_str();
+            if !matches!(rep_state, Some("stopped" | "failed")) {
+                absorb_ranks(array(&rep["ranks"]), rep_state);
+            }
+            if rep["next"].is_object() {
+                let next_state = rep["next"]["state"].as_str();
+                if !matches!(next_state, Some("stopped" | "failed")) {
+                    absorb_ranks(array(&rep["next"]["ranks"]), next_state);
+                }
+            }
+        }
+    }
+
+    for pod in pods {
+        if !pod["metadata"]["labels"]["kindlingai.dev/model"].is_string() {
+            continue;
+        }
+        if matches!(pod["status"]["phase"].as_str(), Some("Succeeded" | "Failed")) {
+            continue;
+        }
+        let Some(node_name) = pod["spec"]["nodeName"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let pod_name = name(pod);
+        if !measured_pods.contains(&(node_name.to_owned(), pod_name.to_owned())) {
+            let entry = map.entry(node_name.to_owned()).or_default();
+            entry.has_models = true;
+            entry.unmeasured = true;
+        }
+    }
+
+    map
+}
+
+fn nodes_report(
+    spec: &Value,
+    nodes: &[Value],
+    models: &[Value],
+    pods: &[Value],
+    node_allocatable: &mut HashMap<String, (u64, u64, u64)>,
+    now: DateTime<Utc>,
+) -> Vec<Value> {
     // Placement runs the cluster image, not the probe binary bundled in the node agent.
     let engine = spec["engine"]["image"]
         .as_str()
         .and_then(crate::model_pod::engine_version)
         .map(|v| v.to_string());
+    let occupancy = node_occupancy(models, pods);
+    let present: HashSet<&str> = nodes.iter().map(name).collect();
+    node_allocatable.retain(|k, _| present.contains(k.as_str()));
+
     nodes
         .iter()
         .filter(|n| n["status"]["inventory"].is_object())
         .map(|n| {
+            let node_name = name(n);
             let inv = &n["status"]["inventory"];
             let host = inv["hostname"]
                 .as_str()
                 .filter(|h| !h.is_empty())
-                .unwrap_or(name(n));
+                .unwrap_or(node_name);
             let backend = text(inv, "backend");
             let is_host = backend.eq_ignore_ascii_case("host");
             let host_mem = inv["hostMemoryBytes"].as_u64().unwrap_or_default();
@@ -796,6 +887,7 @@ fn nodes_report(spec: &Value, nodes: &[Value], now: DateTime<Utc>) -> Vec<Value>
             } else {
                 raw_dev_mem
             };
+            let mem = crate::placement::node_memory(spec, n);
             let mut machine = json!({
                 "hostname": host,
                 "os": text(inv, "os"),
@@ -804,7 +896,7 @@ fn nodes_report(spec: &Value, nodes: &[Value], now: DateTime<Utc>) -> Vec<Value>
                 "backend": backend,
                 "device_arch": text(inv, "deviceArch"),
                 "driver": text(inv, "driver"),
-                "shares_host_memory": crate::shares_host_memory(inv),
+                "shares_host_memory": mem.shares_host,
                 "device_memory_bytes": dev_mem,
                 "host_memory_bytes": host_mem,
             });
@@ -817,14 +909,48 @@ fn nodes_report(spec: &Value, nodes: &[Value], now: DateTime<Utc>) -> Vec<Value>
             {
                 machine["ram_step"] = json!(step);
             }
+            let mut live = live_report(&n["status"], now);
+            if live.is_null() {
+                node_allocatable.remove(node_name);
+            } else if let (Some(total), Some(live_free)) = (mem.total, mem.free) {
+                let occ = occupancy.get(node_name);
+                let allocatable = match occ {
+                    None => {
+                        let a = live_free.min(total).saturating_sub(mem.headroom);
+                        node_allocatable.insert(node_name.to_owned(), (total, mem.headroom, a));
+                        Some(a)
+                    }
+                    Some(o) if !o.has_models => {
+                        let a = live_free.min(total).saturating_sub(mem.headroom);
+                        node_allocatable.insert(node_name.to_owned(), (total, mem.headroom, a));
+                        Some(a)
+                    }
+                    Some(o) if !o.unmeasured => {
+                        let a = live_free
+                            .saturating_add(o.resident_bytes)
+                            .min(total)
+                            .saturating_sub(mem.headroom);
+                        node_allocatable.insert(node_name.to_owned(), (total, mem.headroom, a));
+                        Some(a)
+                    }
+                    Some(_) => node_allocatable
+                        .get(node_name)
+                        .filter(|&&(ct, ch, _)| ct == total && ch == mem.headroom)
+                        .map(|&(_, _, a)| a),
+                };
+                if let Some(a) = allocatable {
+                    live["allocatable_bytes"] = json!(a);
+                }
+            }
             json!({
-                "name": name(n),
+                "name": node_name,
                 "class": n["status"]["nodeClass"],
                 "ready": ready(n),
                 "schedulable": n["spec"]["schedulable"] != false,
                 "tesserax_version": engine.as_deref().unwrap_or_else(|| text(inv, "tesseraxVersion")),
+                "headroom_bytes": mem.headroom,
                 "machine": machine,
-                "live": live_report(&n["status"], now),
+                "live": live,
                 "net": net_report(&n["status"]["net"]),
                 "encoder": crate::encoder::report(n),
                 "donation_policy": crate::encoder::donation_policy(spec, n),
@@ -2060,12 +2186,17 @@ mod tests {
                 "encoder": {"state": "encoding", "activeSecondsTotal": 7}}})
     }
 
+    fn nodes_report_simple(spec: &Value, nodes: &[Value], now: DateTime<Utc>) -> Vec<Value> {
+        let mut cache = HashMap::new();
+        nodes_report(spec, nodes, &[], &[], &mut cache, now)
+    }
+
     #[test]
     fn nodes_report_the_model_engine_even_when_the_agent_has_a_different_version() {
         let spec = json!({"engine": {"image": "ghcr.io/kindlingai/tessera:0.8.0"}});
-        let report = nodes_report(&spec, &[node()], Utc::now());
+        let report = nodes_report_simple(&spec, &[node()], Utc::now());
         assert_eq!(report[0]["tesserax_version"], "0.8.0");
-        let report = nodes_report(&Value::Null, &[node()], Utc::now());
+        let report = nodes_report_simple(&Value::Null, &[node()], Utc::now());
         assert_eq!(report[0]["tesserax_version"], "0.9.0");
     }
 
@@ -2078,7 +2209,7 @@ mod tests {
         let mut cuda = node();
         cuda["status"]["inventory"]["backend"] = json!("cuda");
         let spec = json!({"_donationPolicy": {"spark-1": "legacy", "cpu-1": "portal"}});
-        let r = nodes_report(&spec, &[cuda, cpu], now);
+        let r = nodes_report_simple(&spec, &[cuda, cpu], now);
         assert_eq!(r[0]["donation_policy"], "legacy");
         assert_eq!(r[1]["donation_policy"], "unsupported");
     }
@@ -2091,7 +2222,7 @@ mod tests {
         let mut bare = node();
         bare["metadata"]["name"] = json!("fresh");
         bare["status"]["inventory"] = Value::Null;
-        let report = nodes_report(&Value::Null, &[node(), bare], now);
+        let report = nodes_report_simple(&Value::Null, &[node(), bare], now);
         assert_eq!(report.len(), 1);
         let n = &report[0];
         assert_eq!(n["name"], "spark-1");
@@ -2115,19 +2246,19 @@ mod tests {
         with["status"]["components"]["modelLoader"]["cache"] = json!({"usedBytes": 5, "budgetBytes": 10,
             "evictableBytes": 2, "minFreeBytes": 1});
         assert_eq!(
-            nodes_report(&Value::Null, &[with.clone()], now)[0]["live"]["cache"],
+            nodes_report_simple(&Value::Null, &[with.clone()], now)[0]["live"]["cache"],
             json!({"used_bytes": 5, "budget_bytes": 10, "evictable_bytes": 2, "min_free_bytes": 1})
         );
         with["status"]["components"]["modelLoader"]["cache"]["usedBytes"] = Value::Null;
         assert!(
-            nodes_report(&Value::Null, &[with], now)[0]["live"]
+            nodes_report_simple(&Value::Null, &[with], now)[0]["live"]
                 .get("cache")
                 .is_none()
         );
 
         // Live figures older than a minute are withheld rather than reported as current.
         let later = now + chrono::Duration::seconds(120);
-        assert!(nodes_report(&Value::Null, &[node()], later)[0]["live"].is_null());
+        assert!(nodes_report_simple(&Value::Null, &[node()], later)[0]["live"].is_null());
 
         // Host CPU nodes normalize shares_host_memory and fall back zero deviceMemoryBytes to host RAM.
         let mut cpu = node();
@@ -2138,7 +2269,7 @@ mod tests {
         cpu["status"]["inventory"]["sharesHostMemory"] = json!(false);
         cpu["status"]["inventory"]["deviceMemoryBytes"] = json!(0);
         cpu["status"]["inventory"]["hostMemoryBytes"] = json!(32);
-        let cpu_rep = &nodes_report(&Value::Null, &[cpu], now)[0]["machine"];
+        let cpu_rep = &nodes_report_simple(&Value::Null, &[cpu], now)[0]["machine"];
         assert_eq!(cpu_rep["shares_host_memory"], true);
         assert_eq!(cpu_rep["device_memory_bytes"], 32);
         assert_eq!(cpu_rep["host_memory_bytes"], 32);
@@ -2150,10 +2281,81 @@ mod tests {
         mac["status"]["inventory"]["sharesHostMemory"] = json!(false);
         mac["status"]["inventory"]["class"] = json!("metal-apple9-128g");
         mac["status"]["inventory"]["ramStep"] = json!(128);
-        let mac_rep = &nodes_report(&Value::Null, &[mac], now)[0]["machine"];
+        let mac_rep = &nodes_report_simple(&Value::Null, &[mac], now)[0]["machine"];
         assert_eq!(mac_rep["shares_host_memory"], true);
         assert_eq!(mac_rep["class"], "metal-apple9-128g");
         assert_eq!(mac_rep["ram_step"], 128);
+    }
+
+    #[test]
+    fn nodes_report_headroom_and_allocatable_bytes_without_downloading_pod_poisoning() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:50Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let make_spark = |node_name: &str, free_gib: u64| {
+            let mut n = node();
+            n["metadata"]["name"] = json!(node_name);
+            n["status"]["inventory"]["deviceMemoryBytes"] = json!(124 * GIB);
+            n["status"]["inventory"]["hostMemoryBytes"] = json!(124 * GIB);
+            n["status"]["live"]["deviceFreeBytes"] = json!(free_gib * GIB);
+            n["status"]["live"]["hostAvailableBytes"] = json!(free_gib * GIB);
+            n
+        };
+
+        // 1. Idle Spark: exact live_free - default headroom (2 GiB).
+        let mut cache = HashMap::new();
+        let spark0 = make_spark("spark-0", 111);
+        let spark3 = make_spark("spark-3", 111);
+        let r = nodes_report(&Value::Null, &[spark0.clone(), spark3.clone()], &[], &[], &mut cache, now);
+        assert_eq!(r[0]["headroom_bytes"], 2 * GIB);
+        assert_eq!(r[0]["live"]["allocatable_bytes"], 109 * GIB);
+        assert_eq!(r[1]["live"]["allocatable_bytes"], 109 * GIB);
+
+        // 2. Downloading/fetching pod on spark-3 (40 GiB budget, 0 resident): NEVER inflates
+        // allocatable_bytes to 122 GiB; keeps cached clean 109 GiB baseline.
+        let fetching_model = json!({
+            "metadata": {"name": "qwen4-live"},
+            "spec": {"memoryBytes": 40 * GIB},
+            "status": {"replicas": [{
+                "index": 0, "state": "fetching",
+                "ranks": [{"rank": 0, "node": "spark-3", "pod": "qwen4-live-0-0", "state": "fetching"}]
+            }]}
+        });
+        let r2 = nodes_report(&Value::Null, &[spark0.clone(), spark3.clone()], std::slice::from_ref(&fetching_model), &[], &mut cache, now);
+        assert_eq!(r2[1]["live"]["allocatable_bytes"], 109 * GIB);
+
+        // 3. Fresh operator restart (empty cache) while spark-3 is fetching: omits allocatable_bytes
+        // on spark-3 rather than poisoning the class; idle spark-0 still reports 109 GiB.
+        let mut fresh_cache = HashMap::new();
+        let r3 = nodes_report(&Value::Null, &[spark0.clone(), spark3.clone()], &[fetching_model], &[], &mut fresh_cache, now);
+        assert_eq!(r3[0]["live"]["allocatable_bytes"], 109 * GIB);
+        assert!(r3[1]["live"].get("allocatable_bytes").is_none());
+
+        // 4. Steady-state running single-rank pod with measured residentBytes (38 GiB, budget 40 GiB)
+        // on spark-3 (73 GiB free): reconstructs 73 + 38 - 2 = 109 GiB (not 73 + 40 - 2 = 111 GiB).
+        let spark3_busy = make_spark("spark-3", 73);
+        let running_model = json!({
+            "metadata": {"name": "qwen4-live"},
+            "spec": {"memoryBytes": 40 * GIB},
+            "status": {"replicas": [{
+                "index": 0, "state": "running",
+                "ranks": [{"rank": 0, "node": "spark-3", "pod": "qwen4-live-0-0", "state": "running", "residentBytes": 38 * GIB}]
+            }]}
+        });
+        let running_pod = json!({
+            "metadata": {"name": "qwen4-live-0-0", "labels": {"kindlingai.dev/model": "qwen4-live"}},
+            "spec": {"nodeName": "spark-3"},
+            "status": {"phase": "Running"}
+        });
+        let r4 = nodes_report(&Value::Null, &[spark3_busy], &[running_model], &[running_pod], &mut fresh_cache, now);
+        assert_eq!(r4[0]["live"]["allocatable_bytes"], 109 * GIB);
+
+        // 5. Custom nodeClasses[*].headroomBytes (8 GiB) flows directly into headroom_bytes and allocatable_bytes.
+        let custom_spec = json!({"nodeClasses": [{"name": "dgx", "headroomBytes": 8 * GIB}]});
+        let r5 = nodes_report(&custom_spec, &[spark0], &[], &[], &mut fresh_cache, now);
+        assert_eq!(r5[0]["headroom_bytes"], 8 * GIB);
+        assert_eq!(r5[0]["live"]["allocatable_bytes"], 103 * GIB);
     }
 
     #[test]
@@ -2529,6 +2731,8 @@ mod tests {
             &c,
             &[],
             &[],
+            &[],
+            &mut HashMap::new(),
             &desired,
             &HashMap::new(),
             "v1.34.1",
@@ -2566,6 +2770,8 @@ mod tests {
             &with_spec,
             &[],
             &[],
+            &[],
+            &mut HashMap::new(),
             &desired,
             &HashMap::new(),
             "v1.34.1",
@@ -2689,6 +2895,8 @@ mod tests {
             &c,
             &[],
             &[],
+            &[],
+            &mut HashMap::new(),
             &desired_portal_on,
             &HashMap::new(),
             "v1.34.1",
@@ -2913,6 +3121,8 @@ mod tests {
             &c,
             &[],
             &[m_float, m_pinned],
+            &[],
+            &mut HashMap::new(),
             &desired,
             &HashMap::new(),
             "v1.34.1",
