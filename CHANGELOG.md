@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.34](https://github.com/kindlingai/kindling-operator/compare/v0.3.33...v0.3.34) (2026-12-21)
+
+
+### Bug Fixes
+
+* **operator:** report per-node headroom_bytes and allocatable_bytes to Portal ([#109](https://github.com/kindlingai/kindling-operator/issues/109)) ([61fb71d](https://github.com/kindlingai/kindling-operator/commit/61fb71d857e137d0525141b144914aebae17345d))
+
 ## [0.3.33](https://github.com/kindlingai/kindling-operator/compare/v0.3.32...v0.3.33) (2026-12-21)
 
 
