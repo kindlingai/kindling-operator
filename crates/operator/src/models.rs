@@ -617,16 +617,21 @@ fn apply_card_obs(rep: &mut Value, card_obs: &CardObs, key: &str, max_card_bytes
     }
 }
 
+/// Status of the engine container. An injected sidecar can be listed before it.
+fn engine_status(p: &Value) -> Option<&Value> {
+    let statuses = array(&p["status"]["containerStatuses"]);
+    statuses
+        .iter()
+        .find(|c| c["name"].as_str() == Some("tessera"))
+        .or_else(|| statuses.first())
+}
+
 /// Stable identity token for a running head pod + engine container incarnation.
 /// Changes on pod recreation (`metadata.uid` or name) and in-place container restarts
 /// (`containerID` or `restartCount`).
 fn pod_card_key(p: &Value) -> String {
     let uid = s(p, "/metadata/uid").unwrap_or_default();
-    let statuses = array(&p["status"]["containerStatuses"]);
-    let cs = statuses
-        .iter()
-        .find(|c| c["name"].as_str() == Some("tessera"))
-        .or_else(|| statuses.first());
+    let cs = engine_status(p);
     let cid = cs.and_then(|c| s(c, "/containerID")).unwrap_or_default();
     let restarts = cs.and_then(|c| c["restartCount"].as_u64()).unwrap_or(0);
     format!("{}:{uid}:{restarts}:{cid}", name(p))
@@ -687,7 +692,7 @@ fn pod_ip(p: &Value) -> Option<&str> {
 }
 
 fn crashed(p: &Value, now: i64) -> bool {
-    let st = p.pointer("/status/containerStatuses/0");
+    let st = engine_status(p);
     let restarts = st.and_then(|c| c["restartCount"].as_i64()).unwrap_or(0);
     let last = st.and_then(|c| parse_ts(c, "/lastState/terminated/finishedAt"));
     restarts >= CRASH_RESTARTS && last.is_some_and(|t| now - t < CRASH_WINDOW_SECS)
@@ -767,6 +772,34 @@ fn truncate_text(s: &str, max: usize) -> String {
     }
 }
 
+/// How the engine container last ended, unless it is running for the first time.
+fn terminated(p: &Value) -> Option<&Value> {
+    let c = engine_status(p)?;
+    ["/state/terminated", "/lastState/terminated"]
+        .into_iter()
+        .find_map(|ptr| c.pointer(ptr).filter(|t| t.is_object()))
+}
+
+/// Last non-empty line the engine logged before it exited with an error.
+/// Older engines take the API key as an argument, so a line that names the flag is left out.
+fn last_line(terminated: &Value) -> Option<&str> {
+    let mut lines = terminated["message"].as_str()?.lines().map(str::trim);
+    lines
+        .rfind(|l| !l.is_empty())
+        .filter(|l| !l.replace("--api-key-file", "").contains("--api-key"))
+}
+
+fn termination_line(p: &Value) -> Option<&str> {
+    terminated(p).and_then(last_line)
+}
+
+fn append_termination_line(base: &str, line: Option<&str>) -> String {
+    match line {
+        Some(line) => truncate_text(&format!("{base}: {line}"), 200),
+        None => base.to_string(),
+    }
+}
+
 /// Concise human-readable status of a non-running rank pod from its Kubernetes container/init statuses.
 fn pod_detail(p: &Value, state: &str, step: Option<&str>, tail: Option<&str>) -> Option<String> {
     if state == "running" {
@@ -811,7 +844,7 @@ fn pod_detail(p: &Value, state: &str, step: Option<&str>, tail: Option<&str>) ->
     }
 
     // 2. Main engine container.
-    if let Some(c) = p.pointer("/status/containerStatuses/0") {
+    if let Some(c) = engine_status(p) {
         let restarts = c["restartCount"].as_i64().unwrap_or(0);
         if let Some(w) = c.pointer("/state/waiting").filter(|v| v.is_object()) {
             let reason = w["reason"].as_str().unwrap_or("Waiting");
@@ -823,7 +856,7 @@ fn pod_detail(p: &Value, state: &str, step: Option<&str>, tail: Option<&str>) ->
                     let last_code = c
                         .pointer("/lastState/terminated/exitCode")
                         .and_then(Value::as_i64);
-                    match (last_reason, last_code) {
+                    let base = match (last_reason, last_code) {
                         (Some(r), Some(code)) if !r.is_empty() && r != "Error" => {
                             format!(
                                 "CrashLoopBackOff (restart {restarts}/{CRASH_RESTARTS}: {r}, exit {code})"
@@ -835,7 +868,8 @@ fn pod_detail(p: &Value, state: &str, step: Option<&str>, tail: Option<&str>) ->
                             )
                         }
                         _ => format!("CrashLoopBackOff (restart {restarts}/{CRASH_RESTARTS})"),
-                    }
+                    };
+                    append_termination_line(&base, termination_line(p))
                 }
                 "ImagePullBackOff" | "ErrImagePull" => {
                     let msg = w["message"].as_str().unwrap_or_default();
@@ -879,7 +913,8 @@ fn pod_detail(p: &Value, state: &str, step: Option<&str>, tail: Option<&str>) ->
         if let Some(t) = c.pointer("/state/terminated").filter(|v| v.is_object()) {
             let code = t["exitCode"].as_i64().unwrap_or(0);
             let reason = t["reason"].as_str().unwrap_or("Terminated");
-            return Some(format!("Container terminated ({reason}, exit {code})"));
+            let base = format!("Container terminated ({reason}, exit {code})");
+            return Some(append_termination_line(&base, termination_line(p)));
         }
     }
 
@@ -1993,11 +2028,22 @@ fn advance_next(
             return None;
         }
         if matches!(phase(np), "Failed" | "Succeeded") {
-            fail_successor(r, out, "the successor pod failed".into());
+            fail_successor(
+                r,
+                out,
+                append_termination_line("the successor pod failed", termination_line(np)),
+            );
             return None;
         }
         if crashed(np, run.now) {
-            fail_successor(r, out, "the successor engine keeps crashing".into());
+            fail_successor(
+                r,
+                out,
+                append_termination_line(
+                    "the successor engine keeps crashing",
+                    termination_line(np),
+                ),
+            );
             return None;
         }
         let sv = head_verdict(np, obs);
@@ -2260,7 +2306,10 @@ fn single(
         mark_failed(r, assigned);
         return Verdict {
             reason: Some("crashed"),
-            message: Some("the engine keeps crashing".into()),
+            message: Some(append_termination_line(
+                "the engine keeps crashing",
+                termination_line(p),
+            )),
             ..verdict("failed")
         };
     }
@@ -2428,8 +2477,14 @@ fn multi(
             .iter()
             .any(|k| parse_ts(k, "/nodeNotReadySince").is_some_and(|t| now - t >= run.failover()));
     if lost && !keep.is_empty() {
+        // The first rank to exit has the cause; the others only report a lost peer.
+        let ended = by_rank.iter().flatten().filter_map(|p| terminated(p));
+        let line = ended
+            .min_by_key(|t| t["finishedAt"].as_str())
+            .and_then(last_line);
         if attempts >= MAX_ATTEMPTS {
-            return failed_all(r, out, "rank_exit", "a rank kept exiting", true);
+            let msg = append_termination_line("a rank kept exiting", line);
+            return failed_all(r, out, "rank_exit", &msg, true);
         }
         attempts += 1;
         put(r, "attempts", json!(attempts));
@@ -2437,7 +2492,10 @@ fn multi(
         del(r, &["healthySince"]);
         kill_all(out);
         return Verdict {
-            message: Some("restarting after a lost rank".into()),
+            message: Some(append_termination_line(
+                "restarting after a lost rank",
+                line,
+            )),
             ..verdict("pending")
         };
     }
@@ -3320,17 +3378,41 @@ mod tests {
         let out = adv(&r, std::slice::from_ref(&pod), &HashMap::new());
         let rep = out.replicas[0].clone();
         assert_eq!(
-            (rep["state"].as_str(), rep["reason"].as_str()),
-            (Some("failed"), Some("crashed"))
+            (
+                rep["state"].as_str(),
+                rep["reason"].as_str(),
+                rep["message"].as_str()
+            ),
+            (
+                Some("failed"),
+                Some("crashed"),
+                Some("the engine keeps crashing")
+            )
         );
         assert_eq!(rep["failedNodes"], json!(["a"]));
         assert_eq!(out.delete, [("demo-0-0".to_string(), false)]);
+
+        // With a multi-line termination message and trailing blank lines, the last non-empty
+        // line is kept on the sticky failure after the pod is deleted.
+        pod["status"]["containerStatuses"][0]["lastState"]["terminated"]["message"] = json!(
+            "starting engine\n  tesserax: recipe needs 113.79 GB but only 113.49 GB is available  \n\n  \n"
+        );
+        let out = adv(&r, std::slice::from_ref(&pod), &HashMap::new());
+        let rep = out.replicas[0].clone();
+        assert_eq!(
+            rep["message"],
+            "the engine keeps crashing: tesserax: recipe needs 113.79 GB but only 113.49 GB is available"
+        );
 
         m["status"] = json!({"replicas": [rep]});
         let r = run(&m, &c, &ns, NOW + 10);
         let out = adv(&r, &[], &HashMap::new());
         assert!(out.create.is_empty());
         assert_eq!(out.replicas[0]["state"], "failed");
+        assert_eq!(
+            out.replicas[0]["message"],
+            "the engine keeps crashing: tesserax: recipe needs 113.79 GB but only 113.49 GB is available"
+        );
 
         m["spec"]["startSeq"] = json!(2);
         let r = run(&m, &c, &ns, NOW + 10);
@@ -3442,19 +3524,62 @@ mod tests {
     #[test]
     fn multi_box_gives_up_after_five_attempts_and_resets_when_healthy() {
         let (c, ns, mut m) = (cluster(), nodes(), multi_model());
+        // Retrying after a lost rank reports the rank that exited first.
+        m["status"] =
+            json!({"replicas": [{"index": 0, "startSeq": 1, "peerPort": 29500, "attempts": 1}]});
+        let r = run(&m, &c, &ns, NOW);
+        let exited = |rank, ago, message: &str| {
+            let mut p = live(&r, 0, rank, 2, 1, 29500, "Failed", false, 100);
+            p["status"]["containerStatuses"] = json!([{"name": "tessera", "state": {"terminated":
+                {"exitCode": 1, "finishedAt": ts(NOW - ago), "message": message}}}]);
+            p
+        };
+        let oom = "init ok\n  tesserax: out of memory  \n\n";
+        for (head_ago, cause, want) in [
+            (10, oom, ": tesserax: peer 1 is gone"),
+            (5, oom, ": tesserax: out of memory"),
+            (5, "", ""),
+        ] {
+            let head = exited(0, head_ago, "tesserax: peer 1 is gone\n");
+            let out = adv(&r, &[head, exited(1, 10, cause)], &HashMap::new());
+            assert_eq!(out.replicas[0]["state"], "pending");
+            assert_eq!(out.replicas[0]["attempts"], 2);
+            assert_eq!(
+                out.replicas[0]["message"],
+                format!("restarting after a lost rank{want}")
+            );
+        }
+
         m["status"] =
             json!({"replicas": [{"index": 0, "startSeq": 1, "peerPort": 29500, "attempts": 5}]});
         let r = run(&m, &c, &ns, NOW);
         let head = live(&r, 0, 0, 2, 5, 29500, "Running", true, 100);
-        let follower = live(&r, 0, 1, 2, 5, 29500, "Failed", false, 100);
+        let mut follower = live(&r, 0, 1, 2, 5, 29500, "Failed", false, 100);
         let out = adv(&r, &[head.clone(), follower.clone()], &HashMap::new());
         let rep = &out.replicas[0];
         assert_eq!(
-            (rep["state"].as_str(), rep["reason"].as_str()),
-            (Some("failed"), Some("rank_exit"))
+            (
+                rep["state"].as_str(),
+                rep["reason"].as_str(),
+                rep["message"].as_str()
+            ),
+            (
+                Some("failed"),
+                Some("rank_exit"),
+                Some("a rank kept exiting")
+            )
         );
         assert_eq!(out.delete.len(), 2);
         assert_eq!(rep["failedNodes"], json!(["a", "b"]));
+
+        follower["status"]["containerStatuses"] = json!([{"name": "tessera",
+            "state": {"terminated": {"exitCode": 1,
+                "message": "line 1\ntesserax: recipe needs 113.79 GB but only 113.49 GB is available\n\n"}}}]);
+        let out = adv(&r, &[head.clone(), follower.clone()], &HashMap::new());
+        assert_eq!(
+            out.replicas[0]["message"],
+            "a rank kept exiting: tesserax: recipe needs 113.79 GB but only 113.49 GB is available"
+        );
 
         // Healthy for 10 minutes: attempts go back to 0 without recreating the pods.
         m["status"] = json!({"replicas": [{"index": 0, "startSeq": 1, "peerPort": 29500, "attempts": 2,
@@ -4082,7 +4207,7 @@ mod tests {
             Some("Waiting for model weights (model-loader)")
         );
 
-        let crash = json!({
+        let mut crash = json!({
             "status": {
                 "phase": "Running",
                 "containerStatuses": [{
@@ -4096,6 +4221,65 @@ mod tests {
             pod_detail(&crash, "fetching", None, None).as_deref(),
             Some("CrashLoopBackOff (restart 2/6: OOMKilled, exit 137)")
         );
+        crash["status"]["containerStatuses"][0]["lastState"]["terminated"]["message"] =
+            json!("   \n\n  ");
+        assert_eq!(
+            pod_detail(&crash, "fetching", None, None).as_deref(),
+            Some("CrashLoopBackOff (restart 2/6: OOMKilled, exit 137)")
+        );
+        crash["status"]["containerStatuses"][0]["lastState"]["terminated"] = json!({
+            "reason": "Error",
+            "exitCode": 1,
+            "message": "loading recipe\n  tesserax: recipe needs 113.79 GB but only 113.49 GB is available  \n\n"
+        });
+        assert_eq!(
+            pod_detail(&crash, "fetching", None, None).as_deref(),
+            Some(
+                "CrashLoopBackOff (restart 2/6: exit 1): tesserax: recipe needs 113.79 GB but only 113.49 GB is available"
+            )
+        );
+
+        let mut terminated = json!({
+            "status": {
+                "phase": "Failed",
+                "containerStatuses": [{
+                    "name": "tessera",
+                    "state": {"terminated": {"reason": "Error", "exitCode": 1}}
+                }]
+            }
+        });
+        assert_eq!(
+            pod_detail(&terminated, "failed", None, None).as_deref(),
+            Some("Container terminated (Error, exit 1)")
+        );
+        terminated["status"]["containerStatuses"][0]["state"]["terminated"]["message"] =
+            json!("first line\n  tesserax: bad recipe  \n  \n");
+        assert_eq!(
+            pod_detail(&terminated, "failed", None, None).as_deref(),
+            Some("Container terminated (Error, exit 1): tesserax: bad recipe")
+        );
+        terminated["status"]["containerStatuses"][0]["state"]["terminated"]["message"] =
+            json!("x".repeat(300));
+        let truncated = pod_detail(&terminated, "failed", None, None).unwrap();
+        assert_eq!(truncated.chars().count(), 200);
+        assert!(truncated.ends_with("..."));
+        // Only the engine's latest exit counts, not an earlier one or a sidecar's.
+        let ended = |message: &str| json!({"terminated": {"exitCode": 1, "message": message}});
+        let engine = json!({"name": "tessera", "state": {"terminated": {"exitCode": 137}},
+            "lastState": ended("tesserax: bad recipe")});
+        let sidecar = json!({"name": "proxy", "state": ended("proxy: bye")});
+        terminated["status"]["containerStatuses"] = json!([sidecar, engine]);
+        assert_eq!(termination_line(&terminated), None);
+        for (line, want) in [
+            ("bad flag: --api-key abc", None),
+            (
+                "cannot read --api-key-file /key/api-key",
+                Some("cannot read --api-key-file /key/api-key"),
+            ),
+        ] {
+            terminated["status"]["containerStatuses"][1]["state"] = ended(line);
+            assert_eq!(termination_line(&terminated), want);
+        }
 
         let running_no_health = json!({
             "status": {
@@ -4537,6 +4721,37 @@ mod tests {
         crashed_succ["status"]["containerStatuses"] = json!([{"restartCount": 6,
             "lastState": {"terminated": {"finishedAt": ts(NOW - 30)}}}]);
 
+        // Without a termination message, the successor crash message stays unchanged.
+        let out_plain = adv(
+            &run(&m, &c, &ns, NOW),
+            &[old_pod.clone(), crashed_succ.clone()],
+            &HashMap::new(),
+        );
+        assert_eq!(
+            out_plain.replicas[0]["next"]["message"],
+            "the successor engine keeps crashing"
+        );
+
+        // Failed phase on successor also appends the termination line when present.
+        let mut failed_succ = crashed_succ.clone();
+        failed_succ["status"]["phase"] = json!("Failed");
+        failed_succ["status"]["containerStatuses"] = json!([{
+            "name": "tessera",
+            "state": {"terminated": {"exitCode": 1, "message": "boot\ntesserax: unsupported gpu\n\n"}}
+        }]);
+        let out_failed = adv(
+            &run(&m, &c, &ns, NOW),
+            &[old_pod.clone(), failed_succ],
+            &HashMap::new(),
+        );
+        assert_eq!(
+            out_failed.replicas[0]["next"]["message"],
+            "the successor pod failed: tesserax: unsupported gpu"
+        );
+
+        crashed_succ["status"]["containerStatuses"][0]["lastState"]["terminated"]["message"] =
+            json!("loading\ntesserax: recipe needs 113.79 GB\n\n");
+
         // Successor crash deletes only the successor, adds node a to failedNodes, drops next.ranks,
         // and keeps serving old_pod.
         let out = adv(
@@ -4551,6 +4766,10 @@ mod tests {
         assert_eq!(rep["failedNodes"], json!(["a"]));
         assert_eq!(rep["next"]["ranks"], json!([]));
         assert_eq!(rep["next"]["state"], "pending");
+        assert_eq!(
+            rep["next"]["message"],
+            "the successor engine keeps crashing: tesserax: recipe needs 113.79 GB"
+        );
         m["status"]["replicas"] = Value::Array(out.replicas);
 
         // Next pass: placement skips failed node a and puts the successor on b instead.
