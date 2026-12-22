@@ -535,27 +535,28 @@ fn parse_model_card(body: &Value, max_card_bytes: usize) -> Option<CardObs> {
     for k in ["resident", "bytes", "load_seconds", "loads"] {
         obj.remove(k);
     }
-    let primary_id = obj.get("id").and_then(Value::as_str);
+    let primary_id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
     let mut companions = Vec::new();
-    for extra in list.iter().skip(1) {
-        let Some(id) = extra
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        if extra
-            .get("root")
-            .and_then(Value::as_str)
-            .is_some_and(|r| primary_id.is_some_and(|p| r != p))
-        {
-            continue;
+    if let Some(primary) = primary_id {
+        for extra in list.iter().skip(1) {
+            let Some(id) = extra
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if extra.get("root").and_then(Value::as_str) != Some(primary) {
+                continue;
+            }
+            if id == primary || companions.iter().any(|c| c == id) {
+                continue;
+            }
+            companions.push(id.to_string());
         }
-        if primary_id == Some(id) || companions.iter().any(|c| c == id) {
-            continue;
-        }
-        companions.push(id.to_string());
     }
     if !companions.is_empty() {
         obj.insert("companion_models".into(), json!(companions));
@@ -6199,6 +6200,8 @@ mod tests {
                 {"id": "drama-3", "root": "qwen4-35b-a3b-live"},
                 {"id": "qwen4-35b-a3b-live", "root": "qwen4-35b-a3b-live"},
                 {"id": "", "root": "qwen4-35b-a3b-live"},
+                {"id": "missing-root"},
+                {"id": "bad-root", "root": 123},
                 {"id": "other-model", "root": "other-root"}
             ]
         });
@@ -6209,6 +6212,18 @@ mod tests {
             json!(["qwen4-35b-a3b", "nemotron-3.5-asr-0.6b", "drama-3"])
         );
         assert!(card.get("resident").is_none());
+
+        let volatile_only = json!({
+            "object": "list",
+            "data": [
+                {"resident": true, "bytes": 1234u64, "load_seconds": 1.0},
+                {"id": "stray", "root": "demo"}
+            ]
+        });
+        let parsed_volatile =
+            parse_model_card(&volatile_only, MAX_MODEL_CARD_BYTES).expect("metrics preserved");
+        assert!(parsed_volatile.card.is_none());
+        assert_eq!(parsed_volatile.bytes, 1234);
 
         let single = json!({"object": "list", "data": [{"id": "demo", "max_model_len": 8192}]});
         let card = parse_model_card(&single, MAX_MODEL_CARD_BYTES)
