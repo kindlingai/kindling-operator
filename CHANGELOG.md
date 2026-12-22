@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.38](https://github.com/kindlingai/kindling-operator/compare/v0.3.37...v0.3.38) (2026-12-22)
+
+
+### Features
+
+* **operator:** go back to the last working engine image when a new one cannot start ([#122](https://github.com/kindlingai/kindling-operator/issues/122)) ([9bbc14e](https://github.com/kindlingai/kindling-operator/commit/9bbc14eb23828533bea10e47f93ecea3e76815d0))
+* **operator:** show the engine's last log line when it exits ([#120](https://github.com/kindlingai/kindling-operator/issues/120)) ([c00c249](https://github.com/kindlingai/kindling-operator/commit/c00c249b35aa653c093897aab7389ac3050cef64))
+
 ## [0.3.37](https://github.com/kindlingai/kindling-operator/compare/v0.3.36...v0.3.37) (2026-12-22)
 
 
