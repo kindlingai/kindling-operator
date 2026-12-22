@@ -528,11 +528,38 @@ async fn read_bounded_json(mut resp: reqwest::Response, max_bytes: usize) -> Opt
 /// Extracts load figures and the model card stripped of volatile per-pod keys from `/v1/models`.
 /// Empty or oversized sanitized cards return `card: None` while still preserving load metrics.
 fn parse_model_card(body: &Value, max_card_bytes: usize) -> Option<CardObs> {
-    let mut obj = body.get("data")?.get(0)?.as_object()?.clone();
+    let list = body.get("data")?.as_array()?;
+    let mut obj = list.first()?.as_object()?.clone();
     let load_seconds = obj.get("load_seconds").and_then(Value::as_f64);
     let bytes = obj.get("bytes").and_then(Value::as_u64).unwrap_or(0);
     for k in ["resident", "bytes", "load_seconds", "loads"] {
         obj.remove(k);
+    }
+    let primary_id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let mut companions = Vec::new();
+    if let Some(primary) = primary_id {
+        for extra in list.iter().skip(1) {
+            let Some(id) = extra
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if extra.get("root").and_then(Value::as_str) != Some(primary) {
+                continue;
+            }
+            if id == primary || companions.iter().any(|c| c == id) {
+                continue;
+            }
+            companions.push(id.to_string());
+        }
+    }
+    if !companions.is_empty() {
+        obj.insert("companion_models".into(), json!(companions));
     }
     let (card, oversized) = if obj.is_empty() {
         (None, false)
@@ -6151,6 +6178,59 @@ mod tests {
         let mut models2 = vec![m];
         crate::placement::place(&c, &mut nodes2, &mut models2, &[], &[], NOW + 1);
         assert_eq!(models2[0]["status"]["replicas"][0]["ranks"], json!([]));
+    }
+
+    #[test]
+    fn model_card_probe_records_live_companion_ids() {
+        let raw = json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "qwen4-35b-a3b-live",
+                    "root": "qwen4-35b-a3b-live",
+                    "realtime": true,
+                    "speech": true,
+                    "resident": true,
+                    "bytes": 43_000_000_000u64,
+                    "load_seconds": 12.5
+                },
+                {"id": "qwen4-35b-a3b", "root": "qwen4-35b-a3b-live"},
+                {"id": "nemotron-3.5-asr-0.6b", "root": "qwen4-35b-a3b-live"},
+                {"id": "drama-3", "root": "qwen4-35b-a3b-live"},
+                {"id": "drama-3", "root": "qwen4-35b-a3b-live"},
+                {"id": "qwen4-35b-a3b-live", "root": "qwen4-35b-a3b-live"},
+                {"id": "", "root": "qwen4-35b-a3b-live"},
+                {"id": "missing-root"},
+                {"id": "bad-root", "root": 123},
+                {"id": "other-model", "root": "other-root"}
+            ]
+        });
+        let parsed = parse_model_card(&raw, MAX_MODEL_CARD_BYTES).expect("parsed live card");
+        let card = parsed.card.as_ref().expect("non-empty card");
+        assert_eq!(
+            card["companion_models"],
+            json!(["qwen4-35b-a3b", "nemotron-3.5-asr-0.6b", "drama-3"])
+        );
+        assert!(card.get("resident").is_none());
+
+        let volatile_only = json!({
+            "object": "list",
+            "data": [
+                {"resident": true, "bytes": 1234u64, "load_seconds": 1.0},
+                {"id": "stray", "root": "demo"}
+            ]
+        });
+        let parsed_volatile =
+            parse_model_card(&volatile_only, MAX_MODEL_CARD_BYTES).expect("metrics preserved");
+        assert!(parsed_volatile.card.is_none());
+        assert_eq!(parsed_volatile.bytes, 1234);
+
+        let single = json!({"object": "list", "data": [{"id": "demo", "max_model_len": 8192}]});
+        let card = parse_model_card(&single, MAX_MODEL_CARD_BYTES)
+            .expect("parsed single card")
+            .card
+            .expect("non-empty card");
+        assert!(card.get("companion_models").is_none());
     }
 
     #[test]
