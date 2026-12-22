@@ -1041,26 +1041,77 @@ fn truncate_detail(s: &str) -> String {
     }
 }
 
-/// Formats rank/replica detail for an in-flight HA successor, noting that the previous replica
-/// is still serving and staying within 200 characters.
-fn ha_detail(base: Option<&str>) -> String {
-    const NOTE: &str = "previous replica still serving";
-    const MAX: usize = 200;
-    match base.map(str::trim).filter(|s| !s.is_empty()) {
-        None => "Previous replica still serving".into(),
-        Some(b) => {
-            let suffix = format!(" ({NOTE})");
-            let budget = MAX.saturating_sub(suffix.chars().count());
-            let prefix = if b.chars().count() <= budget {
-                b.to_string()
-            } else {
-                let mut out: String = b.chars().take(budget.saturating_sub(3)).collect();
-                out.push_str("...");
-                out
-            };
-            format!("{prefix}{suffix}")
+/// Formats an in-flight HA `status.replicas[].next` object for Portal sync, alongside the
+/// still-serving primary replica.
+fn next_report(next: &Value, default_seq: u64, has_variants: bool) -> Value {
+    let next_state = next["state"].as_str().unwrap_or("pending");
+    let next_seq = next["startSeq"].as_u64().unwrap_or(default_seq);
+    let next_rank = array(&next["ranks"]).first();
+    let state = next_rank
+        .and_then(|k| k["state"].as_str())
+        .unwrap_or(next_state);
+    let node = next_rank
+        .and_then(|k| k["node"].as_str())
+        .filter(|s| !s.is_empty());
+    let catalog_wait = array(&next["catalogWait"]);
+    let rank_gap_reason = node.and_then(|n| {
+        catalog_wait
+            .iter()
+            .find(|gap| gap["node"].as_str() == Some(n))
+            .and_then(|gap| gap["reason"].as_str())
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "report_missing" | "report_stale" | "loader_unreachable" | "catalog_missing"
+                )
+            })
+    });
+    let reason = if let Some(r) = rank_gap_reason {
+        json!(r)
+    } else if !catalog_wait.is_empty() {
+        json!("waiting_for_catalog")
+    } else if node.is_none() && next["message"].as_str().is_some_and(|s| !s.is_empty()) {
+        json!("no_fit")
+    } else {
+        Value::Null
+    };
+    let mut obj = json!({
+        "start_seq": next_seq,
+        "state": state,
+        "reason": reason,
+    });
+    if let Some(trigger) = next["reason"]
+        .as_str()
+        .filter(|s| matches!(*s, "update" | "restart" | "move" | "rebalance"))
+    {
+        obj["trigger"] = json!(trigger);
+    }
+    if let Some(n) = node {
+        obj["node"] = json!(n);
+    }
+    if has_variants && let Some(v) = next["variant"].as_str().filter(|s| !s.is_empty()) {
+        obj["catalog_id"] = json!(v);
+    }
+    if let Some(k) = next_rank {
+        let progress = &k["progress"];
+        if progress.is_object() {
+            obj["progress"] = json!({
+                "done": progress["done"].as_u64().unwrap_or_default(),
+                "total": progress["total"].as_u64().unwrap_or_default(),
+            });
+        }
+        if let Some(step) = k["step"].as_str().filter(|s| !s.is_empty()) {
+            obj["step"] = json!(truncate_detail(step));
         }
     }
+    if let Some(detail) = next_rank
+        .and_then(|k| k["detail"].as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| next["message"].as_str().filter(|s| !s.is_empty()))
+    {
+        obj["detail"] = json!(truncate_detail(detail));
+    }
+    obj
 }
 
 /// Rank states of the portal-managed replicas, as the portal sync expects them.
@@ -1106,89 +1157,8 @@ fn replicas_report(
         }
         let has_variants = !array(&m["spec"]["variants"]).is_empty();
         for r in array(&status["replicas"]) {
-            if r["next"].is_object() {
-                let next = &r["next"];
-                let next_state = next["state"].as_str().unwrap_or("pending");
-                let next_seq = next["startSeq"]
-                    .as_u64()
-                    .unwrap_or_else(|| r["startSeq"].as_u64().unwrap_or(seq));
-                let instance = array(&r["ranks"])
-                    .iter()
-                    .find(|k| k["rank"].as_u64().unwrap_or(0) == 0)
-                    .and_then(|k| k["instanceId"].as_str())
-                    .filter(|i| !i.is_empty());
-                let next_ranks = array(&next["ranks"]);
-                let ranks: Vec<_> = next_ranks
-                    .iter()
-                    .filter_map(|k| {
-                        let instance = instance?;
-                        let progress = &k["progress"];
-                        let reason = array(&next["catalogWait"])
-                            .iter()
-                            .find(|gap| gap["node"] == k["node"])
-                            .and_then(|gap| gap["reason"].as_str())
-                            .filter(|s| {
-                                matches!(
-                                    *s,
-                                    "report_missing"
-                                        | "report_stale"
-                                        | "loader_unreachable"
-                                        | "catalog_missing"
-                                )
-                            });
-                        let mut entry = json!({
-                            "reason": reason,
-                            "rank": k["rank"].as_u64().unwrap_or_default(),
-                            "node": k["node"],
-                            "instance_id": instance,
-                            "state": k["state"].as_str().unwrap_or(next_state),
-                            "progress": progress.is_object().then(|| json!({
-                                "done": progress["done"].as_u64().unwrap_or_default(),
-                                "total": progress["total"].as_u64().unwrap_or_default()})),
-                            "resident_bytes": 0,
-                            "load_seconds": null,
-                        });
-                        if let Some(step) = k["step"].as_str().filter(|s| !s.is_empty()) {
-                            entry["step"] = json!(truncate_detail(step));
-                        }
-                        let detail =
-                            ha_detail(k["detail"].as_str().or_else(|| next["message"].as_str()));
-                        entry["detail"] = json!(detail);
-                        Some(entry)
-                    })
-                    .collect();
-                let reason = if !array(&next["catalogWait"]).is_empty() {
-                    json!("waiting_for_catalog")
-                } else if next_ranks.is_empty()
-                    && next["message"].as_str().is_some_and(|s| !s.is_empty())
-                {
-                    json!("no_fit")
-                } else {
-                    Value::Null
-                };
-                let mut rep = json!({
-                    "deployment_id": id,
-                    "replica": r["index"].as_u64().unwrap_or_default(),
-                    "start_seq": next_seq,
-                    "state": next_state,
-                    "reason": reason,
-                    "ranks": ranks,
-                });
-                if has_variants && let Some(v) = next["variant"].as_str().filter(|s| !s.is_empty())
-                {
-                    rep["catalog_id"] = json!(v);
-                }
-                if next_state != "running" {
-                    if let Some(msg) = next["message"].as_str().filter(|s| !s.is_empty()) {
-                        rep["detail"] = json!(ha_detail(Some(msg)));
-                    } else if next_ranks.is_empty() {
-                        rep["detail"] = json!(ha_detail(None));
-                    }
-                }
-                out.push(rep);
-                continue;
-            }
             let state = r["state"].as_str().unwrap_or("pending");
+            let rep_seq = r["startSeq"].as_u64().unwrap_or(seq);
             let ranks: Vec<_> = array(&r["ranks"])
                 .iter()
                 .filter_map(|k| {
@@ -1231,7 +1201,7 @@ fn replicas_report(
             let mut rep = json!({
                 "deployment_id": id,
                 "replica": r["index"].as_u64().unwrap_or_default(),
-                "start_seq": r["startSeq"].as_u64().unwrap_or(seq),
+                "start_seq": rep_seq,
                 "state": state,
                 "reason": r["reason"],
                 "ranks": ranks,
@@ -1243,6 +1213,9 @@ fn replicas_report(
                 && let Some(detail) = r["message"].as_str().filter(|s| !s.is_empty())
             {
                 rep["detail"] = json!(truncate_detail(detail));
+            }
+            if r["next"].is_object() {
+                rep["next"] = next_report(&r["next"], rep_seq, has_variants);
             }
             out.push(rep);
         }
@@ -2949,11 +2922,11 @@ mod tests {
         let p = plan(&c, &[], &bad_ha);
         assert!(p.notes.iter().any(|n| n.contains("rollout.ha")));
 
-        // 3. replicas_report sends the successor's state, node, progress, step and <=200-char detail
-        // under next.startSeq while the old pod still serves.
+        // 3. replicas_report keeps reporting the serving primary replica alongside a separate
+        // `next` object carrying the successor's trigger, node, state, progress, step, and detail.
         let desired = json!({"deployments": [deployment("d1", "qwen")]});
         let mut live = portal_model("d1", "qwen", "c1");
-        let long_detail = "x".repeat(250);
+        let long_detail = "x".repeat(300);
         live["status"] = json!({
             "replicas": [
                 {
@@ -2984,7 +2957,7 @@ mod tests {
                     "endpoint": "10.1.1.2:8080",
                     "ranks": [{"rank": 0, "node": "spark-2", "pod": "qwen-1-0", "instanceId": "inst00000002", "state": "running"}],
                     "next": {
-                        "reason": "restart",
+                        "reason": "rebalance",
                         "startSeq": 4,
                         "state": "pending",
                         "message": "spark-2: 20.0 GiB free (need 40.0 GiB)",
@@ -2996,35 +2969,36 @@ mod tests {
         let report = replicas_report(&c, &[live], &desired, &HashMap::new());
         assert_eq!(report.len(), 2);
         let r0 = &report[0];
-        assert_eq!(r0["start_seq"], 4);
-        assert_eq!(r0["state"], "loading");
-        assert_eq!(r0["ranks"][0]["node"], "spark-5");
+        assert_eq!(r0["start_seq"], 2);
+        assert_eq!(r0["state"], "running");
+        assert_eq!(r0["ranks"][0]["node"], "spark-1");
         assert_eq!(r0["ranks"][0]["instance_id"], "inst00000001");
-        assert_eq!(r0["ranks"][0]["state"], "loading");
-        assert_eq!(r0["ranks"][0]["progress"], json!({"done": 6, "total": 10}));
-        assert_eq!(r0["ranks"][0]["step"], "Loading weights");
-        let detail = r0["ranks"][0]["detail"].as_str().unwrap();
+        assert_eq!(r0["ranks"][0]["state"], "running");
+        let n0 = &r0["next"];
+        assert_eq!(n0["trigger"], "restart");
+        assert_eq!(n0["start_seq"], 4);
+        assert_eq!(n0["state"], "loading");
+        assert_eq!(n0["node"], "spark-5");
+        assert_eq!(n0["progress"], json!({"done": 6, "total": 10}));
+        assert_eq!(n0["step"], "Loading weights");
+        let detail = n0["detail"].as_str().unwrap();
         assert!(
-            detail.chars().count() <= 200,
+            detail.chars().count() <= 260,
             "len={}",
             detail.chars().count()
         );
-        assert!(
-            detail.contains("previous replica still serving"),
-            "{detail}"
-        );
 
         let r1 = &report[1];
-        assert_eq!(r1["start_seq"], 4);
-        assert_eq!(r1["state"], "pending");
-        assert_eq!(r1["reason"], "no_fit");
-        assert_eq!(r1["ranks"], json!([]));
-        let detail1 = r1["detail"].as_str().unwrap();
-        assert!(detail1.chars().count() <= 200);
-        assert!(
-            detail1.contains("previous replica still serving"),
-            "{detail1}"
-        );
+        assert_eq!(r1["start_seq"], 2);
+        assert_eq!(r1["state"], "running");
+        assert_eq!(r1["ranks"][0]["node"], "spark-2");
+        let n1 = &r1["next"];
+        assert_eq!(n1["trigger"], "rebalance");
+        assert_eq!(n1["start_seq"], 4);
+        assert_eq!(n1["state"], "pending");
+        assert_eq!(n1["reason"], "no_fit");
+        assert!(n1.get("node").is_none());
+        assert_eq!(n1["detail"], "spark-2: 20.0 GiB free (need 40.0 GiB)");
     }
 
     #[test]
@@ -3169,7 +3143,10 @@ mod tests {
         let reps = body["replicas"].as_array().unwrap();
         assert_eq!(reps.len(), 3);
         assert_eq!(reps[0]["catalog_id"], "clef-spark");
-        assert_eq!(reps[1]["catalog_id"], "clef-strix");
+        assert_eq!(reps[1]["catalog_id"], "clef-spark");
+        assert_eq!(reps[1]["next"]["catalog_id"], "clef-strix");
+        assert_eq!(reps[1]["next"]["node"], "strix-1");
+        assert_eq!(reps[1]["next"]["trigger"], "move");
         assert!(reps[2].get("catalog_id").is_none());
     }
 
