@@ -429,6 +429,18 @@ spec:
                       format: uint32
                       minimum: 0.0
                       type: integer
+                    blocked:
+                      description: Engine image that failed to start on a rollout while the replica falls back to `goodImage`.
+                      nullable: true
+                      properties:
+                        image:
+                          default: ''
+                          type: string
+                        message:
+                          default: ''
+                          type: string
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
                     endpoint:
                       description: '`ip:port` of the serving pod.'
                       nullable: true
@@ -438,6 +450,10 @@ spec:
                       items:
                         type: string
                       type: array
+                    goodImage:
+                      description: Engine image of the last pod that reached `running`.
+                      nullable: true
+                      type: string
                     healthySince:
                       description: RFC 3339; since when the head has been Ready (resets `attempts` after 600 s).
                       nullable: true
