@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.37](https://github.com/kindlingai/kindling-operator/compare/v0.3.36...v0.3.37) (2026-12-22)
+
+
+### Features
+
+* **operator:** record live companion model IDs from engine /v1/models probe ([#116](https://github.com/kindlingai/kindling-operator/issues/116)) ([e840fc3](https://github.com/kindlingai/kindling-operator/commit/e840fc328eb793a740850180d9ac1206a0166b13))
+
+
+### Bug Fixes
+
+* **operator:** report in-flight HA successor alongside serving primary replica ([#118](https://github.com/kindlingai/kindling-operator/issues/118)) ([b96bfa7](https://github.com/kindlingai/kindling-operator/commit/b96bfa70a083db733b59491c5d063dcf68ff397b))
+
 ## [0.3.36](https://github.com/kindlingai/kindling-operator/compare/v0.3.35...v0.3.36) (2026-12-21)
 
 
