@@ -306,6 +306,12 @@ pub struct ReplicaStatus {
     /// Variant name chosen for this replica when `spec.variants` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
+    /// Engine image of the last pod that reached `running`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub good_image: Option<String>,
+    /// Engine image that failed to start on a rollout while the replica falls back to `goodImage`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<BlockedImage>,
     /// Sanitized engine `/v1/models` card reported by the running head pod.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
@@ -318,6 +324,17 @@ pub struct ReplicaStatus {
     /// In-flight HA replacement for this replica. Present only while a successor is starting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<ReplicaNextStatus>,
+}
+
+/// Engine image that failed to start on a rollout while the replica falls back to `goodImage`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[schemars(extend("x-kubernetes-preserve-unknown-fields" = true))]
+pub struct BlockedImage {
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub message: String,
 }
 
 /// In-flight HA successor of one serving replica.
@@ -489,6 +506,28 @@ mod tests {
         let empty_v = serde_json::to_value(&empty_st).unwrap();
         assert!(empty_v.get("modelCard").is_none());
         assert!(empty_v.get("modelCardSource").is_none());
+        assert!(empty_v.get("goodImage").is_none());
+        assert!(empty_v.get("blocked").is_none());
+
+        let fallback_st: ReplicaStatus = serde_json::from_str(
+            r#"{"index":0,"goodImage":"tessera:1","blocked":{"image":"tessera:2","message":"the engine keeps crashing: boom"}}"#,
+        )
+        .unwrap();
+        assert_eq!(fallback_st.good_image.as_deref(), Some("tessera:1"));
+        assert_eq!(
+            fallback_st.blocked,
+            Some(BlockedImage {
+                image: "tessera:2".into(),
+                message: "the engine keeps crashing: boom".into(),
+            })
+        );
+        let fallback_v = serde_json::to_value(&fallback_st).unwrap();
+        assert_eq!(fallback_v["goodImage"], "tessera:1");
+        assert_eq!(fallback_v["blocked"]["image"], "tessera:2");
+        assert_eq!(
+            fallback_v["blocked"]["message"],
+            "the engine keeps crashing: boom"
+        );
 
         // VariantMatch accepts snake_case alias and serializes canonical sharesHostMemory.
         let snake: VariantMatch =

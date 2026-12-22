@@ -30,6 +30,8 @@ const CRASH_RESTARTS: i64 = 6;
 const CRASH_WINDOW_SECS: i64 = 600;
 /// Allow this long for a newly created rank to appear for the first time.
 const SETTLE_SECS: i64 = 15;
+/// A pod whose image still cannot be pulled after this long will not start.
+const PULL_FAIL_SECS: i64 = 600;
 /// First engine release with `--task live`.
 const LIVE_MIN_ENGINE: semver::Version = semver::Version::new(0, 8, 0);
 const BUSY: [&str; 3] = ["fetching", "armed", "loading"];
@@ -626,6 +628,34 @@ fn engine_status(p: &Value) -> Option<&Value> {
         .or_else(|| statuses.first())
 }
 
+/// The engine image `p` was made for. Admission can rewrite the one in its spec.
+fn pod_image(p: &Value) -> Option<&str> {
+    ann(p, mp::ANN_IMAGE).or_else(|| {
+        let containers = array(&p["spec"]["containers"]);
+        let engine = containers.iter().find(|c| c["name"] == "tessera");
+        s(engine?, "/image")
+    })
+}
+
+/// Gives up on the image of `p` if an earlier one worked. The next pass starts that one.
+fn fall_back(r: &mut Value, p: &Value, msg: &str) -> bool {
+    let Some(img) = pod_image(p).filter(|img| s(r, "/goodImage").is_some_and(|good| good != *img))
+    else {
+        return false;
+    };
+    put(r, "blocked", json!({"image": img, "message": msg}));
+    put(r, "attempts", json!(0));
+    del(r, &["retryAt", "healthySince"]);
+    true
+}
+
+/// `None` when `r` has no working image to run instead.
+fn blocked_message(r: &Value, blocked: &Value) -> Option<String> {
+    let (good, bad) = (s(r, "/goodImage")?, s(blocked, "/image")?);
+    let detail = s(blocked, "/message").unwrap_or_default();
+    Some(format!("{bad} failed to start, using {good}: {detail}"))
+}
+
 /// Stable identity token for a running head pod + engine container incarnation.
 /// Changes on pod recreation (`metadata.uid` or name) and in-place container restarts
 /// (`containerID` or `restartCount`).
@@ -696,6 +726,21 @@ fn crashed(p: &Value, now: i64) -> bool {
     let restarts = st.and_then(|c| c["restartCount"].as_i64()).unwrap_or(0);
     let last = st.and_then(|c| parse_ts(c, "/lastState/terminated/finishedAt"));
     restarts >= CRASH_RESTARTS && last.is_some_and(|t| now - t < CRASH_WINDOW_SECS)
+}
+
+fn unpullable(p: &Value, now: i64) -> bool {
+    let status = &p["status"];
+    let waiting = |c: &Value| {
+        let reason = s(c, "/state/waiting/reason");
+        matches!(
+            reason,
+            Some("ImagePullBackOff" | "ErrImagePull" | "InvalidImageName")
+        )
+    };
+    parse_ts(p, "/metadata/creationTimestamp").is_some_and(|t| now - t >= PULL_FAIL_SECS)
+        && (array(&status["initContainerStatuses"]).iter())
+            .chain(array(&status["containerStatuses"]))
+            .any(waiting)
 }
 
 fn parse_progress(body: &Value) -> (Option<Progress>, Option<String>) {
@@ -1373,6 +1418,7 @@ fn advance(
                         "catalogWait",
                         "modelCard",
                         "modelCardSource",
+                        "blocked",
                         "next",
                     ],
                 );
@@ -1577,7 +1623,29 @@ fn replica(
         );
     }
 
-    let v = if ranks == 1 && ha {
+    // Before anything replaces the head: an update can arrive with the operator that first records this.
+    let wanted = mp::image(model, run.cluster);
+    let head = keep
+        .iter()
+        .find(|p| label(p, mp::LABEL_RANK) == Some("0") && !deleting(p));
+    if let Some(p) = head.filter(|p| head_verdict(p, obs).state == "running") {
+        put(&mut r, "goodImage", json!(pod_image(p)));
+        if s(&r, "/blocked/image").is_some_and(|b| b != wanted) {
+            del(&mut r, &["blocked"]);
+        }
+    }
+    let stuck = keep.iter().find(|p| {
+        !deleting(p)
+            && unpullable(p, now)
+            && ann(p, mp::ANN_START_SEQ) == Some(&start_seq.to_string())
+    });
+    let mut v = if stuck.is_some_and(|p| {
+        let why = pod_detail(p, "fetching", None, None).unwrap_or_default();
+        fall_back(&mut r, p, &why)
+    }) {
+        kill_all(out, &keep);
+        verdict("pending")
+    } else if ranks == 1 && ha {
         let old_running = run.node(&assigned[0]).is_some()
             && keep.first().is_some_and(|p| {
                 !deleting(p)
@@ -1701,6 +1769,12 @@ fn replica(
             run, i, &mut r, &assigned, &keep, obs, ports, roll, out, start_seq,
         )
     };
+
+    if v.state != "failed" && v.message.is_none() {
+        let own = Some(&r["blocked"]).filter(|b| s(b, "/image") == Some(wanted.as_str()));
+        let block = own.or_else(|| mp::rollout_blocked(run.model, &wanted));
+        v.message = block.and_then(|b| blocked_message(&r, b));
+    }
 
     // Fold each rank's observation into its status, falling back to the head when a follower
     // has not reported its own `/health` progress (e.g. after closing HTTP to follow rank 0).
@@ -2302,14 +2376,15 @@ fn single(
         return verdict("pending");
     }
     if crashed(p, run.now) {
+        let msg = append_termination_line("the engine keeps crashing", termination_line(p));
         out.delete.push((name(p).to_string(), false));
+        if fall_back(r, p, &msg) {
+            return verdict("pending");
+        }
         mark_failed(r, assigned);
         return Verdict {
             reason: Some("crashed"),
-            message: Some(append_termination_line(
-                "the engine keeps crashing",
-                termination_line(p),
-            )),
+            message: Some(msg),
             ..verdict("failed")
         };
     }
@@ -2417,12 +2492,11 @@ fn multi(
     let nodes: Vec<&Value> = assigned.iter().filter_map(|a| run.node(a)).collect();
 
     // Pods are immutable: compare each against the pod it would be rendered as today.
-    let rep_variant = s(r, "/variant").map(|v| json!({"variant": v}));
-    let rhash = run.recipe_hash(rep_variant.as_ref());
-    let render = |k: usize, attempt: u32| {
+    let rhash = run.recipe_hash(Some(r));
+    let render = |rep: &Value, k: usize, attempt: u32| {
         mp::pod(&run.input(
             nodes[k],
-            rep_variant.as_ref(),
+            Some(rep),
             &rhash,
             i,
             k as u32,
@@ -2436,7 +2510,7 @@ fn multi(
         let attempt = ann(p, mp::ANN_ATTEMPT)
             .and_then(|a| a.parse().ok())
             .unwrap_or(attempts);
-        ann(p, mp::ANN_HASH) != ann(&render(k, attempt), mp::ANN_HASH)
+        ann(p, mp::ANN_HASH) != ann(&render(r, k, attempt), mp::ANN_HASH)
     };
     let seq_changed = keep
         .iter()
@@ -2484,6 +2558,10 @@ fn multi(
             .and_then(last_line);
         if attempts >= MAX_ATTEMPTS {
             let msg = append_termination_line("a rank kept exiting", line);
+            if fall_back(r, keep[0], &msg) {
+                kill_all(out);
+                return verdict("pending");
+            }
             return failed_all(r, out, "rank_exit", &msg, true);
         }
         attempts += 1;
@@ -2531,7 +2609,7 @@ fn multi(
         }
     }
     for k in (0..ranks).filter(|k| by_rank[*k].is_none()) {
-        out.create.push(render(k, attempts));
+        out.create.push(render(r, k, attempts));
     }
     let head = by_rank[0];
     let mut v = match head {
@@ -2568,7 +2646,14 @@ fn foreign(status: &Value) -> Vec<Value> {
         .filter(|c| {
             !matches!(
                 c["type"].as_str(),
-                Some("Ready" | "Placed" | "CatalogReady" | "NotInPortal" | "Conflict")
+                Some(
+                    "Ready"
+                        | "Placed"
+                        | "CatalogReady"
+                        | "NotInPortal"
+                        | "Conflict"
+                        | "RolloutBlocked"
+                )
             )
         })
         .cloned()
@@ -2619,7 +2704,13 @@ fn rejected(model: &Value, (reason, msg): &Reject, generation: Option<i64>) -> V
     st
 }
 
-fn finished(model: &Value, replicas: Vec<Value>, ranks: u32, generation: Option<i64>) -> Value {
+fn finished(
+    model: &Value,
+    wanted_image: &str,
+    replicas: Vec<Value>,
+    ranks: u32,
+    generation: Option<i64>,
+) -> Value {
     let status = &model["status"];
     let want = spec_u32(model, "replicas", 1) as usize;
     let running = replicas.iter().filter(|r| r["state"] == "running").count();
@@ -2665,6 +2756,15 @@ fn finished(model: &Value, replicas: Vec<Value>, ranks: u32, generation: Option<
             wait_message(&wait)
         },
     ));
+    let blocked = replicas
+        .iter()
+        .find(|r| s(r, "/blocked/image") == Some(wanted_image));
+    if let Some(msg) = blocked.and_then(|r| blocked_message(r, &r["blocked"])) {
+        conds.push(with_message(
+            condition(status, "RolloutBlocked", true, "image_failed"),
+            &msg,
+        ));
+    }
     put(&mut st, "replicas", Value::Array(replicas));
     put(&mut st, "readyReplicas", json!(running));
     put(&mut st, "conditions", Value::Array(conds));
@@ -2890,7 +2990,13 @@ pub async fn reconcile(
                     Ok((replicas, out)) => {
                         rollout_busy |= updating(&replicas);
                         actions = Some(out);
-                        finished(model, replicas, spec_u32(model, "ranks", 1), generation)
+                        finished(
+                            model,
+                            &mp::image(model, cluster),
+                            replicas,
+                            spec_u32(model, "ranks", 1),
+                            generation,
+                        )
                     }
                     Err(e) => {
                         first_err.get_or_insert(e);
@@ -4119,6 +4225,7 @@ mod tests {
             json!([{"node": "a", "reason": "catalog_missing", "message": "node a: lagging"}]);
         let st = finished(
             &m,
+            "tessera:1",
             vec![json!({"state": "pending", "reason": WAITING, "catalogWait": wait, "ranks": []})],
             1,
             None,
@@ -4137,12 +4244,18 @@ mod tests {
         );
         assert!(c["message"].as_str().unwrap().contains("node a: lagging"));
         assert_eq!(cond(&st, "Ready")["reason"], WAITING);
-        let st = finished(&m, vec![json!({"state": "running", "ranks": []})], 1, None);
+        let st = finished(
+            &m,
+            "tessera:1",
+            vec![json!({"state": "running", "ranks": []})],
+            1,
+            None,
+        );
         assert_eq!(cond(&st, "CatalogReady")["status"], "True");
         // Rewriting the status does not duplicate the condition.
         let mut again = m.clone();
         again["status"] = st;
-        let st = finished(&again, vec![], 1, None);
+        let st = finished(&again, "tessera:1", vec![], 1, None);
         assert_eq!(
             array(&st["conditions"])
                 .iter()
@@ -4362,17 +4475,17 @@ mod tests {
     fn operator_manages_sticky_sessions_for_horizontally_scaled_cache_sensitive_models() {
         let m_single = json!({"spec": {"workload": "llm", "replicas": 1}, "status": {}});
         assert!(!sticky_sessions_enabled(&m_single));
-        let st_single = finished(&m_single, vec![], 1, Some(1));
+        let st_single = finished(&m_single, "", vec![], 1, Some(1));
         assert!(st_single.get("stickySessions").is_none());
 
         let m_scaled = json!({"spec": {"workload": "llm", "replicas": 2}, "status": {}});
         assert!(sticky_sessions_enabled(&m_scaled));
-        let st_scaled = finished(&m_scaled, vec![], 1, Some(2));
+        let st_scaled = finished(&m_scaled, "", vec![], 1, Some(2));
         assert_eq!(st_scaled["stickySessions"], json!(true));
 
         // Scaling back down to 1 clears stickySessions from status.
         let m_down = json!({"spec": {"workload": "llm", "replicas": 1}, "status": st_scaled});
-        let st_down = finished(&m_down, vec![], 1, Some(3));
+        let st_down = finished(&m_down, "", vec![], 1, Some(3));
         assert!(st_down.get("stickySessions").is_none());
 
         // Live models also serve multi-turn LLM chat and get sticky sessions when scaled.
@@ -4387,7 +4500,7 @@ mod tests {
                 "{workload} should not be sticky"
             );
             assert!(
-                finished(&m, vec![], 1, Some(1))
+                finished(&m, "", vec![], 1, Some(1))
                     .get("stickySessions")
                     .is_none()
             );
@@ -6892,5 +7005,495 @@ mod tests {
         let url_stream = serve_once(huge, false).await;
         let resp_stream = client.get(url_stream).send().await.unwrap();
         assert!(read_bounded_json(resp_stream, 1024).await.is_none());
+    }
+
+    fn make_crashed(p: &mut Value, line: &str) {
+        p["status"] = json!({
+            "phase": "Running",
+            "podIP": "10.1.1.1",
+            "conditions": [{"type": "Ready", "status": "False"}],
+            "containerStatuses": [{
+                "name": "tessera",
+                "restartCount": CRASH_RESTARTS,
+                "lastState": {"terminated": {
+                    "finishedAt": ts(NOW - 10),
+                    "message": format!("booting\n{line}\n")
+                }}
+            }]
+        });
+    }
+
+    fn make_running(p: &mut Value) {
+        p["metadata"]["creationTimestamp"] = json!(ts(NOW - 100));
+        p["status"] = json!({
+            "phase": "Running",
+            "podIP": "10.1.1.1",
+            "conditions": [{"type": "Ready", "status": "True"}]
+        });
+    }
+
+    #[test]
+    fn single_node_falls_back_to_good_image_and_retries_on_new_image_or_start_seq() {
+        let (mut c, ns, mut m) = (cluster(), nodes(), model(json!({})));
+        c["spec"]["engine"]["image"] = json!("tessera:a");
+
+        // 1. Running on A records goodImage from the pod.
+        let pod_a = live(&run(&m, &c, &ns, NOW), 0, 0, 1, 0, 0, "Running", true, 100);
+        let out = adv(
+            &run(&m, &c, &ns, NOW),
+            std::slice::from_ref(&pod_a),
+            &HashMap::new(),
+        );
+        assert_eq!(out.replicas[0]["state"], "running");
+        assert_eq!(out.replicas[0]["goodImage"], "tessera:a");
+        assert!(out.replicas[0].get("blocked").is_none());
+        m["status"] = finished(&m, &mp::image(&m, &c), out.replicas, 1, None);
+        assert!(
+            array(&m["status"]["conditions"])
+                .iter()
+                .all(|x| x["type"] != "RolloutBlocked")
+        );
+
+        // 2. Image changes to B while held by a closed maintenance window: goodImage stays A (pod, not spec).
+        c["spec"]["engine"]["image"] = json!("tessera:b");
+        c["spec"]["_maintenance"] = json!({"open": false, "nextStart": "2026-06-20T02:00:00Z"});
+        let held_out = adv(
+            &run(&m, &c, &ns, NOW),
+            std::slice::from_ref(&pod_a),
+            &HashMap::new(),
+        );
+        assert_eq!(held_out.replicas[0]["goodImage"], "tessera:a");
+        assert!(held_out.delete.is_empty());
+
+        // 3. Window opens: pod A is deleted to roll to B, then pod B is created and crashes.
+        c["spec"]["_maintenance"] = json!({"open": true, "nextStart": "2026-06-20T02:00:00Z"});
+        let roll_out = adv(&run(&m, &c, &ns, NOW), &[pod_a], &HashMap::new());
+        assert_eq!(roll_out.delete, vec![("demo-0-0".into(), false)]);
+        m["status"] = finished(&m, &mp::image(&m, &c), roll_out.replicas, 1, None);
+
+        let create_b = adv(&run(&m, &c, &ns, NOW), &[], &HashMap::new());
+        assert_eq!(create_b.create.len(), 1);
+        let mut pod_b = create_b.create[0].clone();
+        assert_eq!(pod_b["spec"]["containers"][0]["image"], "tessera:b");
+        m["status"] = finished(&m, &mp::image(&m, &c), create_b.replicas, 1, None);
+
+        make_crashed(&mut pod_b, "unsupported kernel");
+        let blocked_out = adv(&run(&m, &c, &ns, NOW), &[pod_b], &HashMap::new());
+        let rep = &blocked_out.replicas[0];
+        assert_eq!(rep["state"], "pending");
+        assert!(rep.get("reason").is_none());
+        assert_eq!(rep["attempts"], 0);
+        assert!(rep.get("retryAt").is_none());
+        assert_eq!(rep["goodImage"], "tessera:a");
+        assert_eq!(rep["blocked"]["image"], "tessera:b");
+        assert_eq!(
+            rep["blocked"]["message"],
+            "the engine keeps crashing: unsupported kernel"
+        );
+        assert_eq!(blocked_out.delete, vec![("demo-0-0".into(), false)]);
+        assert!(blocked_out.create.is_empty());
+        let msg = rep["message"].as_str().unwrap();
+        assert!(
+            msg.contains("tessera:a")
+                && msg.contains("tessera:b")
+                && msg.contains("unsupported kernel"),
+            "unexpected message: {msg}"
+        );
+
+        m["status"] = finished(&m, &mp::image(&m, &c), blocked_out.replicas, 1, None);
+        let cond = array(&m["status"]["conditions"])
+            .iter()
+            .find(|x| x["type"] == "RolloutBlocked")
+            .cloned()
+            .expect("RolloutBlocked condition must appear");
+        assert_eq!(cond["status"], "True");
+        assert!(cond["message"].as_str().unwrap().contains("tessera:b"));
+
+        // 4. Next pass creates a pod with image A.
+        let fallback_out = adv(&run(&m, &c, &ns, NOW), &[], &HashMap::new());
+        assert_eq!(fallback_out.create.len(), 1);
+        let mut pod_a_back = fallback_out.create[0].clone();
+        assert_eq!(pod_a_back["spec"]["containers"][0]["image"], "tessera:a");
+        m["status"] = finished(&m, &mp::image(&m, &c), fallback_out.replicas, 1, None);
+
+        // 5. Once running on A, further passes keep A without treating it as outdated.
+        make_running(&mut pod_a_back);
+        for _ in 0..3 {
+            let steady = adv(
+                &run(&m, &c, &ns, NOW),
+                std::slice::from_ref(&pod_a_back),
+                &HashMap::new(),
+            );
+            assert!(steady.delete.is_empty() && steady.create.is_empty());
+            assert_eq!(steady.replicas[0]["state"], "running");
+            assert_eq!(steady.replicas[0]["goodImage"], "tessera:a");
+            let msg = steady.replicas[0]["message"].as_str().unwrap();
+            assert!(
+                msg.contains("tessera:a")
+                    && msg.contains("tessera:b")
+                    && msg.contains("unsupported kernel")
+            );
+            m["status"] = finished(&m, &mp::image(&m, &c), steady.replicas, 1, None);
+            assert!(
+                array(&m["status"]["conditions"])
+                    .iter()
+                    .any(|x| x["type"] == "RolloutBlocked" && x["status"] == "True")
+            );
+        }
+
+        // 6a. Changing the wanted image to C clears the block and rolls to C.
+        let mut m_c = m.clone();
+        let mut c_c = c.clone();
+        c_c["spec"]["engine"]["image"] = json!("tessera:c");
+        let roll_c = adv(
+            &run(&m_c, &c_c, &ns, NOW),
+            std::slice::from_ref(&pod_a_back),
+            &HashMap::new(),
+        );
+        assert_eq!(roll_c.delete, vec![("demo-0-0".into(), false)]);
+        m_c["status"] = finished(&m_c, &mp::image(&m_c, &c_c), roll_c.replicas, 1, None);
+        assert!(
+            array(&m_c["status"]["conditions"])
+                .iter()
+                .all(|x| x["type"] != "RolloutBlocked")
+        );
+        let create_c = adv(&run(&m_c, &c_c, &ns, NOW), &[], &HashMap::new());
+        assert_eq!(create_c.create.len(), 1);
+        assert_eq!(
+            create_c.create[0]["spec"]["containers"][0]["image"],
+            "tessera:c"
+        );
+        let mut pod_c = create_c.create[0].clone();
+        make_running(&mut pod_c);
+        m_c["status"] = finished(&m_c, &mp::image(&m_c, &c_c), create_c.replicas, 1, None);
+        let run_c = adv(&run(&m_c, &c_c, &ns, NOW), &[pod_c], &HashMap::new());
+        assert_eq!(run_c.replicas[0]["goodImage"], "tessera:c");
+        assert!(run_c.replicas[0].get("blocked").is_none());
+        assert!(run_c.replicas[0].get("message").is_none());
+
+        // 6b. Raising startSeq clears blocked (keeping goodImage) and tries B again.
+        m["spec"]["startSeq"] = json!(2);
+        let retry_seq = adv(&run(&m, &c, &ns, NOW), &[pod_a_back], &HashMap::new());
+        assert_eq!(retry_seq.delete, vec![("demo-0-0".into(), false)]);
+        assert_eq!(retry_seq.replicas[0]["goodImage"], "tessera:a");
+        assert!(retry_seq.replicas[0].get("blocked").is_none());
+        m["status"] = finished(&m, &mp::image(&m, &c), retry_seq.replicas, 1, None);
+        assert!(
+            array(&m["status"]["conditions"])
+                .iter()
+                .all(|x| x["type"] != "RolloutBlocked")
+        );
+        let retry_create = adv(&run(&m, &c, &ns, NOW), &[], &HashMap::new());
+        assert_eq!(retry_create.create.len(), 1);
+        assert_eq!(
+            retry_create.create[0]["spec"]["containers"][0]["image"],
+            "tessera:b"
+        );
+    }
+
+    #[test]
+    fn multi_node_falls_back_to_good_image_after_max_attempts() {
+        let (mut c, ns) = (cluster(), nodes());
+        c["spec"]["engine"]["image"] = json!("tessera:a");
+        let mut m = model(json!({"ranks": 2, "placement": {"nodes": [["a", "b"]]}}));
+
+        // Running on A records goodImage.
+        let r_a = run(&m, &c, &ns, NOW);
+        let p0_a = live(&r_a, 0, 0, 2, 0, 29500, "Running", true, 100);
+        let p1_a = live(&r_a, 0, 1, 2, 0, 29500, "Running", true, 100);
+        let out_a = adv(&r_a, &[p0_a, p1_a], &HashMap::new());
+        assert_eq!(out_a.replicas[0]["state"], "running");
+        assert_eq!(out_a.replicas[0]["goodImage"], "tessera:a");
+        m["status"] = finished(&m, &mp::image(&m, &c), out_a.replicas, 2, None);
+
+        // Roll to B; after MAX_ATTEMPTS, rank 1 exits -> blocked, attempts & retryAt reset, pods deleted.
+        c["spec"]["engine"]["image"] = json!("tessera:b");
+        m["status"]["replicas"][0]["attempts"] = json!(MAX_ATTEMPTS);
+        m["status"]["replicas"][0]["retryAt"] = json!(ts(NOW - 5));
+        let r_b = run(&m, &c, &ns, NOW);
+        let p0_b = live(&r_b, 0, 0, 2, MAX_ATTEMPTS, 29500, "Running", false, 30);
+        let mut p1_b = live(&r_b, 0, 1, 2, MAX_ATTEMPTS, 29500, "Failed", false, 30);
+        p1_b["status"]["containerStatuses"] = json!([{
+            "name": "tessera",
+            "state": {"terminated": {
+                "finishedAt": ts(NOW - 2),
+                "message": "rdma handshake failed\n"
+            }}
+        }]);
+        let blocked_out = adv(&r_b, &[p0_b, p1_b], &HashMap::new());
+        let rep = &blocked_out.replicas[0];
+        assert_eq!(rep["state"], "pending");
+        assert!(rep.get("reason").is_none());
+        assert_eq!(rep["attempts"], 0);
+        assert!(rep.get("retryAt").is_none());
+        assert_eq!(rep["goodImage"], "tessera:a");
+        assert_eq!(rep["blocked"]["image"], "tessera:b");
+        assert_eq!(
+            rep["blocked"]["message"],
+            "a rank kept exiting: rdma handshake failed"
+        );
+        assert_eq!(blocked_out.delete.len(), 2);
+        assert!(blocked_out.create.is_empty());
+        m["status"] = finished(&m, &mp::image(&m, &c), blocked_out.replicas, 2, None);
+        assert!(
+            array(&m["status"]["conditions"])
+                .iter()
+                .any(|x| x["type"] == "RolloutBlocked" && x["status"] == "True")
+        );
+
+        // Next pass immediately creates both rank pods with image A and attempt 0.
+        let create_a = adv(&run(&m, &c, &ns, NOW), &[], &HashMap::new());
+        assert_eq!(create_a.create.len(), 2);
+        for p in &create_a.create {
+            assert_eq!(p["spec"]["containers"][0]["image"], "tessera:a");
+            assert_eq!(ann(p, mp::ANN_ATTEMPT), Some("0"));
+        }
+        let mut back_pods = create_a.create;
+        for p in &mut back_pods {
+            make_running(p);
+        }
+        m["status"] = finished(&m, &mp::image(&m, &c), create_a.replicas, 2, None);
+
+        // Further passes keep the multi-node replica running on A without treating it as outdated.
+        let steady = adv(&run(&m, &c, &ns, NOW), &back_pods, &HashMap::new());
+        assert!(steady.delete.is_empty() && steady.create.is_empty());
+        assert_eq!(steady.replicas[0]["state"], "running");
+        assert_eq!(steady.replicas[0]["goodImage"], "tessera:a");
+        assert!(
+            steady.replicas[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("rdma handshake failed")
+        );
+    }
+
+    #[test]
+    fn blocked_replica_keeps_sibling_replicas_from_rolling_into_bad_image() {
+        let (mut c, ns) = (cluster(), nodes());
+        c["spec"]["engine"]["image"] = json!("tessera:a");
+        let mut m = model(json!({"replicas": 2, "placement": {"nodes": [["a"], ["b"]]}}));
+
+        // Both replicas running on A.
+        let r_a = run(&m, &c, &ns, NOW);
+        let p0_a = live(&r_a, 0, 0, 1, 0, 0, "Running", true, 100);
+        let p1_a = live(&r_a, 1, 0, 1, 0, 0, "Running", true, 100);
+        let out_a = adv(&r_a, &[p0_a.clone(), p1_a.clone()], &HashMap::new());
+        assert_eq!(out_a.replicas[0]["goodImage"], "tessera:a");
+        assert_eq!(out_a.replicas[1]["goodImage"], "tessera:a");
+        m["status"] = finished(&m, &mp::image(&m, &c), out_a.replicas, 1, None);
+
+        // Image changes to B: replica 0 rolls first, replica 1 stays running on A.
+        c["spec"]["engine"]["image"] = json!("tessera:b");
+        let roll0 = adv(
+            &run(&m, &c, &ns, NOW),
+            &[p0_a, p1_a.clone()],
+            &HashMap::new(),
+        );
+        assert_eq!(roll0.delete, vec![("demo-0-0".into(), false)]);
+        m["status"] = finished(&m, &mp::image(&m, &c), roll0.replicas, 1, None);
+
+        let create_b = adv(
+            &run(&m, &c, &ns, NOW),
+            std::slice::from_ref(&p1_a),
+            &HashMap::new(),
+        );
+        assert_eq!(create_b.create.len(), 1);
+        let mut p0_b = create_b.create[0].clone();
+        assert_eq!(p0_b["spec"]["containers"][0]["image"], "tessera:b");
+        m["status"] = finished(&m, &mp::image(&m, &c), create_b.replicas, 1, None);
+
+        // Replica 0 crashes on B -> blocked; replica 1 is untouched.
+        make_crashed(&mut p0_b, "bad weights");
+        let blocked = adv(
+            &run(&m, &c, &ns, NOW),
+            &[p0_b, p1_a.clone()],
+            &HashMap::new(),
+        );
+        assert_eq!(blocked.delete, vec![("demo-0-0".into(), false)]);
+        assert_eq!(blocked.replicas[0]["blocked"]["image"], "tessera:b");
+        assert_eq!(blocked.replicas[1]["state"], "running");
+        m["status"] = finished(&m, &mp::image(&m, &c), blocked.replicas, 1, None);
+
+        // Replica 0 recreates on A and becomes running; replica 1 is NEVER rolled into B.
+        let back0 = adv(
+            &run(&m, &c, &ns, NOW),
+            std::slice::from_ref(&p1_a),
+            &HashMap::new(),
+        );
+        assert!(back0.delete.is_empty());
+        assert_eq!(back0.create.len(), 1);
+        let mut p0_back = back0.create[0].clone();
+        assert_eq!(p0_back["spec"]["containers"][0]["image"], "tessera:a");
+        make_running(&mut p0_back);
+        m["status"] = finished(&m, &mp::image(&m, &c), back0.replicas, 1, None);
+
+        for _ in 0..3 {
+            let steady = adv(
+                &run(&m, &c, &ns, NOW),
+                &[p0_back.clone(), p1_a.clone()],
+                &HashMap::new(),
+            );
+            assert!(steady.delete.is_empty() && steady.create.is_empty());
+            assert_eq!(steady.replicas[0]["state"], "running");
+            assert_eq!(steady.replicas[1]["state"], "running");
+            assert!(
+                steady.replicas[1]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("tessera:a")
+            );
+            m["status"] = finished(&m, &mp::image(&m, &c), steady.replicas, 1, None);
+        }
+
+        // Another update still reaches every replica while the block applies.
+        c["spec"]["imagePullSecrets"] = json!([{"name": "registry"}]);
+        let mut pods = vec![p0_back, p1_a];
+        let mut rolled = vec![];
+        for _ in 0..8 {
+            let out = adv(&run(&m, &c, &ns, NOW), &pods, &HashMap::new());
+            pods.retain(|p| out.delete.iter().all(|(gone, _)| gone != name(p)));
+            rolled.extend(out.delete.into_iter().map(|(gone, _)| gone));
+            for mut p in out.create {
+                assert_eq!(p["spec"]["containers"][0]["image"], "tessera:a");
+                make_running(&mut p);
+                pods.push(p);
+            }
+            m["status"] = finished(&m, &mp::image(&m, &c), out.replicas, 1, None);
+        }
+        assert_eq!(rolled, ["demo-0-0", "demo-1-0"]);
+    }
+
+    #[test]
+    fn an_update_falls_back_from_an_image_that_cannot_be_pulled() {
+        for ranks in [1, 2] {
+            // The status is from an operator that did not record images, and the update is already wanted.
+            let (mut c, ns) = (cluster(), nodes());
+            let on = &["a", "b"][..ranks as usize];
+            let mut m = model(json!({"ranks": ranks, "placement": {"nodes": [on]}}));
+            let old = |k| {
+                let mut p = live(
+                    &run(&m, &c, &ns, NOW),
+                    0,
+                    k,
+                    ranks,
+                    0,
+                    29500,
+                    "Running",
+                    true,
+                    100,
+                );
+                p["metadata"]["annotations"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(mp::ANN_IMAGE);
+                p
+            };
+            let mut pods: Vec<Value> = (0..ranks).map(old).collect();
+            c["spec"]["engine"]["image"] = json!("tessera:2");
+            for _ in 0..2 {
+                let out = adv(&run(&m, &c, &ns, NOW), &pods, &HashMap::new());
+                assert_eq!(out.replicas[0]["goodImage"], "tessera:1");
+                pods = out.create;
+                m["status"] = finished(&m, "tessera:2", out.replicas, ranks, None);
+            }
+            assert_eq!(pods.len(), ranks as usize);
+            for p in &mut pods {
+                p["spec"]["containers"][0]["image"] = json!("mirror/tessera@sha256:2");
+                p["metadata"]["creationTimestamp"] = json!(ts(NOW));
+                p["status"] = json!({"phase": "Pending", "containerStatuses": [{"name": "tessera",
+                    "state": {"waiting": {"reason": "ImagePullBackOff", "message": "not found"}}}]});
+            }
+            let early = adv(&run(&m, &c, &ns, NOW + 60), &pods, &HashMap::new());
+            assert!(early.delete.is_empty() && early.replicas[0].get("blocked").is_none());
+            m["status"] = finished(&m, "tessera:2", early.replicas, ranks, None);
+
+            let late = adv(
+                &run(&m, &c, &ns, NOW + PULL_FAIL_SECS),
+                &pods,
+                &HashMap::new(),
+            );
+            assert_eq!(late.delete.len(), ranks as usize);
+            assert_eq!(late.replicas[0]["blocked"]["image"], "tessera:2");
+            assert_eq!(
+                late.replicas[0]["message"],
+                "tessera:2 failed to start, using tessera:1: Image pull failed (ImagePullBackOff): not found"
+            );
+            m["status"] = finished(&m, "tessera:2", late.replicas, ranks, None);
+            let back = adv(
+                &run(&m, &c, &ns, NOW + PULL_FAIL_SECS),
+                &[],
+                &HashMap::new(),
+            );
+            assert_eq!(back.create.len(), ranks as usize);
+            assert_eq!(
+                back.create[0]["spec"]["containers"][0]["image"],
+                "tessera:1"
+            );
+        }
+    }
+
+    #[test]
+    fn crash_without_good_image_or_on_good_image_fails_as_today() {
+        let (mut c, ns) = (cluster(), nodes());
+        c["spec"]["engine"]["image"] = json!("tessera:a");
+
+        // 1. Single-node crash with no goodImage fails.
+        let m_fresh = model(json!({}));
+        let mut pod_fresh = live(
+            &run(&m_fresh, &c, &ns, NOW),
+            0,
+            0,
+            1,
+            0,
+            0,
+            "Running",
+            false,
+            30,
+        );
+        make_crashed(&mut pod_fresh, "oom");
+        let out_fresh = adv(&run(&m_fresh, &c, &ns, NOW), &[pod_fresh], &HashMap::new());
+        assert_eq!(out_fresh.replicas[0]["state"], "failed");
+        assert_eq!(out_fresh.replicas[0]["reason"], "crashed");
+        assert!(out_fresh.replicas[0].get("blocked").is_none());
+
+        // 2. Single-node crash on goodImage itself fails.
+        let mut m_same = model(json!({}));
+        m_same["status"] = json!({"replicas": [
+            {"index": 0, "startSeq": 1, "goodImage": "tessera:a"}
+        ]});
+        let mut pod_same = live(
+            &run(&m_same, &c, &ns, NOW),
+            0,
+            0,
+            1,
+            0,
+            0,
+            "Running",
+            false,
+            30,
+        );
+        make_crashed(&mut pod_same, "gpu fault");
+        let out_same = adv(&run(&m_same, &c, &ns, NOW), &[pod_same], &HashMap::new());
+        assert_eq!(out_same.replicas[0]["state"], "failed");
+        assert_eq!(out_same.replicas[0]["reason"], "crashed");
+        assert_eq!(
+            out_same.replicas[0]["message"],
+            "the engine keeps crashing: gpu fault"
+        );
+        assert!(out_same.replicas[0].get("blocked").is_none());
+
+        // 3. Multi-node failure on goodImage itself after MAX_ATTEMPTS fails.
+        let mut m_multi = model(json!({"ranks": 2, "placement": {"nodes": [["a", "b"]]}}));
+        m_multi["status"] = json!({"replicas": [
+            {"index": 0, "startSeq": 1, "peerPort": 29500, "attempts": MAX_ATTEMPTS,
+             "goodImage": "tessera:a"}
+        ]});
+        let r_m = run(&m_multi, &c, &ns, NOW);
+        let p0 = live(&r_m, 0, 0, 2, MAX_ATTEMPTS, 29500, "Running", false, 30);
+        let p1 = live(&r_m, 0, 1, 2, MAX_ATTEMPTS, 29500, "Failed", false, 30);
+        let out_multi = adv(&r_m, &[p0, p1], &HashMap::new());
+        assert_eq!(out_multi.replicas[0]["state"], "failed");
+        assert_eq!(out_multi.replicas[0]["reason"], "rank_exit");
+        assert!(out_multi.replicas[0].get("blocked").is_none());
     }
 }

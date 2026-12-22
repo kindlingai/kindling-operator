@@ -27,6 +27,8 @@ pub const ANN_ATTEMPT: &str = "kindlingai.dev/attempt";
 pub const ANN_PORT: &str = "kindlingai.dev/port";
 pub const ANN_PEER_PORT: &str = "kindlingai.dev/peer-port";
 pub const ANN_HASH: &str = "kindlingai.dev/spec-hash";
+/// The engine image the pod was made for.
+pub const ANN_IMAGE: &str = "kindlingai.dev/image";
 pub const ANN_HOST_MEMORY_BYTES: &str = "kindlingai.dev/host-memory-bytes";
 
 pub fn pod_name(model: &str, replica: u32, rank: u32) -> String {
@@ -202,6 +204,25 @@ pub fn image(model: &Value, cluster: &Value) -> String {
         .to_string()
 }
 
+/// The block that any replica of `model` recorded for the `wanted` image at the current `startSeq`.
+pub fn rollout_blocked<'a>(model: &'a Value, wanted: &str) -> Option<&'a Value> {
+    let seq = model["spec"]["startSeq"].as_u64().unwrap_or(1);
+    crate::array(&model["status"]["replicas"])
+        .iter()
+        .filter(|r| r["startSeq"] == seq)
+        .map(|r| &r["blocked"])
+        .find(|b| str_at(b, "/image") == Some(wanted))
+}
+
+/// The image one replica runs. A block on any replica keeps the others on their working image too.
+fn replica_image(model: &Value, replica: Option<&Value>, cluster: &Value) -> String {
+    let wanted = image(model, cluster);
+    match replica.and_then(|r| str_at(r, "/goodImage")) {
+        Some(good) if rollout_blocked(model, &wanted).is_some() => good.to_string(),
+        _ => wanted,
+    }
+}
+
 /// The release in an engine image's tag; `None` for a digest-only or non-semver tag.
 pub fn engine_version(image: &str) -> Option<semver::Version> {
     let (_, tag) = image.split('@').next()?.rsplit_once(':')?;
@@ -333,7 +354,7 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
     let rdma = str_at(i.class, "/rdma/resourceName");
     let state_path = str_at(i.class, "/stateHostPath").unwrap_or("/var/lib/kindling");
     let store_path = str_at(i.class, "/storeHostPath").unwrap_or("/var/lib/model-loader");
-    let image = image(i.model, i.cluster);
+    let image = replica_image(i.model, i.replica_status, i.cluster);
 
     let v = variant_of(i.model, i.replica_status);
 
@@ -556,7 +577,8 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
     if let Some(real_name) = name_override {
         pod["metadata"]["name"] = json!(real_name);
     }
-    // Capture the end of the engine log on error without restarting existing pods on upgrade.
+    // These two are set after the hash, so that an upgrade does not restart running pods.
+    pod["metadata"]["annotations"][ANN_IMAGE] = json!(image);
     pod["spec"]["containers"][0]["terminationMessagePolicy"] = json!("FallbackToLogsOnError");
     // Scrape authentication is selected by mutable metadata, not a pod restart.
     if i.model["metadata"]["labels"][LABEL_OWNER] == OWNER_PORTAL {
@@ -1087,10 +1109,9 @@ mod tests {
             "FallbackToLogsOnError"
         );
         let mut without = p.clone();
-        without["metadata"]["annotations"]
-            .as_object_mut()
-            .unwrap()
-            .remove(ANN_HASH);
+        let annotations = without["metadata"]["annotations"].as_object_mut().unwrap();
+        annotations.remove(ANN_HASH);
+        annotations.remove(ANN_IMAGE);
         without["spec"]["containers"][0]
             .as_object_mut()
             .unwrap()
