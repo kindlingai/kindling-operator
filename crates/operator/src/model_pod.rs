@@ -556,6 +556,8 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
     if let Some(real_name) = name_override {
         pod["metadata"]["name"] = json!(real_name);
     }
+    // Capture the end of the engine log on error without restarting existing pods on upgrade.
+    pod["spec"]["containers"][0]["terminationMessagePolicy"] = json!("FallbackToLogsOnError");
     // Scrape authentication is selected by mutable metadata, not a pod restart.
     if i.model["metadata"]["labels"][LABEL_OWNER] == OWNER_PORTAL {
         pod["metadata"]["labels"][LABEL_OWNER] = json!(OWNER_PORTAL);
@@ -1067,6 +1069,33 @@ mod tests {
             manual["metadata"]["annotations"][ANN_HASH],
             portal["metadata"]["annotations"][ANN_HASH]
         );
+    }
+
+    #[test]
+    fn termination_message_policy_does_not_change_pod_hash() {
+        let model = json!({"metadata": {"name": "m"}, "spec": {"recipe": {"toml": "x"}}});
+        let p = pod(&input(
+            &model,
+            &cluster(),
+            &class(json!({})),
+            &node("n", true),
+            0,
+            1,
+        ));
+        assert_eq!(
+            p["spec"]["containers"][0]["terminationMessagePolicy"],
+            "FallbackToLogsOnError"
+        );
+        let mut without = p.clone();
+        without["metadata"]["annotations"]
+            .as_object_mut()
+            .unwrap()
+            .remove(ANN_HASH);
+        without["spec"]["containers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("terminationMessagePolicy");
+        assert_eq!(p["metadata"]["annotations"][ANN_HASH], hash(&without));
     }
 
     #[test]
