@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.40](https://github.com/kindlingai/kindling-operator/compare/v0.3.39...v0.3.40) (2026-12-23)
+
+
+### Features
+
+* **operator:** read recipes as JSON beside TOML ([#125](https://github.com/kindlingai/kindling-operator/issues/125)) ([5a83d30](https://github.com/kindlingai/kindling-operator/commit/5a83d302c4f66025a9382c8d6fc775bc74300368))
+
 ## [0.3.39](https://github.com/kindlingai/kindling-operator/compare/v0.3.38...v0.3.39) (2026-12-23)
 
 
