@@ -91,7 +91,8 @@ See [model-store.md](model-store.md). Spec: `source` (`huggingFace.repo` alone, 
 
 | Field | Default | |
 |---|---|---|
-| `recipe.toml` | required | A Tessera recipe, validated by `kindling::recipe::validate_recipe`; its `[weights]` must pin a commit. |
+| `recipe.json` | one of `json` and `toml` | A Tessera recipe as a schema v2 `model.json` text with exactly one variant and nothing left to resolve, validated by `kindling::recipe::validate_recipe`; its `weights` must pin a commit. A JSON recipe has its profile applied already, so `profile` is ignored with it. Engine images tagged older than 0.8.20 re-size the KV a `model.json` states: they need `toml` too, and `json` alone is rejected as `invalid_recipe` for them. |
+| `recipe.toml` | one of `json` and `toml` | The old format, still accepted: a Tessera recipe in TOML. With both fields, pods read the `json` on engine images of 0.8.20 or later and the `toml` otherwise, and only the `toml` decides whether a running pod is current. |
 | `workload` | `llm` | `llm`, `embed`, `image`, `transcribe`, `diarize`, `speech`, `detect`, `live`. See [Live Voice](#live-voice). |
 | `servedModelName` | recipe's | Else the recipe's `served_model_name`, its `name`, or the object name. |
 | `knobs` | | `maxModelLen`, `slots`, `kvCacheTokens`, `defaultReasoningEffort` (passed as `--default-reasoning-effort`; tesserax checks it against the model's chat template). |
@@ -115,7 +116,7 @@ See [model-store.md](model-store.md). Spec: `source` (`huggingFace.repo` alone, 
 | `extraArgs`, `env` | `[]` | Extra `tesserax serve` flags and container env. |
 | `variants` | `[]` | Ordered hardware variants `{name, recipe, memoryBytes, hostMemoryBytes, profile, knobs, match, minTesserax}` for floating `Auto` deployments across architectures (supports `match.sharesHostMemory`, multi-rank homogeneous `(class, rdma_net)` groups, `live` workloads, and canonical v2 names containing `/` and `:`). Empty uses the top-level fields; `Manual` placement rejects non-empty `variants`. |
 
-Rendered objects: ConfigMap `<model>-recipe` (with `recipe.toml` and one key per variant when `variants` is set), Service `<model>` (port 8080 to the serving pod) and pods `<model>-<replica>-<rank>`, owned by the model. Single-box pods restart in place and are probed on `GET /health` (startup window 6 h, since the port is closed while weights are fetched); a multi-box rank pod uses the host network, a peer port in 29500 to 29599 (HTTP is peer port plus 100) and restarts as a unit, with backoff `0, 2, 4, 8, 16, 32` s and failure `rank_exit` after 5 attempts. Only the head rank carries `kindlingai.dev/serving=true`, so the Service reaches it alone.
+Rendered objects: ConfigMap `<model>-recipe` (with `model.json` and `recipe.toml`, whichever are set, and the same per variant when `variants` is set; each pod mounts exactly one of them, as `tesserax --recipe` reads `recipe.toml` first), Service `<model>` (port 8080 to the serving pod) and pods `<model>-<replica>-<rank>`, owned by the model. Single-box pods restart in place and are probed on `GET /health` (startup window 6 h, since the port is closed while weights are fetched); a multi-box rank pod uses the host network, a peer port in 29500 to 29599 (HTTP is peer port plus 100) and restarts as a unit, with backoff `0, 2, 4, 8, 16, 32` s and failure `rank_exit` after 5 attempts. Only the head rank carries `kindlingai.dev/serving=true`, so the Service reaches it alone.
 
 Status: `replicas[]` (`index`, `startSeq`, `state`, `reason`, `message`, `attempts`, `endpoint`, `peerPort`, `variant`, `goodImage`, `blocked` with `image` and `message`, `ranks[]` with `rank`, `node`, `pod`, `instanceId`, `state`, `progress`, `residentBytes`, `loadSeconds`, and `next` while an HA replacement is in flight: `reason` in `update`, `restart`, `move`, `rebalance`, `startSeq`, `state`, `message`, `variant`, `ranks[]`), `readyReplicas`, `stickySessions` (set automatically by the operator when a prompt-cache-sensitive `llm` or `live` model scales to `replicas > 1`, enabling cache-aware sticky routing in `kindling-gateway` and `ClientIP` session affinity on the model Service), and conditions `Ready`, `Placed`, `RolloutBlocked`. `state` and `reason` are `kindling::proto::InstanceState` and `InstanceReason` values: `pending`, `fetching`, `armed`, `loading`, `running`, `stopped`, `failed`, with reasons such as `no_fit`, `crashed`, `rank_exit` and the operator's own `no_free_port`.
 
@@ -148,22 +149,21 @@ spec:
   knobs: {slots: 2, maxModelLen: 4096}
   placement: {nodes: [[spark-1]]}
   recipe:
-    toml: |
-      name = "talk"
-      [weights]
-      hf = "owner/llm@0123456789abcdef0123456789abcdef01234567"
-      [weights.extra]
-      asr = "owner/asr@1111111111111111111111111111111111111111"
-      tts = "owner/tts@2222222222222222222222222222222222222222"
-      [serve]
-      task = "live"
+    json: |
+      {"schema": "2.0.1", "kind": "model",
+       "model": {"id": "talk", "title": "talk", "workload": "live", "default_model_name": "talk"},
+       "variants": [{"name": "default",
+         "weights": {"hf": "owner/llm@0123456789abcdef0123456789abcdef01234567",
+                     "extra": {"asr": "owner/asr@1111111111111111111111111111111111111111",
+                               "tts": "owner/tts@2222222222222222222222222222222222222222"}},
+         "serve": {"task": "live"}}]}
 ```
 
 A model that fails validation gets `Ready=False` and creates nothing. Reasons:
 
 | Reason | Cause |
 |---|---|
-| `invalid_recipe` | Bad recipe, knobs, profile or workload; `Manual` node lists not matching `replicas` x `ranks` or repeating a node; a named node that is not a joined `KindlingNode`; `ranks > 1` with mentat disabled; `ranks > 16`; ring outside 2 to 4 ranks; `Auto` without `memoryBytes`; a `live` workload that breaks the [Live Voice](#live-voice) rules; `variants` with `Manual` placement or invalid variant entries; P2P-only active weights when `modelStore.p2p.enabled` is `false`. |
+| `invalid_recipe` | Bad recipe (or neither `recipe.json` nor `recipe.toml`; `recipe.json` alone on an engine image tagged older than 0.8.20), knobs, profile or workload; `Manual` node lists not matching `replicas` x `ranks` or repeating a node; a named node that is not a joined `KindlingNode`; `ranks > 1` with mentat disabled; `ranks > 16`; ring outside 2 to 4 ranks; `Auto` without `memoryBytes`; a `live` workload that breaks the [Live Voice](#live-voice) rules; `variants` with `Manual` placement or invalid variant entries; P2P-only active weights when `modelStore.p2p.enabled` is `false`. |
 | `storage_unavailable` | Check the model condition, claim, access modes and storage class. |
 | `missing_speech_codec` | Pin the Qwen3-TTS tokenizer in `weights.extra.codec_path`. Applies to a Qwen3-TTS `hf` and to a `weights.extra.tts` of a live recipe. |
 | `node_not_joined` | A previously assigned manual node left the cluster. Its replica waits for it to rejoin. |

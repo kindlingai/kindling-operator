@@ -14,15 +14,13 @@ use std::{
 
 use futures::future::BoxFuture;
 use k8s_openapi::api::core::v1::Secret;
-use kindling_api::{
-    KindlingModel, LABEL_DEPLOYMENT_ID, LABEL_OWNER, ModelStatus, OWNER_PORTAL, resolve_weights,
-};
+use kindling_api::{KindlingModel, LABEL_DEPLOYMENT_ID, LABEL_OWNER, ModelStatus, OWNER_PORTAL};
 use kindling_core::{
     proto::{
         ApiKeyEntry, DecodedApiKey, DesiredSettings, HealthInstance, InstanceState, RouterSpec,
         decode_api_keys,
     },
-    recipe::validate_recipe,
+    recipe::{parse_recipe, resolve_weights, validate_recipe},
 };
 use kindling_proxy::{RouteTable, Upstream};
 use kube::{ResourceExt, runtime::reflector::Store};
@@ -126,7 +124,7 @@ impl KubeRouteTable {
                     card: realtime_card_for(
                         m.spec.workload.as_str(),
                         m.spec.realtime,
-                        &m.spec.recipe.toml,
+                        m.spec.recipe.text(),
                         m.spec.profile.as_deref(),
                     ),
                     variant_cards: m
@@ -139,7 +137,7 @@ impl KubeRouteTable {
                                 realtime_card_for(
                                     m.spec.workload.as_str(),
                                     m.spec.realtime,
-                                    &v.recipe.toml,
+                                    v.recipe.text(),
                                     v.profile.as_deref(),
                                 ),
                             )
@@ -348,7 +346,7 @@ fn merge_model_card(
 fn realtime_card_for(
     workload: &str,
     realtime: bool,
-    recipe_toml: &str,
+    recipe: &str,
     profile: Option<&str>,
 ) -> Option<serde_json::Value> {
     if !realtime
@@ -359,7 +357,7 @@ fn realtime_card_for(
     {
         return None;
     }
-    let recipe = recipe_toml.parse::<toml::Table>().ok()?;
+    let recipe = parse_recipe(recipe).ok()?;
     let active_profile = profile.filter(|p| !p.is_empty()).or_else(|| {
         recipe
             .get("default_profile")?
@@ -384,7 +382,7 @@ fn served_name(m: &KindlingModel) -> String {
     Some(m.spec.served_model_name.clone())
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            let r = validate_recipe(&m.spec.recipe.toml).ok()?;
+            let r = validate_recipe(m.spec.recipe.text()).ok()?;
             r.served_model_name.or(r.name)
         })
         .unwrap_or_else(|| m.name_any())
@@ -892,7 +890,7 @@ mod tests {
             m.spec.workload = serde_json::from_value(json!(workload)).unwrap();
             m.spec.realtime = true;
             m.spec.served_model_name = name.into();
-            m.spec.recipe.toml = toml;
+            m.spec.recipe.toml = Some(toml);
             m
         };
         let t = Arc::new(KubeRouteTable::new(
@@ -1376,5 +1374,26 @@ mod tests {
         assert_eq!(resolved_asr["diarize"], true);
         assert_eq!(resolved_asr["realtime"], true);
         assert_eq!(resolved_asr["transcribe"], true);
+    }
+
+    #[test]
+    fn json_recipe_alone_gives_the_same_card_and_served_name() {
+        let json = |extra: &str| {
+            format!(
+                r#"{{"schema":"2.0.1","kind":"model","model":{{"id":"demo"}},"variants":[{{"name":"k",
+                "weights":{{"hf":"kindlingai/demo@{0}"{extra}}}}}]}}"#,
+                "0123456789abcdef0123456789abcdef01234567"
+            )
+        };
+        let tts = format!(
+            r#","extra":{{"tts":"demo/tts@{0}"}}"#,
+            "0123456789abcdef0123456789abcdef01234567"
+        );
+        let card = realtime_card_for("live", true, &json(&tts), None).expect("live card");
+        assert_eq!(card["speech"], true);
+        let mut m = model("only-json", json!({}));
+        m.spec.recipe.toml = None;
+        m.spec.recipe.json = Some(json(""));
+        assert_eq!(served_name(&m), "demo");
     }
 }

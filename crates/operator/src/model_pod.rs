@@ -3,6 +3,11 @@
 
 use kindling_core::guard::{CGROUP_EXTRA_BYTES, knob_args, mentat_cluster_args};
 use kindling_core::proto::InstanceKnobs;
+use kindling_core::recipe::{
+    MIN_TESSERAX_JSON_RECIPE, engine_at_least, is_json_recipe, parse_recipe, pick_recipe,
+    recipe_file_name,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -30,6 +35,8 @@ pub const ANN_HASH: &str = "kindlingai.dev/spec-hash";
 /// The engine image the pod was made for.
 pub const ANN_IMAGE: &str = "kindlingai.dev/image";
 pub const ANN_HOST_MEMORY_BYTES: &str = "kindlingai.dev/host-memory-bytes";
+/// What the pod hash saw of the recipe, and the hash of the JSON text, as a [`RecipeRecord`].
+pub const ANN_RECIPE: &str = "kindlingai.dev/recipe";
 
 pub fn pod_name(model: &str, replica: u32, rank: u32) -> String {
     format!("{model}-{replica}-{rank}")
@@ -61,12 +68,13 @@ pub fn valid_variant_name(s: &str) -> bool {
         && s.split('/').all(|seg| !matches!(seg, "" | "." | ".."))
 }
 
-/// ConfigMap data key for one variant's recipe TOML.
+/// ConfigMap data key for one variant's recipe TOML, or its JSON when `json`.
 /// Canonical v2 IDs containing `/` or `:` use disjoint `v2-<sanitized>-<sha256_16>.toml` keys so
 /// they stay valid Kubernetes ConfigMap keys and never collide with legacy `variant-<name>.toml`.
-pub fn recipe_key(variant: &str) -> String {
+pub fn recipe_key(variant: &str, json: bool) -> String {
+    let ext = if json { "json" } else { "toml" };
     if !variant.contains(['/', ':']) {
-        return format!("variant-{variant}.toml");
+        return format!("variant-{variant}.{ext}");
     }
     let sanitized: String = variant
         .chars()
@@ -79,24 +87,113 @@ pub fn recipe_key(variant: &str) -> String {
         })
         .collect();
     let digest = hex::encode(&Sha256::digest(variant.as_bytes())[..8]);
-    format!("v2-{sanitized}-{digest}.toml")
+    format!("v2-{sanitized}-{digest}.{ext}")
 }
 
 /// Effective recipe fields for one replica (falls back to the top-level spec fields when
 /// `spec.variants` is empty or the replica has no variant yet).
 pub struct EffectiveVariant<'a> {
     pub name: Option<&'a str>,
-    pub recipe_toml: &'a Value,
+    /// The `recipe` object, with `toml` and `json`.
+    pub recipe: &'a Value,
     pub profile: Option<&'a str>,
     pub knobs: &'a Value,
     pub memory_bytes: Option<u64>,
     pub host_memory_bytes: Option<u64>,
 }
 
+/// The `(toml, json)` texts of a `recipe` object, empty when absent.
+pub fn texts(recipe: &Value) -> (&str, &str) {
+    let text = |k: &str| recipe[k].as_str().unwrap_or_default();
+    (text("toml"), text("json"))
+}
+
 impl<'a> EffectiveVariant<'a> {
     pub fn toml(&self) -> &'a str {
-        self.recipe_toml.as_str().unwrap_or_default()
+        texts(self.recipe).0
     }
+
+    pub fn json(&self) -> &'a str {
+        texts(self.recipe).1
+    }
+
+    /// The text to parse: see [`kindling_api::recipe_text`].
+    pub fn text(&self) -> &'a str {
+        let (toml, json) = texts(self.recipe);
+        kindling_api::recipe_text(toml, json)
+    }
+}
+
+/// Hash of a JSON recipe over what it says, not its bytes: Portal writes the text at send time, so
+/// key order, a title or a note may change with no change to the recipe. Falls back to the text
+/// when it does not parse. The tables are sorted maps (no `preserve_order`), so key order is gone.
+pub fn json_hash(text: &str) -> String {
+    match parse_recipe(text)
+        .ok()
+        .and_then(|t| serde_json::to_value(t).ok())
+    {
+        Some(parsed) => hash(&parsed),
+        None => hash(&json!(text)),
+    }
+}
+
+/// The parts of a pod's hash that come from its recipe. Pods are never rolled for a change of
+/// recipe format, so this is what the hash sees while a recipe is sent as TOML, as TOML with
+/// JSON, or as JSON alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipeId {
+    /// Hash of the recipe TOML, or of the JSON when there is no TOML.
+    pub hash: String,
+    pub profile: Option<String>,
+    /// ConfigMap key of the variant's TOML when it is not the top-level recipe.
+    pub key: Option<String>,
+}
+
+impl RecipeId {
+    pub fn of(model: &Value, v: &EffectiveVariant) -> Self {
+        let (toml, json) = texts(&model["spec"]["recipe"]);
+        let top_text = kindling_api::recipe_text(toml, json);
+        RecipeId {
+            // The TOML is hashed as text, as pods in the field carry it.
+            hash: match v.toml().is_empty() {
+                true => json_hash(v.json()),
+                false => hash(&v.recipe["toml"]),
+            },
+            profile: v.profile.map(String::from),
+            key: v
+                .name
+                .filter(|_| v.text() != top_text)
+                .map(|n| recipe_key(n, false)),
+        }
+    }
+}
+
+/// [`ANN_RECIPE`] of a pod: the id its hash was made with next to the hash of its JSON, so a
+/// recipe sent as JSON alone is known to be the one the pod runs.
+#[derive(Serialize, Deserialize)]
+pub struct RecipeRecord {
+    pub json: String,
+    pub id: RecipeId,
+}
+
+impl RecipeRecord {
+    pub fn of(v: &EffectiveVariant, id: &RecipeId) -> Option<Self> {
+        (!v.json().is_empty()).then(|| RecipeRecord {
+            json: json_hash(v.json()),
+            id: id.clone(),
+        })
+    }
+
+    pub fn of_pod(pod: &Value) -> Option<Self> {
+        serde_json::from_str(pod["metadata"]["annotations"][ANN_RECIPE].as_str()?).ok()
+    }
+}
+
+/// Whether `image` is known to run a `tesserax` too old to keep the KV a `model.json` states. A
+/// digest-only or non-semver tag is not known; a pre-release is older, as for `live`.
+pub fn json_recipe_too_old(image: &str) -> bool {
+    engine_version(image)
+        .is_some_and(|v| !engine_at_least(&v.to_string(), MIN_TESSERAX_JSON_RECIPE))
 }
 
 /// Minimum host memory request applied to discrete-GPU pods with an explicit positive
@@ -122,7 +219,7 @@ pub fn variant_of<'a>(model: &'a Value, replica: Option<&Value>) -> EffectiveVar
     {
         return EffectiveVariant {
             name: v["name"].as_str(),
-            recipe_toml: &v["recipe"]["toml"],
+            recipe: &v["recipe"],
             profile: v["profile"].as_str().filter(|p| !p.is_empty()),
             knobs: &v["knobs"],
             memory_bytes: v["memoryBytes"].as_u64().filter(|b| *b > 0),
@@ -131,7 +228,7 @@ pub fn variant_of<'a>(model: &'a Value, replica: Option<&Value>) -> EffectiveVar
     }
     EffectiveVariant {
         name: None,
-        recipe_toml: &model["spec"]["recipe"]["toml"],
+        recipe: &model["spec"]["recipe"],
         profile: str_at(model, "/spec/profile"),
         knobs: &model["spec"]["knobs"],
         memory_bytes: u64_at(model, "/spec/memoryBytes"),
@@ -148,7 +245,7 @@ pub struct PodIn<'a> {
     pub class: &'a Value,
     /// The `KindlingNode` this rank is pinned to.
     pub node: &'a Value,
-    pub recipe_hash: &'a str,
+    pub recipe: &'a RecipeId,
     pub replica: u32,
     pub rank: u32,
     pub ranks: u32,
@@ -231,16 +328,26 @@ pub fn engine_version(image: &str) -> Option<semver::Version> {
 
 pub fn recipe_configmap(model: &Value, ns: &str) -> Value {
     let m = name(model);
+    // Both texts when both are set: each pod mounts the one its engine reads.
     let mut data = Map::new();
-    data.insert(
+    let mut put = |toml_key: String, json_key: String, recipe: &Value| {
+        for (key, text) in [(toml_key, &recipe["toml"]), (json_key, &recipe["json"])] {
+            if let Some(text) = text.as_str().filter(|t| !t.is_empty()) {
+                data.insert(key, json!(text));
+            }
+        }
+    };
+    put(
         "recipe.toml".into(),
-        json!(str_at(model, "/spec/recipe/toml").unwrap_or_default()),
+        "model.json".into(),
+        &model["spec"]["recipe"],
     );
     for v in crate::array(&model["spec"]["variants"]) {
         if let Some(vname) = v["name"].as_str().filter(|s| !s.is_empty()) {
-            data.insert(
-                recipe_key(vname),
-                json!(v["recipe"]["toml"].as_str().unwrap_or_default()),
+            put(
+                recipe_key(vname, false),
+                recipe_key(vname, true),
+                &v["recipe"],
             );
         }
     }
@@ -273,10 +380,17 @@ pub fn service(model: &Value, ns: &str) -> Value {
 }
 
 /// `tesserax` arguments of one rank.
-fn args(i: &PodIn, v: &EffectiveVariant, port: u16, multi: bool, key_args: &[&str]) -> Vec<String> {
+fn args(
+    i: &PodIn,
+    v: &EffectiveVariant,
+    profile: Option<&str>,
+    port: u16,
+    multi: bool,
+    key_args: &[&str],
+) -> Vec<String> {
     let mut a: Vec<String> = vec!["--recipe".into(), "/recipe".into()];
     // Like the daemon, the profile leads the verb.
-    if let Some(p) = v.profile {
+    if let Some(p) = profile {
         a.extend(["--profile".into(), p.into()]);
     }
     a.extend(["serve", "--host", "0.0.0.0", "--port"].map(String::from));
@@ -382,20 +496,19 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
     }
     env.extend(list_at(i.model, "/spec/env"));
 
-    let recipe_volume = match v.name {
-        Some(vname) if v.toml() != str_at(i.model, "/spec/recipe/toml").unwrap_or_default() => {
-            json!({
-                "name": "recipe",
-                "configMap": {
-                    "name": recipe_name(model),
-                    "items": [{"key": recipe_key(vname), "path": "recipe.toml"}],
-                }
-            })
-        }
-        _ => json!({"name": "recipe", "configMap": {"name": recipe_name(model)}}),
+    // What the hash sees: the recipe as TOML. `recipe_volume` below is what the pod mounts.
+    let hashed_volume = match &i.recipe.key {
+        Some(key) => json!({
+            "name": "recipe",
+            "configMap": {
+                "name": recipe_name(model),
+                "items": [{"key": key, "path": "recipe.toml"}],
+            }
+        }),
+        None => json!({"name": "recipe", "configMap": {"name": recipe_name(model)}}),
     };
     let mut volumes = vec![
-        recipe_volume,
+        hashed_volume,
         json!({"name": "store", "hostPath": {"path": store_path, "type": "DirectoryOrCreate"}}),
         json!({"name": "cache", "hostPath": {"path": format!("{state_path}/cache"), "type": "DirectoryOrCreate"}}),
     ];
@@ -471,7 +584,7 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
     }
     let mut container = json!({
         "name": "tessera", "image": image,
-        "args": args(i, &v, port, multi, key_args),
+        "args": args(i, &v, i.recipe.profile.as_deref(), port, multi, key_args),
         "env": env, "volumeMounts": mounts,
         "resources": {"requests": requests, "limits": limits},
     });
@@ -509,7 +622,7 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
     }
     let mut annotations = json!({
         ANN_NODE: node, ANN_START_SEQ: i.start_seq.to_string(), ANN_ATTEMPT: i.attempt.to_string(),
-        ANN_PORT: port.to_string(), "kindlingai.dev/recipe-hash": i.recipe_hash,
+        ANN_PORT: port.to_string(), "kindlingai.dev/recipe-hash": i.recipe.hash,
     });
     if multi {
         annotations[ANN_PEER_PORT] = json!(i.peer_port.to_string());
@@ -577,9 +690,30 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
     if let Some(real_name) = name_override {
         pod["metadata"]["name"] = json!(real_name);
     }
-    // These two are set after the hash, so that an upgrade does not restart running pods.
+    // These are set after the hash, so that an upgrade does not restart running pods.
     pod["metadata"]["annotations"][ANN_IMAGE] = json!(image);
     pod["spec"]["containers"][0]["terminationMessagePolicy"] = json!("FallbackToLogsOnError");
+    if let Some(record) = RecipeRecord::of(&v, i.recipe) {
+        pod["metadata"]["annotations"][ANN_RECIPE] = json!(json!(record).to_string());
+    }
+    // The recipe the engine reads. A pod mounts one file, as `tesserax` reads `recipe.toml` first.
+    let tag = engine_version(&image)
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let json = (!v.json().is_empty()).then_some(v.json());
+    let (text, profile) = pick_recipe(v.toml(), json, i.recipe.profile.as_deref(), &tag);
+    let file = recipe_file_name(text);
+    let key = match v.name {
+        Some(n) if texts(v.recipe) != texts(&i.model["spec"]["recipe"]) => {
+            recipe_key(n, is_json_recipe(text))
+        }
+        _ => file.into(),
+    };
+    pod["spec"]["volumes"][0] = json!({
+        "name": "recipe",
+        "configMap": {"name": recipe_name(model), "items": [{"key": key, "path": file}]},
+    });
+    pod["spec"]["containers"][0]["args"] = json!(args(i, &v, profile, port, multi, key_args));
     // Scrape authentication is selected by mutable metadata, not a pod restart.
     if i.model["metadata"]["labels"][LABEL_OWNER] == OWNER_PORTAL {
         pod["metadata"]["labels"][LABEL_OWNER] = json!(OWNER_PORTAL);
@@ -620,7 +754,7 @@ mod tests {
             cluster,
             class,
             node,
-            recipe_hash: "r",
+            recipe: recipe_id(model, None),
             replica: 0,
             rank,
             ranks,
@@ -629,6 +763,14 @@ mod tests {
             peer_port: if ranks > 1 { 29501 } else { 0 },
             head_addr: "10.0.0.9",
         }
+    }
+
+    /// A fixed hash, so pinned pod hashes keep checking that the pod itself is unchanged.
+    fn recipe_id(model: &Value, replica: Option<&Value>) -> &'static RecipeId {
+        Box::leak(Box::new(RecipeId {
+            hash: "r".into(),
+            ..RecipeId::of(model, &variant_of(model, replica))
+        }))
     }
 
     fn args_of(p: &Value) -> Vec<&str> {
@@ -761,7 +903,116 @@ mod tests {
         let changed = json!({"metadata": {"name": "m"}, "spec": {"recipe": {"toml": "x"},
             "profile": "ctx-32k", "knobs": {"slots": 2, "defaultReasoningEffort": "high"}}});
         other.model = &changed;
+        other.recipe = recipe_id(&changed, None);
         assert_ne!(pod(&other)["metadata"]["annotations"][ANN_HASH], before);
+    }
+
+    /// The recipe file and arguments of a pod of `model` on engine image `image`.
+    fn recipe_mount(model: &Value, image: &str) -> (Value, Vec<String>) {
+        let mut model = model.clone();
+        model["spec"]["image"] = json!(image);
+        let (cl, cluster, n) = (class(json!({})), cluster(), node("n", true));
+        let p = pod(&input(&model, &cluster, &cl, &n, 0, 1));
+        let args = args_of(&p).iter().map(|a| a.to_string()).collect();
+        (p["spec"]["volumes"][0]["configMap"]["items"].clone(), args)
+    }
+
+    #[test]
+    fn each_pod_mounts_the_one_recipe_file_its_engine_reads() {
+        let both = json!({"metadata": {"name": "m"}, "spec": {"profile": "fast",
+            "recipe": {"toml": "name = \"m\"\n", "json": "{\"schema\":\"2.0.1\"}"}}});
+        let cm = recipe_configmap(&both, "ns");
+        assert_eq!(cm["data"]["recipe.toml"], "name = \"m\"\n");
+        assert_eq!(cm["data"]["model.json"], "{\"schema\":\"2.0.1\"}");
+
+        let toml = json!([{"key": "recipe.toml", "path": "recipe.toml"}]);
+        let json = json!([{"key": "model.json", "path": "model.json"}]);
+        let has_profile = |a: &[String]| a.windows(2).any(|w| w == ["--profile", "fast"]);
+        // The engine reads `model.json` from 0.8.20; older, digest-only and pre-release images
+        // keep reading the TOML, with its profile.
+        for (image, items) in [
+            ("tessera:0.8.20", &json),
+            ("tessera:0.9.0", &json),
+            ("tessera:0.8.19", &toml),
+            ("tessera:0.8.20-rc.1", &toml),
+            ("tessera@sha256:abc", &toml),
+            ("tessera:latest", &toml),
+        ] {
+            let (got, args) = recipe_mount(&both, image);
+            assert_eq!(
+                (&got, has_profile(&args)),
+                (items, items == &toml),
+                "{image}"
+            );
+        }
+
+        // JSON alone is read from wherever the engine is.
+        let only = json!({"metadata": {"name": "m"}, "spec": {"profile": "fast",
+            "recipe": {"json": "{}"}}});
+        let cm = recipe_configmap(&only, "ns");
+        assert!(cm["data"].get("recipe.toml").is_none());
+        for image in ["tessera:0.8.20", "tessera@sha256:abc"] {
+            let (got, args) = recipe_mount(&only, image);
+            assert_eq!((&got, has_profile(&args)), (&json, false), "{image}");
+        }
+    }
+
+    #[test]
+    fn a_variant_with_its_own_json_mounts_its_own_key() {
+        let model = json!({"metadata": {"name": "m"}, "spec": {
+        "recipe": {"toml": "a", "json": "{\"a\":1}"},
+        "variants": [
+            {"name": "same", "recipe": {"toml": "a", "json": "{\"a\":1}"}},
+            {"name": "other", "recipe": {"toml": "b", "json": "{\"b\":1}"}},
+        ]}});
+        let cm = recipe_configmap(&model, "ns");
+        assert_eq!(cm["data"]["variant-other.json"], "{\"b\":1}");
+        assert_eq!(cm["data"]["variant-other.toml"], "b");
+        let (cl, cluster, n) = (class(json!({})), cluster(), node("n", true));
+        let mount = |variant: &str, image: &str| {
+            let (rep, mut model) = (json!({"variant": variant}), model.clone());
+            model["spec"]["image"] = json!(image);
+            let mut i = input(&model, &cluster, &cl, &n, 0, 1);
+            i.replica_status = Some(&rep);
+            i.recipe = recipe_id(&model, i.replica_status);
+            pod(&i)["spec"]["volumes"][0]["configMap"]["items"].clone()
+        };
+        assert_eq!(
+            mount("other", "tessera:0.8.20"),
+            json!([{"key": "variant-other.json", "path": "model.json"}])
+        );
+        assert_eq!(
+            mount("other", "tessera:0.8.19"),
+            json!([{"key": "variant-other.toml", "path": "recipe.toml"}])
+        );
+        assert_eq!(
+            mount("same", "tessera:0.8.20"),
+            json!([{"key": "model.json", "path": "model.json"}])
+        );
+    }
+
+    #[test]
+    fn the_hash_does_not_see_which_recipe_file_is_mounted() {
+        let (cl, cluster, n) = (class(json!({})), cluster(), node("n", true));
+        let hash_of = |recipe: Value, image: &str| {
+            let model = json!({"metadata": {"name": "m"}, "spec": {"profile": "fast",
+                "image": image, "recipe": recipe}});
+            // The real recipe hash, so that the TOML and the JSON would differ if they were seen.
+            let mut i = input(&model, &cluster, &cl, &n, 0, 1);
+            i.recipe = Box::leak(Box::new(RecipeId::of(&model, &variant_of(&model, None))));
+            pod(&i)["metadata"]["annotations"][ANN_HASH].clone()
+        };
+        let toml = json!({"toml": "name = \"m\"\n"});
+        let both = json!({"toml": "name = \"m\"\n", "json": "{}"});
+        // The image decides the file, not the hash: only the image is hashed.
+        assert_eq!(
+            hash_of(toml.clone(), "tessera:0.8.25"),
+            hash_of(both.clone(), "tessera:0.8.25")
+        );
+        assert_eq!(
+            hash_of(toml, "tessera:0.8.19"),
+            hash_of(both, "tessera:0.8.19")
+        );
     }
 
     #[test]
@@ -956,7 +1207,10 @@ mod tests {
         let (cl, cluster, n) = (class(json!({})), cluster(), node("n", true));
         let a = pod(&input(&model, &cluster, &cl, &n, 0, 1));
         let mut other = input(&model, &cluster, &cl, &n, 0, 1);
-        other.recipe_hash = "r2";
+        other.recipe = Box::leak(Box::new(RecipeId {
+            hash: "r2".into(),
+            ..other.recipe.clone()
+        }));
         let b = pod(&other);
         assert_ne!(
             a["metadata"]["annotations"][ANN_HASH],
@@ -1116,6 +1370,9 @@ mod tests {
         let annotations = without["metadata"]["annotations"].as_object_mut().unwrap();
         annotations.remove(ANN_HASH);
         annotations.remove(ANN_IMAGE);
+        // The hash sees the recipe as a whole ConfigMap of TOML, as before the JSON recipes.
+        without["spec"]["volumes"][0] =
+            json!({"name": "recipe", "configMap": {"name": "m-recipe"}});
         without["spec"]["containers"][0]
             .as_object_mut()
             .unwrap()
@@ -1247,6 +1504,7 @@ mod tests {
         let rep_spark = json!({"variant": "clef-spark"});
         let mut pin = input(&model, &c, &cl, &n, 0, 1);
         pin.replica_status = Some(&rep_spark);
+        pin.recipe = recipe_id(&model, pin.replica_status);
         let p_spark = pod(&pin);
         let a_spark = args_of(&p_spark);
         assert_eq!(
@@ -1266,6 +1524,7 @@ mod tests {
 
         let rep_strix = json!({"variant": "clef-strix"});
         pin.replica_status = Some(&rep_strix);
+        pin.recipe = recipe_id(&model, pin.replica_status);
         let p_strix = pod(&pin);
         let a_strix = args_of(&p_strix);
         assert_eq!(&a_strix[..3], ["--recipe", "/recipe", "serve"]);
@@ -1281,15 +1540,15 @@ mod tests {
 
         // Without a replica variant, falls back to the top-level spec fields.
         pin.replica_status = None;
+        pin.recipe = recipe_id(&model, None);
         let p_base = pod(&pin);
         assert_eq!(
             p_base["spec"]["containers"][0]["resources"]["requests"]["memory"],
             "1000"
         );
-        assert!(
-            p_base["spec"]["volumes"][0]["configMap"]
-                .get("items")
-                .is_none()
+        assert_eq!(
+            p_base["spec"]["volumes"][0]["configMap"]["items"],
+            json!([{"key": "recipe.toml", "path": "recipe.toml"}])
         );
 
         // Adopting a variant whose recipe, profile, knobs and budget match top-level keeps the
@@ -1318,11 +1577,11 @@ mod tests {
         assert!(valid_variant_name("qwen3/cuda-sm_121:exlr8"));
         assert!(!valid_variant_name("qwen3/../bad"));
         assert!(!valid_variant_name("qwen3/bad/"));
-        let k1 = recipe_key("a/b:c");
-        let k2 = recipe_key("a:b/c");
+        let k1 = recipe_key("a/b:c", false);
+        let k2 = recipe_key("a:b/c", false);
         assert!(k1.starts_with("v2-a-b-c-") && k1.ends_with(".toml"));
         assert_ne!(k1, k2);
-        assert_ne!(k1, recipe_key("a-b-c"));
+        assert_ne!(k1, recipe_key("a-b-c", false));
         assert!(
             k1.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))

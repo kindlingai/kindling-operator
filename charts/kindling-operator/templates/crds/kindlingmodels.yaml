@@ -235,11 +235,18 @@ spec:
                 description: The model streams audio over `/v1/realtime`. `transcribe` and `live` only; `live` needs it.
                 type: boolean
               recipe:
+                description: One of `json` and `toml` is required; the operator rejects a model with neither.
                 properties:
-                  toml:
+                  json:
+                    description: A schema v2 `model.json` with exactly one variant and nothing left to resolve.
+                    nullable: true
                     type: string
-                required:
-                - toml
+                  toml:
+                    description: |-
+                      The old format, still accepted. An older operator reads only this field, so keep it while
+                      `json` is set until every operator reads `json`.
+                    nullable: true
+                    type: string
                 type: object
               replicas:
                 default: 1
@@ -351,11 +358,18 @@ spec:
                       nullable: true
                       type: string
                     recipe:
+                      description: One of `json` and `toml` is required; the operator rejects a model with neither.
                       properties:
-                        toml:
+                        json:
+                          description: A schema v2 `model.json` with exactly one variant and nothing left to resolve.
+                          nullable: true
                           type: string
-                      required:
-                      - toml
+                        toml:
+                          description: |-
+                            The old format, still accepted. An older operator reads only this field, so keep it while
+                            `json` is set until every operator reads `json`.
+                          nullable: true
+                          type: string
                       type: object
                   required:
                   - memoryBytes

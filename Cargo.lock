@@ -1316,13 +1316,12 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2",
- "toml",
 ]
 
 [[package]]
 name = "kindling-core"
-version = "0.1.4"
-source = "git+https://github.com/kindlingai/kindling-common?tag=v0.1.4#86efd3e0c10161c8f453671b66313d1e19d90306"
+version = "0.1.5"
+source = "git+https://github.com/kindlingai/kindling-common?tag=v0.1.5#bc1bf0c81d87a691ccb7e1c67ab6704fe2bf9603"
 dependencies = [
  "anyhow",
  "nix",
@@ -1336,8 +1335,8 @@ dependencies = [
 
 [[package]]
 name = "kindling-donate"
-version = "0.1.4"
-source = "git+https://github.com/kindlingai/kindling-common?tag=v0.1.4#86efd3e0c10161c8f453671b66313d1e19d90306"
+version = "0.1.5"
+source = "git+https://github.com/kindlingai/kindling-common?tag=v0.1.5#bc1bf0c81d87a691ccb7e1c67ab6704fe2bf9603"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1350,9 +1349,9 @@ dependencies = [
 name = "kindling-fake-engine"
 version = "0.3.39"
 dependencies = [
+ "kindling-core",
  "serde_json",
  "tokio",
- "toml",
 ]
 
 [[package]]
@@ -1372,7 +1371,6 @@ dependencies = [
  "kube",
  "serde_json",
  "tokio",
- "toml",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -1428,8 +1426,8 @@ dependencies = [
 
 [[package]]
 name = "kindling-proxy"
-version = "0.1.4"
-source = "git+https://github.com/kindlingai/kindling-common?tag=v0.1.4#86efd3e0c10161c8f453671b66313d1e19d90306"
+version = "0.1.5"
+source = "git+https://github.com/kindlingai/kindling-common?tag=v0.1.5#bc1bf0c81d87a691ccb7e1c67ab6704fe2bf9603"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1449,8 +1447,8 @@ dependencies = [
 
 [[package]]
 name = "kindling-release"
-version = "0.1.4"
-source = "git+https://github.com/kindlingai/kindling-common?tag=v0.1.4#86efd3e0c10161c8f453671b66313d1e19d90306"
+version = "0.1.5"
+source = "git+https://github.com/kindlingai/kindling-common?tag=v0.1.5#bc1bf0c81d87a691ccb7e1c67ab6704fe2bf9603"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1465,8 +1463,8 @@ dependencies = [
 
 [[package]]
 name = "kindling-tunnel"
-version = "0.1.4"
-source = "git+https://github.com/kindlingai/kindling-common?tag=v0.1.4#86efd3e0c10161c8f453671b66313d1e19d90306"
+version = "0.1.5"
+source = "git+https://github.com/kindlingai/kindling-common?tag=v0.1.5#bc1bf0c81d87a691ccb7e1c67ab6704fe2bf9603"
 dependencies = [
  "anyhow",
  "futures-util",

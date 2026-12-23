@@ -122,9 +122,10 @@ fn exit_on_signal() {
 
 /// `--served-model-name`, else recipe `[serve].served_model_name`, else recipe `name`.
 fn default_name(recipe: &Path) -> String {
-    let doc: toml::Table = std::fs::read_to_string(recipe.join("recipe.toml"))
-        .ok()
-        .and_then(|s| s.parse().ok())
+    let doc = ["recipe.toml", "model.json"]
+        .iter()
+        .find_map(|f| std::fs::read_to_string(recipe.join(f)).ok())
+        .and_then(|s| kindling_core::recipe::parse_recipe(&s).ok())
         .unwrap_or_default();
     doc.get("serve")
         .and_then(|s| s.get("served_model_name"))

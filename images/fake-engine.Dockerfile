@@ -1,7 +1,7 @@
 # e2e only: a fake tesserax. Build context is the repo root.
 FROM rust:1-bookworm AS build
 WORKDIR /src
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates/fake-engine crates/fake-engine
 # Only this crate is built; the workspace glob is narrowed so other members need not exist.
 RUN sed -i 's|members = \["crates/\*"\]|members = ["crates/fake-engine"]|' Cargo.toml \
