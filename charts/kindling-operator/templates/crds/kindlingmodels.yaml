@@ -176,16 +176,16 @@ spec:
                     type: integer
                 type: object
               memoryBytes:
-                description: 'Memory budget; required for `placement.mode: Auto`.'
+                description: 'Declared memory need, for placement; required for `placement.mode: Auto`.'
                 format: uint64
                 minimum: 0.0
                 nullable: true
                 type: integer
               memoryPolicy:
-                default: Enforced
+                default: Reservation
                 description: |-
                   `Reservation` keeps `memoryBytes` for placement only: no engine memory cap and no pod
-                  memory request or limit derived from it.
+                  memory request or limit derived from it. `Enforced` makes it a hard limit.
                 enum:
                 - Enforced
                 - Reservation

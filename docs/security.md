@@ -16,7 +16,7 @@ The operator sets `pod-security.kubernetes.io/enforce: privileged` on the releas
 
 Prefer `Resource` access plus a device plugin: model pods then need no privilege at all. The operator Deployment itself runs as non-root with a read-only root filesystem and all capabilities dropped.
 
-Portal deployments cannot request privileged host compaction or reservation-only memory accounting unless you set `cluster.engine.allowPortalCompaction` or `cluster.engine.allowReservationOnly`, respectively. Both default to `false`. Reservation does not prevent a model from exhausting node memory. Use measured peak budgets and leave room for other processes.
+Portal deployments cannot request privileged host compaction unless you set `cluster.engine.allowPortalCompaction`, which defaults to `false`. Model pods have no memory limit by default, so a model can exhaust node memory. Use measured peak needs in `memoryBytes` and leave room for other processes, or set `memoryPolicy: Enforced`. `cluster.engine.allowReservationOnly` is deprecated and ignored.
 
 ## What the operator can do
 

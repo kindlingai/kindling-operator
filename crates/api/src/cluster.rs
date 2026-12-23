@@ -380,7 +380,8 @@ pub struct EngineSpec {
     /// Allow portal workloads to compact host memory before starting.
     #[serde(default, rename = "allowPortalCompaction")]
     pub allow_portal_compaction: bool,
-    /// Allow portal workloads to reserve capacity without imposing a runtime limit.
+    /// Deprecated and ignored: `memoryPolicy: Reservation` is the default and needs no permission.
+    /// Kept so that a spec that still sets it applies.
     #[serde(default, rename = "allowReservationOnly")]
     pub allow_reservation_only: bool,
     /// Override `spec.channel` for the engine alone (`stable` or `canary`). Absent inherits

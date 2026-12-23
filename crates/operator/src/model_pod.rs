@@ -185,8 +185,8 @@ fn u64_at(v: &Value, ptr: &str) -> Option<u64> {
     v.pointer(ptr).and_then(Value::as_u64).filter(|n| *n > 0)
 }
 
-/// Whether the model may use a chart-gated option (`engine.allowPortalCompaction`,
-/// `engine.allowReservationOnly`): models the portal manages need the flag, hand-written ones do not.
+/// Whether the model may use a chart-gated option (`engine.allowPortalCompaction`): models the
+/// portal manages need the flag, hand-written ones do not.
 pub fn allowed(model: &Value, cluster: &Value, flag: &str) -> bool {
     let portal = model["metadata"]["labels"][LABEL_OWNER].as_str() == Some(OWNER_PORTAL);
     !portal || cluster["spec"]["engine"][flag].as_bool() == Some(true)
@@ -319,7 +319,7 @@ fn args(i: &PodIn, v: &EffectiveVariant, port: u16, multi: bool, key_args: &[&st
 
 /// Workloads whose engine adapts an elastic KV pool to `TESSERA_MEMORY`. Fixed-shape workloads
 /// (`embed`, `detect`, `transcribe`, `speech`, `image`, `decide`, `diarize`, `video`) cannot
-/// shrink to fit a tighter cap, so passing static recipe `memoryBytes` as `TESSERA_MEMORY` only
+/// shrink to fit a tighter cap, so passing an enforced `memoryBytes` as `TESSERA_MEMORY` only
 /// causes false startup or mid-request OOMs when activation scratch shifts across releases.
 fn enforces_engine_memory(model: &Value) -> bool {
     matches!(
@@ -364,10 +364,10 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
         json!({"name": "TESSERA_KERNEL_CACHE", "value": "/cache/kernels"}),
         json!({"name": "MODEL_LOADER_STORE", "value": "/var/lib/model-loader"}),
     ];
-    // A reservation is a placement budget only: no arena cap and no pod request derived from it.
+    // `memoryBytes` is for placement only, unless a person made it a limit with `Enforced`.
     let memory = v
         .memory_bytes
-        .filter(|_| str_at(i.model, "/spec/memoryPolicy") != Some("Reservation"));
+        .filter(|_| str_at(i.model, "/spec/memoryPolicy") == Some("Enforced"));
     if let Some(m) = memory.filter(|_| enforces_engine_memory(i.model)) {
         env.push(json!({"name": "TESSERA_MEMORY", "value": m.to_string()}));
     }
@@ -685,6 +685,7 @@ mod tests {
     fn single_box_resource_pod_matches_plan() {
         let model = json!({"metadata": {"name": "qwen"}, "spec": {
             "recipe": {"toml": "x"}, "memoryBytes": 1000, "servedModelName": "q",
+            "memoryPolicy": "Enforced",
             "knobs": {"slots": 4}, "extraArgs": ["--guided"], "compactMemory": true,
             "apiKeySecretRef": {"name": "k", "key": "token"}}});
         let (cl, cluster, n) = (
@@ -919,7 +920,8 @@ mod tests {
     #[test]
     fn gpu_access_none_skips_gpu_settings_and_caps_host_memory() {
         let model = json!({"metadata": {"name": "yolo"}, "spec": {
-            "recipe": {"toml": "x"}, "workload": "detect", "memoryBytes": 500_000_000}});
+            "recipe": {"toml": "x"}, "workload": "detect", "memoryBytes": 500_000_000,
+            "memoryPolicy": "Enforced"}});
         let cl = class(json!({
             "access": "None",
             "resourceName": "nvidia.com/gpu",
@@ -972,7 +974,7 @@ mod tests {
         for (k, v) in [
             ("guided", json!(false)),
             ("realtime", json!(false)),
-            ("memoryPolicy", json!("Enforced")),
+            ("memoryPolicy", json!("Reservation")),
             ("compactMemory", json!(false)),
             ("mentatShape", json!("mesh")),
         ] {
@@ -1002,10 +1004,10 @@ mod tests {
     }
 
     #[test]
-    fn reservation_keeps_unified_nodes_off_the_memory_budget() {
+    fn memory_bytes_limit_the_pod_only_when_enforced() {
         let (cl, cluster, n) = (class(json!({})), cluster(), node("n", true));
         let mut m = json!({"metadata": {"name": "m"}, "spec": {"recipe": {"toml": "x"},
-            "memoryBytes": 60_000_000_000u64}});
+            "memoryBytes": 60_000_000_000u64, "memoryPolicy": "Enforced"}});
         let enforced = pod(&input(&m, &cluster, &cl, &n, 0, 1));
         let c = &enforced["spec"]["containers"][0];
         assert_eq!(c["resources"]["requests"]["memory"], "60000000000");
@@ -1017,22 +1019,24 @@ mod tests {
                 .any(|e| e["name"] == "TESSERA_MEMORY")
         );
 
-        m["spec"]["memoryPolicy"] = json!("Reservation");
-        let p = pod(&input(&m, &cluster, &cl, &n, 0, 1));
-        let c = &p["spec"]["containers"][0];
-        assert_eq!(c["resources"]["requests"]["memory"], "1Gi");
-        assert!(c["resources"]["limits"].get("memory").is_none());
-        assert!(
-            c["env"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|e| e["name"] != "TESSERA_MEMORY")
-        );
+        for policy in [Value::Null, json!("Reservation")] {
+            m["spec"]["memoryPolicy"] = policy;
+            let p = pod(&input(&m, &cluster, &cl, &n, 0, 1));
+            let c = &p["spec"]["containers"][0];
+            assert_eq!(c["resources"]["requests"]["memory"], "1Gi");
+            assert!(c["resources"]["limits"].get("memory").is_none());
+            assert!(
+                c["env"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|e| e["name"] != "TESSERA_MEMORY")
+            );
+        }
     }
 
     #[test]
-    fn non_llm_workloads_skip_engine_memory_cap_but_keep_pod_reservation() {
+    fn enforced_non_llm_workloads_skip_engine_memory_cap_but_keep_pod_limit() {
         let (cl, cluster, n) = (class(json!({})), cluster(), node("n", true));
         for wl in [
             "embed",
@@ -1044,7 +1048,7 @@ mod tests {
             "diarize",
             "video",
         ] {
-            let m = json!({"metadata": {"name": "m"}, "spec": {
+            let m = json!({"metadata": {"name": "m"}, "spec": {"memoryPolicy": "Enforced",
                 "workload": wl, "recipe": {"toml": "x"}, "memoryBytes": 6_000_000_000u64}});
             let p = pod(&input(&m, &cluster, &cl, &n, 0, 1));
             let c = &p["spec"]["containers"][0];
@@ -1063,7 +1067,7 @@ mod tests {
             );
         }
         for wl in ["llm", "live"] {
-            let m = json!({"metadata": {"name": "m"}, "spec": {
+            let m = json!({"metadata": {"name": "m"}, "spec": {"memoryPolicy": "Enforced",
                 "workload": wl, "recipe": {"toml": "x"}, "memoryBytes": 6_000_000_000u64}});
             let p = pod(&input(&m, &cluster, &cl, &n, 0, 1));
             let c = &p["spec"]["containers"][0];
@@ -1163,8 +1167,10 @@ mod tests {
     #[test]
     fn spec_hash_is_pinned_and_ignores_alternate_name_and_rollout() {
         const PINNED: &str = "697d88c805105c0df67a01704952b6bf7166d049d372109fa1d5c20876793315";
+        // Models stored by older CRDs carry Enforced and must not restart on an operator update.
         let model = json!({"metadata": {"name": "qwen"}, "spec": {
             "recipe": {"toml": "x"}, "memoryBytes": 1000, "servedModelName": "q",
+            "memoryPolicy": "Enforced",
             "knobs": {"slots": 4}, "placement": {"mode": "Auto"}}});
         let (cl, cluster, n) = (
             class(json!({"access": "Resource", "resourceName": "nvidia.com/gpu"})),
@@ -1212,6 +1218,7 @@ mod tests {
             "spec": {
                 "recipe": {"toml": "name = \"primary\"\n"},
                 "memoryBytes": 1000,
+                "memoryPolicy": "Enforced",
                 "profile": "base",
                 "knobs": {"slots": 2},
                 "variants": [
@@ -1324,7 +1331,7 @@ mod tests {
         let metal = json!({"metadata": {"name": "mac"}, "status": {"address": "10.0.0.1",
             "inventory": {"backend": "metal", "sharesHostMemory": false}}});
         let m = json!({"metadata": {"name": "m"}, "spec": {
-            "recipe": {"toml": "x"}, "memoryBytes": 1000,
+            "recipe": {"toml": "x"}, "memoryBytes": 1000, "memoryPolicy": "Enforced",
             "variants": [{"name": "a/b:c", "recipe": {"toml": "y"}, "memoryBytes": 2000}]}});
         let (cl, c) = (class(json!({})), cluster());
         let rep = json!({"variant": "a/b:c"});

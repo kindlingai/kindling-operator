@@ -96,8 +96,8 @@ See [model-store.md](model-store.md). Spec: `source` (`huggingFace.repo` alone, 
 | `servedModelName` | recipe's | Else the recipe's `served_model_name`, its `name`, or the object name. |
 | `knobs` | | `maxModelLen`, `slots`, `kvCacheTokens`, `defaultReasoningEffort` (passed as `--default-reasoning-effort`; tesserax checks it against the model's chat template). |
 | `profile` | none | A `[profile.<name>]` of the recipe, passed as `--profile` ahead of `serve`. Absent lets tesserax pick. The recipe must define it. |
-| `memoryBytes` | none | Per-rank placement budget. Required with `Auto` or `Reservation`. |
-| `memoryPolicy` | `Enforced` | Enforce the runtime budget and set pod memory requests and limits on unified-memory nodes. `Reservation` only accounts for placement, requests 1 GiB and sets no runtime or pod memory limit. |
+| `memoryBytes` | none | Declared memory need per rank, for placement. Required with `Auto`. |
+| `memoryPolicy` | `Reservation` | `Reservation` uses `memoryBytes` for placement only: the pod requests 1 GiB and has no runtime or pod memory limit. `Enforced` makes `memoryBytes` a hard limit: `TESSERA_MEMORY` for `llm` and `live`, and the pod memory request and limit on unified-memory nodes. Hand-written models created before this default changed keep the `Enforced` that the API stored. Set `Reservation` to move them, which restarts their pods. |
 | `placement.nodeClass` | none | Restrict every rank to a named cluster class. Changing class can move running replicas. |
 | `guided` | `false` | Enable structured output for LLMs. |
 | `defaultThinkingBudget` | none | Thinking token limit for LLM requests without their own budget, from 1 to 2147483647. |
@@ -130,7 +130,7 @@ The operator accepts a `live` model only when:
 - the recipe's effective profile runs `task = "live"`, and a recipe that runs it has workload `live`;
 - `ranks` is `1`;
 - `realtime` is `true`;
-- `memoryBytes` is set to the budget of all models and their slots together, which the engine checks again at start;
+- `memoryBytes` is set to the need of all models and their slots together;
 - the engine image carries a release tag of `0.8.0` or later (a digest-only image, a pre-release tag or an older release tag is refused);
 - without `profile`, every profile the recipe defines agrees on whether it has `tts`.
 
