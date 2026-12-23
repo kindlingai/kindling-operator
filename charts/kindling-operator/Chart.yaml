@@ -2,8 +2,8 @@ apiVersion: v2
 name: kindling-operator
 description: Run AI models on Kubernetes GPU nodes, cache weights across nodes, and serve replicas behind one API.
 type: application
-version: 0.3.38 # x-release-please-version
-appVersion: 0.3.38 # x-release-please-version
+version: 0.3.39 # x-release-please-version
+appVersion: 0.3.39 # x-release-please-version
 kubeVersion: ">=1.29.0-0"
 home: https://github.com/kindlingai/kindling-operator
 icon: https://kindlingai.dev/assets/favicon.svg
