@@ -29,7 +29,7 @@ pub struct ModelSpec {
     /// Recipe `[profile.<name>]` passed as `tesserax --profile`. Absent lets tesserax pick.
     #[serde(default)]
     pub profile: Option<String>,
-    /// Memory budget; required for `placement.mode: Auto`.
+    /// Declared memory need, for placement; required for `placement.mode: Auto`.
     #[serde(default)]
     pub memory_bytes: Option<u64>,
     /// Additional host RAM budget (e.g. discrete-GPU PLE tables).
@@ -60,7 +60,7 @@ pub struct ModelSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_thinking_budget: Option<u32>,
     /// `Reservation` keeps `memoryBytes` for placement only: no engine memory cap and no pod
-    /// memory request or limit derived from it.
+    /// memory request or limit derived from it. `Enforced` makes it a hard limit.
     #[serde(default)]
     pub memory_policy: MemoryPolicy,
     /// The model streams audio over `/v1/realtime`. `transcribe` and `live` only; `live` needs it.
@@ -223,8 +223,8 @@ pub struct Knobs {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 pub enum MemoryPolicy {
-    #[default]
     Enforced,
+    #[default]
     Reservation,
 }
 
@@ -410,7 +410,7 @@ mod tests {
         let m: ModelSpec = serde_json::from_str(r#"{"recipe":{"toml":"x"}}"#).unwrap();
         assert!(!m.guided && !m.realtime && !m.compact_memory);
         assert_eq!(m.default_thinking_budget, None);
-        assert_eq!(m.memory_policy, MemoryPolicy::Enforced);
+        assert_eq!(m.memory_policy, MemoryPolicy::Reservation);
         assert_eq!(m.placement.node_class, None);
         let v = serde_json::to_value(&m).unwrap();
         assert!(v.get("defaultThinkingBudget").is_none());
@@ -418,12 +418,12 @@ mod tests {
 
         let m: ModelSpec = serde_json::from_str(
             r#"{"recipe":{"toml":"x"},"guided":true,"defaultThinkingBudget":2048,
-                "memoryPolicy":"Reservation","realtime":true,"placement":{"nodeClass":"dgx"}}"#,
+                "memoryPolicy":"Enforced","realtime":true,"placement":{"nodeClass":"dgx"}}"#,
         )
         .unwrap();
         let v = serde_json::to_value(&m).unwrap();
         assert_eq!(v["defaultThinkingBudget"], 2048);
-        assert_eq!(v["memoryPolicy"], "Reservation");
+        assert_eq!(v["memoryPolicy"], "Enforced");
         assert_eq!(v["placement"]["nodeClass"], "dgx");
         assert_eq!(
             (v["guided"].as_bool(), v["realtime"].as_bool()),

@@ -121,7 +121,7 @@ The node agent always runs privileged, with `hostNetwork` and `hostPID`, because
 
 ## Memory on unified-memory boxes
 
-When a `KindlingModel` sets `memoryBytes` and the node's GPU shares host memory (GB10, Strix Halo), the pod gets `requests.memory = memoryBytes` and `limits.memory = memoryBytes + 2 GiB`. Otherwise it requests `1Gi` and has no limit. If the engine is OOM-killed under that limit on a given box, remove `memoryBytes` from the model: it then sets no limit, but the model is no longer counted against the node by placement unless it reports resident bytes.
+A model pod requests `1Gi` and has no memory limit. `memoryBytes` only counts against the node for placement. When a `KindlingModel` sets `memoryPolicy: Enforced` and the node's GPU shares host memory (GB10, Strix Halo), the pod gets `requests.memory = memoryBytes` and `limits.memory = memoryBytes + 2 GiB`. If the engine is OOM-killed under that limit, go back to `Reservation`.
 
 ## Hardware dependencies the chart can bring
 

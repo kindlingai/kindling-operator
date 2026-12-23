@@ -763,7 +763,8 @@ fn sync_body(
         "float_control": true,
         "execution_control": {
             "allow_portal_compaction": cluster["spec"]["engine"]["allowPortalCompaction"] == true,
-            "allow_reservation_only": cluster["spec"]["engine"]["allowReservationOnly"] == true,
+            // The portal requires the key. Reservation is the default and always allowed.
+            "allow_reservation_only": true,
         },
         "rollout_control": {
             "maintenance": maint.portal_report(pending),
@@ -1335,7 +1336,8 @@ const EXECUTION_KEYS: [&str; 7] = [
 ];
 
 /// Writes the deployment's `execution` object into the model spec. Absent keys and nulls mean
-/// the default, so only non-default values are written. Unknown keys are rejected: there is no
+/// the default, so only non-default values are written, except `memoryPolicy`: `render` always
+/// writes it, over the `Enforced` that older CRDs stored. Unknown keys are rejected: there is no
 /// free-form argument passthrough. Which workloads and chart policies allow an option is
 /// decided by the model validation.
 fn execution(d: &Value, spec: &mut Value) -> Result<(), String> {
@@ -1377,8 +1379,8 @@ fn execution(d: &Value, spec: &mut Value) -> Result<(), String> {
     }
     match e["memory_policy"].as_str() {
         None if e["memory_policy"].is_null() => {}
-        Some("enforced") => {}
-        Some("reservation") => spec["memoryPolicy"] = json!("Reservation"),
+        Some("enforced") => spec["memoryPolicy"] = json!("Enforced"),
+        Some("reservation") => {}
         _ => return Err("execution.memory_policy must be `enforced` or `reservation`".into()),
     }
     match e["mentat_shape"].as_str() {
@@ -1530,6 +1532,7 @@ fn render(d: &Value) -> Result<Value, String> {
         "recipe": {"toml": recipe},
         "workload": d["workload"].as_str().unwrap_or("llm"),
         "memoryBytes": budget,
+        "memoryPolicy": "Reservation",
         "replicas": d["replicas"].as_u64().unwrap_or(1),
         "ranks": d["ranks"].as_u64().unwrap_or(1),
         "startSeq": d["start_seq"].as_u64().unwrap_or(1),
@@ -1617,7 +1620,7 @@ fn execution_view(spec: &Value) -> Value {
         "compactMemory": on("compactMemory"),
         "realtime": on("realtime"),
         "defaultThinkingBudget": spec["defaultThinkingBudget"],
-        "memoryPolicy": spec["memoryPolicy"].as_str().unwrap_or("Enforced"),
+        "memoryPolicy": spec["memoryPolicy"].as_str().unwrap_or("Reservation"),
         "mentatShape": spec["mentatShape"].as_str().filter(|s| !s.is_empty()).unwrap_or("mesh"),
         "nodeClass": blank(&spec["placement"]["nodeClass"]),
     })
@@ -2022,7 +2025,7 @@ mod tests {
         // A missing execution and an empty or all-default one render the same spec.
         for e in [
             json!({}),
-            json!({"guided": false, "memory_policy": "enforced", "mentat_shape": "mesh",
+            json!({"guided": false, "memory_policy": "reservation", "mentat_shape": "mesh",
                 "node_class": "", "compact_memory": null, "realtime": false}),
         ] {
             d["execution"] = e;
@@ -2030,14 +2033,14 @@ mod tests {
         }
 
         d["execution"] = json!({"guided": true, "default_thinking_budget": 4096,
-            "compact_memory": true, "memory_policy": "reservation", "node_class": "dgx",
+            "compact_memory": true, "memory_policy": "enforced", "node_class": "dgx",
             "realtime": true, "mentat_shape": "ring"});
         let with = render(&d).unwrap();
         let spec = &with["spec"];
         assert_eq!(spec["guided"], true);
         assert_eq!(spec["defaultThinkingBudget"], 4096);
         assert_eq!(spec["compactMemory"], true);
-        assert_eq!(spec["memoryPolicy"], "Reservation");
+        assert_eq!(spec["memoryPolicy"], "Enforced");
         assert_eq!(
             spec["placement"],
             json!({"mode": "Auto", "nodeClass": "dgx"})
@@ -2050,18 +2053,22 @@ mod tests {
         // Defaults filled in by the API never count as drift on an unchanged model.
         let mut live = legacy.clone();
         live["spec"]["guided"] = json!(false);
-        live["spec"]["memoryPolicy"] = json!("Enforced");
+        live["spec"]["memoryPolicy"] = json!("Reservation");
         live["spec"]["mentatShape"] = json!("mesh");
         live["spec"]["defaultThinkingBudget"] = json!(null);
         live["spec"]["placement"] = json!({"mode": "Auto", "nodes": [], "nodeClass": null});
         assert!(!differs(&live, &legacy));
+        // Older CRDs stored Enforced as their default: the portal's models move off it.
+        let mut stored = live.clone();
+        stored["spec"]["memoryPolicy"] = json!("Enforced");
+        assert!(differs(&stored, &legacy));
         // Added, changed and removed execution options all apply, whole-object.
         assert!(differs(&live, &with) && differs(&with, &legacy));
         for (k, v) in [
             ("guided", json!(false)),
             ("defaultThinkingBudget", json!(1)),
             ("compactMemory", json!(false)),
-            ("memoryPolicy", json!("Enforced")),
+            ("memoryPolicy", json!("Reservation")),
             ("realtime", json!(false)),
             ("mentatShape", json!("mesh")),
         ] {

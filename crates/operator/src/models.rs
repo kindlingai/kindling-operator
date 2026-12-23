@@ -161,19 +161,7 @@ fn execution(model: &Value, cluster: &Value) -> Result<(), Reject> {
         only("realtime", "transcribe")?;
     }
     match s(model, "/spec/memoryPolicy") {
-        None | Some("Enforced") => {}
-        Some("Reservation") => {
-            if n(model, "/spec/memoryBytes").unwrap_or(0) == 0 {
-                return Err(invalid(
-                    "memoryPolicy Reservation needs memoryBytes to reserve",
-                ));
-            }
-            if !mp::allowed(model, cluster, "allowReservationOnly") {
-                return Err(invalid(
-                    "memoryPolicy Reservation needs the chart policy engine.allowReservationOnly",
-                ));
-            }
-        }
+        None | Some("Enforced" | "Reservation") => {}
         Some(other) => return Err(invalid(format!("unknown memoryPolicy `{other}`"))),
     }
     if on("/spec/compactMemory") && !mp::allowed(model, cluster, "allowPortalCompaction") {
@@ -3338,22 +3326,18 @@ mod tests {
 
         // Chart policy: portal models need the flag, hand-written ones never do.
         let compact = portal_model(json!({"compactMemory": true}));
-        let reserved = portal_model(json!({"memoryPolicy": "Reservation"}));
         assert_eq!(v(&compact, &c), Some("invalid_recipe"));
-        assert_eq!(v(&reserved, &c), Some("invalid_recipe"));
         let mut allowed = c.clone();
         allowed["spec"]["engine"]["allowPortalCompaction"] = json!(true);
         assert_eq!(v(&compact, &allowed), None);
-        assert_eq!(v(&reserved, &allowed), Some("invalid_recipe"));
-        allowed["spec"]["engine"]["allowReservationOnly"] = json!(true);
-        assert_eq!(v(&reserved, &allowed), None);
-        accept(model(
-            json!({"compactMemory": true, "memoryBytes": 10, "memoryPolicy": "Reservation"}),
-        ));
-        // A reservation needs something to reserve.
-        let mut empty = reserved.clone();
-        empty["spec"]["memoryBytes"] = json!(0);
-        assert_eq!(v(&empty, &allowed), Some("invalid_recipe"));
+        accept(model(json!({"compactMemory": true})));
+
+        // Either memory policy needs no chart flag. The API fills in Reservation, so a
+        // hand-placed model without memoryBytes has it too.
+        accept(portal_model(json!({"memoryPolicy": "Reservation"})));
+        accept(portal_model(json!({"memoryPolicy": "Enforced"})));
+        accept(model(json!({"memoryPolicy": "Reservation"})));
+        reject(portal_model(json!({"memoryPolicy": "Loose"})));
 
         // Ring needs 2..=4 ranks for portal models; a hand-written single rank never read it.
         reject(portal_model(json!({"mentatShape": "ring"})));
@@ -3391,7 +3375,7 @@ mod tests {
         let pod = live(&r, 0, 0, 1, 0, 0, "Running", true, 100);
         // New fields at their defaults leave the running pod alone.
         let same = model(
-            json!({"guided": false, "realtime": false, "memoryPolicy": "Enforced",
+            json!({"guided": false, "realtime": false, "memoryPolicy": "Reservation",
             "placement": {"nodes": [["a"]], "nodeClass": "c"}}),
         );
         let out = adv(

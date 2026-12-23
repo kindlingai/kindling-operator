@@ -136,10 +136,9 @@ cluster:
     image: ghcr.io/kindlingai/tessera:0.8.14
     # Optional engine-only channel override (stable | canary). Absent inherits cluster.channel.
     # channel: canary
-    # Admin gates for portal workloads that ask for execution.compact_memory or
-    # execution.memory_policy: reservation. Portal requests are ignored while false.
+    # Admin gate for portal workloads that ask for execution.compact_memory. Portal requests are
+    # ignored while false.
     allowPortalCompaction: false
-    allowReservationOnly: false
   lend:
     enabled: false
   # Portal mode only. Renders Deployment and Service `kindling-gateway` (:8080).
