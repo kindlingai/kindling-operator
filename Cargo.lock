@@ -1322,7 +1322,7 @@ dependencies = [
 [[package]]
 name = "kindling-core"
 version = "0.1.4"
-source = "git+https://github.com/kindlingai/kindling-common?tag=v0.1.4#86efd3e0c10161c8f453671b66313d1e19d90306"
+source = "git+https://github.com/kindlingai/kindling-common?rev=724afdced59319946ae7b08ea60d9e6c3fc21e96#724afdced59319946ae7b08ea60d9e6c3fc21e96"
 dependencies = [
  "anyhow",
  "nix",
@@ -1337,7 +1337,7 @@ dependencies = [
 [[package]]
 name = "kindling-donate"
 version = "0.1.4"
-source = "git+https://github.com/kindlingai/kindling-common?tag=v0.1.4#86efd3e0c10161c8f453671b66313d1e19d90306"
+source = "git+https://github.com/kindlingai/kindling-common?rev=724afdced59319946ae7b08ea60d9e6c3fc21e96#724afdced59319946ae7b08ea60d9e6c3fc21e96"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1429,7 +1429,7 @@ dependencies = [
 [[package]]
 name = "kindling-proxy"
 version = "0.1.4"
-source = "git+https://github.com/kindlingai/kindling-common?tag=v0.1.4#86efd3e0c10161c8f453671b66313d1e19d90306"
+source = "git+https://github.com/kindlingai/kindling-common?rev=724afdced59319946ae7b08ea60d9e6c3fc21e96#724afdced59319946ae7b08ea60d9e6c3fc21e96"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1450,7 +1450,7 @@ dependencies = [
 [[package]]
 name = "kindling-release"
 version = "0.1.4"
-source = "git+https://github.com/kindlingai/kindling-common?tag=v0.1.4#86efd3e0c10161c8f453671b66313d1e19d90306"
+source = "git+https://github.com/kindlingai/kindling-common?rev=724afdced59319946ae7b08ea60d9e6c3fc21e96#724afdced59319946ae7b08ea60d9e6c3fc21e96"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1466,7 +1466,7 @@ dependencies = [
 [[package]]
 name = "kindling-tunnel"
 version = "0.1.4"
-source = "git+https://github.com/kindlingai/kindling-common?tag=v0.1.4#86efd3e0c10161c8f453671b66313d1e19d90306"
+source = "git+https://github.com/kindlingai/kindling-common?rev=724afdced59319946ae7b08ea60d9e6c3fc21e96#724afdced59319946ae7b08ea60d9e6c3fc21e96"
 dependencies = [
  "anyhow",
  "futures-util",
