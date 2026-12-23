@@ -1316,7 +1316,6 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2",
- "toml",
 ]
 
 [[package]]
@@ -1350,9 +1349,9 @@ dependencies = [
 name = "kindling-fake-engine"
 version = "0.3.39"
 dependencies = [
+ "kindling-core",
  "serde_json",
  "tokio",
- "toml",
 ]
 
 [[package]]
@@ -1372,7 +1371,6 @@ dependencies = [
  "kube",
  "serde_json",
  "tokio",
- "toml",
  "tracing",
  "tracing-subscriber",
  "uuid",

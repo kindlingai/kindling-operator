@@ -47,12 +47,12 @@ kind: KindlingModel
 metadata: {name: embeddings, namespace: kindling-system}
 spec:
   recipe:
-    toml: |
-      name = "my-embedder"
-      [weights]
-      hf = "org/model@<40-hex commit>"
-      [serve]
-      task = "embed"
+    json: |
+      {"schema": "2.0.1", "kind": "model",
+       "model": {"id": "my-embedder", "title": "my-embedder", "workload": "embed"},
+       "variants": [{"name": "default",
+         "weights": {"hf": "org/model@<40-hex commit>"},
+         "serve": {"task": "embed"}}]}
   workload: embed
   replicas: 1
   placement: {mode: Manual, nodes: [[spark-4]]}

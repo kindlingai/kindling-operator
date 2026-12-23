@@ -419,11 +419,9 @@ fn normalized_knobs(v: &Value) -> BTreeMap<&str, &Value> {
 
 /// Whether `spec.variants` entry `v` equals the top-level recipe, profile, knobs and budget.
 fn variant_matches_top_level(model: &Value, v: &Value) -> bool {
-    let top_toml = model["spec"]["recipe"]["toml"].as_str().unwrap_or_default();
-    let v_toml = v["recipe"]["toml"].as_str().unwrap_or_default();
     let top_profile = model["spec"]["profile"].as_str().filter(|p| !p.is_empty());
     let v_profile = v["profile"].as_str().filter(|p| !p.is_empty());
-    v_toml == top_toml
+    crate::model_pod::texts(&v["recipe"]) == crate::model_pod::texts(&model["spec"]["recipe"])
         && v_profile == top_profile
         && v["memoryBytes"].as_u64() == model["spec"]["memoryBytes"].as_u64()
         && crate::model_pod::discrete_host_memory_bytes(v["hostMemoryBytes"].as_u64())

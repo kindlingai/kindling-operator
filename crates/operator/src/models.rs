@@ -10,9 +10,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use kindling_api::{LABEL_DEPLOYMENT_ID, LABEL_OWNER, OWNER_PORTAL, resolve_weights};
+use kindling_api::{LABEL_DEPLOYMENT_ID, LABEL_OWNER, OWNER_PORTAL, recipe_text};
 use kindling_core::proto::InstanceKnobs;
-use kindling_core::recipe::{ValidatedRecipe, validate_knobs, validate_recipe};
+use kindling_core::recipe::{
+    MIN_TESSERAX_JSON_RECIPE, ValidatedRecipe, is_json_recipe, parse_recipe, resolve_weights,
+    validate_knobs, validate_recipe,
+};
 use rand::Rng;
 use serde_json::{Value, json};
 
@@ -181,8 +184,31 @@ fn execution(model: &Value, cluster: &Value) -> Result<(), Reject> {
     Ok(())
 }
 
-fn check_live_tts_agreement(toml: &str, profile: Option<&str>) -> Result<(), Reject> {
-    let Some(table) = toml.parse::<toml::Table>().ok() else {
+/// The `profile` that applies to recipe `text`: a JSON recipe has it applied already.
+fn profile_of<'a>(text: &str, profile: Option<&'a str>) -> Option<&'a str> {
+    profile.filter(|_| !is_json_recipe(text))
+}
+
+/// Validates the recipe object of a model or variant: its effective text, and its JSON too while
+/// there is a TOML. JSON alone is for engines that keep the KV it states.
+fn validate_recipe_object(recipe: &Value, image: &str) -> Result<ValidatedRecipe, Reject> {
+    let (toml, json) = mp::texts(recipe);
+    if toml.is_empty() && json.is_empty() {
+        return Err(invalid("recipe needs `json` or `toml`"));
+    }
+    if toml.is_empty() && mp::json_recipe_too_old(image) {
+        return Err(invalid(format!(
+            "recipe has only `json`, which needs an engine image tagged {MIN_TESSERAX_JSON_RECIPE} or later, not `{image}`; set `toml` too"
+        )));
+    }
+    if !toml.is_empty() && !json.is_empty() {
+        validate_recipe(json).map_err(|e| invalid(format!("recipe.json: {}", e.message)))?;
+    }
+    validate_recipe(recipe_text(toml, json)).map_err(|e| invalid(e.message))
+}
+
+fn check_live_tts_agreement(text: &str, profile: Option<&str>) -> Result<(), Reject> {
+    let Some(table) = parse_recipe(text).ok() else {
         return Ok(());
     };
     if profile.is_some() {
@@ -209,7 +235,8 @@ fn check_live_tts_agreement(toml: &str, profile: Option<&str>) -> Result<(), Rej
 /// engine that has the task. The recipe's own rules (`asr` required, speech knobs only with
 /// `tts`) belong to `validate_recipe`.
 fn live(model: &Value, cluster: &Value, recipe: &ValidatedRecipe) -> Result<(), Reject> {
-    let profile = s(model, "/spec/profile");
+    let text = mp::variant_of(model, None).text();
+    let profile = profile_of(text, s(model, "/spec/profile"));
     let workload = s(model, "/spec/workload").unwrap_or("llm");
     let ranks = spec_u32(model, "ranks", 1);
     if !recipe
@@ -233,13 +260,11 @@ fn live(model: &Value, cluster: &Value, recipe: &ValidatedRecipe) -> Result<(), 
         )));
     }
     // The gateway advertises speech from the recipe, so every profile a start may pick agrees.
-    if let Some(toml) = s(model, "/spec/recipe/toml") {
-        check_live_tts_agreement(toml, profile)?;
-    }
+    check_live_tts_agreement(text, profile)?;
     Ok(())
 }
 
-fn validate_variants(model: &Value, workload: &str, ranks: u64) -> Result<(), Reject> {
+fn validate_variants(model: &Value, image: &str, workload: &str, ranks: u64) -> Result<(), Reject> {
     let variants = array(&model["spec"]["variants"]);
     if variants.is_empty() {
         return Ok(());
@@ -260,8 +285,11 @@ fn validate_variants(model: &Value, workload: &str, ranks: u64) -> Result<(), Re
         if !seen.insert(vname) {
             return Err(invalid(format!("variant `{vname}` is listed twice")));
         }
-        let v_toml = s(v, "/recipe/toml").unwrap_or_default();
-        let v_recipe = validate_recipe(v_toml).map_err(|e| invalid(e.message))?;
+        let v_recipe = validate_recipe_object(&v["recipe"], image)?;
+        let v_text = {
+            let (toml, json) = mp::texts(&v["recipe"]);
+            recipe_text(toml, json)
+        };
         validate_knobs(&InstanceKnobs {
             max_model_len: n(v, "/knobs/maxModelLen"),
             slots: n(v, "/knobs/slots"),
@@ -277,21 +305,22 @@ fn validate_variants(model: &Value, workload: &str, ranks: u64) -> Result<(), Re
                     "`profile` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`",
                 ));
             }
-            let defined = v_toml
-                .parse::<toml::Table>()
-                .ok()
-                .is_some_and(|t| t.get("profile").and_then(|x| x.get(p)).is_some());
+            let defined = is_json_recipe(v_text)
+                || parse_recipe(v_text)
+                    .ok()
+                    .is_some_and(|t| t.get("profile").and_then(|x| x.get(p)).is_some());
             if !defined {
                 return Err(invalid(format!(
                     "variant `{vname}` recipe has no profile `{p}`"
                 )));
             }
         }
+        let v_profile = profile_of(v_text, v_profile);
         let is_live = v_recipe
             .check_workload(workload, v_profile, ranks > 1)
             .map_err(|e| invalid(e.message))?;
         if is_live {
-            check_live_tts_agreement(v_toml, v_profile)?;
+            check_live_tts_agreement(v_text, v_profile)?;
         }
         if n(v, "/memoryBytes").unwrap_or(0) == 0 {
             return Err(invalid(format!("variant `{vname}` needs memoryBytes > 0")));
@@ -307,8 +336,8 @@ fn check(
     desired: &Value,
 ) -> Result<ValidatedRecipe, Reject> {
     authorize(model, cluster, desired)?;
-    let recipe = validate_recipe(s(model, "/spec/recipe/toml").unwrap_or_default())
-        .map_err(|e| invalid(e.message))?;
+    let image = mp::image(model, cluster);
+    let recipe = validate_recipe_object(&model["spec"]["recipe"], &image)?;
     validate_knobs(&InstanceKnobs {
         max_model_len: n(model, "/spec/knobs/maxModelLen"),
         slots: n(model, "/spec/knobs/slots"),
@@ -323,9 +352,11 @@ fn check(
                 "`profile` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`",
             ));
         }
-        let defined = s(model, "/spec/recipe/toml")
-            .and_then(|t| t.parse::<toml::Table>().ok())
-            .is_some_and(|t| t.get("profile").and_then(|v| v.get(p)).is_some());
+        let text = mp::variant_of(model, None).text();
+        let defined = is_json_recipe(text)
+            || parse_recipe(text)
+                .ok()
+                .is_some_and(|t| t.get("profile").and_then(|v| v.get(p)).is_some());
         if !defined {
             return Err(invalid(format!("recipe has no profile `{p}`")));
         }
@@ -343,7 +374,7 @@ fn check(
     if !(1..=MAX_RANKS).contains(&ranks) {
         return Err(invalid(format!("ranks must be 1..={MAX_RANKS}")));
     }
-    validate_variants(model, workload, ranks)?;
+    validate_variants(model, &image, workload, ranks)?;
     if let Some(msg) = catalog::dependency_error(model) {
         return Err(("missing_speech_codec", msg));
     }
@@ -1113,6 +1144,20 @@ struct Out {
     create: Vec<Value>,
     /// `(pod, force)`; force when the pod's node is gone or not Ready.
     delete: Vec<(String, bool)>,
+    /// `(pod, uid, annotation)`: a running pod learns the JSON of the recipe it runs.
+    record: Vec<(String, Value, String)>,
+}
+
+/// A pod that is current for a recipe sent with JSON keeps its hash and records that JSON, so
+/// the recipe can later be sent as JSON alone.
+fn record_recipe(out: &mut Out, pod: &Value, want: &Value) {
+    if let Some(a) = ann(want, mp::ANN_RECIPE)
+        && ann(pod, mp::ANN_RECIPE) != Some(a)
+        && !deleting(pod)
+    {
+        let uid = pod["metadata"]["uid"].clone();
+        out.record.push((name(pod).to_string(), uid, a.to_string()));
+    }
 }
 
 /// Verdict of one replica before it is folded into its status.
@@ -1175,8 +1220,17 @@ fn held(mut v: Verdict, gaps: Vec<Value>) -> Verdict {
 }
 
 impl Run<'_> {
-    fn recipe_hash(&self, replica: Option<&Value>) -> String {
-        hash(mp::variant_of(self.model, replica).recipe_toml)
+    /// What the hash of the replica's pod sees of its recipe. A recipe with JSON alone that the
+    /// pod already runs is judged by what the pod was made with, so that sending it as JSON
+    /// instead of TOML never rolls the pod.
+    fn recipe_id(&self, replica: Option<&Value>, pod: Option<&Value>) -> mp::RecipeId {
+        let v = mp::variant_of(self.model, replica);
+        let id = mp::RecipeId::of(self.model, &v);
+        let kept = pod.and_then(mp::RecipeRecord::of_pod);
+        match kept {
+            Some(k) if v.toml().is_empty() && k.json == hash(&v.recipe["json"]) => k.id,
+            _ => id,
+        }
     }
 
     fn pins_for(&self, replica: Option<&Value>) -> &[Pin] {
@@ -1284,7 +1338,7 @@ impl Run<'_> {
         &'a self,
         node: &'a Value,
         replica_status: Option<&'a Value>,
-        recipe_hash: &'a str,
+        recipe: &'a mp::RecipeId,
         replica: u32,
         rank: u32,
         ranks: u32,
@@ -1299,7 +1353,7 @@ impl Run<'_> {
             cluster: self.cluster,
             class: class(&self.cluster["spec"], node),
             node,
-            recipe_hash,
+            recipe,
             replica,
             rank,
             ranks,
@@ -1989,8 +2043,8 @@ fn advance_next(
     // Cancel an in-flight rollout once the serving pod already satisfies the desired state or move reason.
     let cancel = match reason.as_str() {
         "update" | "restart" => run.node(&cur_node_name).is_some_and(|node| {
-            let rhash = run.recipe_hash(Some(r));
-            let mut want_in = run.input(node, Some(r), &rhash, i, 0, 1, 0, 0, "");
+            let rid = run.recipe_id(Some(r), Some(cur_pod));
+            let mut want_in = run.input(node, Some(r), &rid, i, 0, 1, 0, 0, "");
             want_in.start_seq = start_seq;
             let want = mp::pod(&want_in);
             ann(cur_pod, mp::ANN_HASH) == ann(&want, mp::ANN_HASH)
@@ -2068,8 +2122,8 @@ fn advance_next(
         fail_successor(r, out, format!("node {next_node_name} is not joined"));
         return None;
     };
-    let next_rhash = run.recipe_hash(Some(&r["next"]));
-    let mut succ_in = run.input(next_node, Some(&r["next"]), &next_rhash, i, 0, 1, 0, 0, "");
+    let next_rid = run.recipe_id(Some(&r["next"]), next_pod);
+    let mut succ_in = run.input(next_node, Some(&r["next"]), &next_rid, i, 0, 1, 0, 0, "");
     succ_in.start_seq = next_seq;
     let want_succ = mp::pod_named(&succ_in, Some(&next_pod_name));
 
@@ -2295,8 +2349,8 @@ fn single(
             ..verdict("pending")
         };
     };
-    let rhash = run.recipe_hash(Some(r));
-    let mut want_in = run.input(node, Some(r), &rhash, i, 0, 1, 0, 0, "");
+    let rid = run.recipe_id(Some(r), keep.first().copied());
+    let mut want_in = run.input(node, Some(r), &rid, i, 0, 1, 0, 0, "");
     want_in.start_seq = start_seq;
     let want = mp::pod(&want_in);
     let gaps = run.gaps_for(assigned, Some(r));
@@ -2330,6 +2384,9 @@ fn single(
     let seq_changed = ann(p, mp::ANN_START_SEQ) != Some(&start_seq.to_string());
     // A spec update restarts a healthy replica only once its new weights are listed.
     let stale = ann(p, mp::ANN_HASH) != ann(&want, mp::ANN_HASH);
+    if !stale {
+        record_recipe(out, p, &want);
+    }
     let window_allows = run.window_open() || r["updating"] == true;
     if ha {
         // Serving HA replica: open `next` instead of deleting the running pod.
@@ -2480,12 +2537,12 @@ fn multi(
     let nodes: Vec<&Value> = assigned.iter().filter_map(|a| run.node(a)).collect();
 
     // Pods are immutable: compare each against the pod it would be rendered as today.
-    let rhash = run.recipe_hash(Some(r));
+    let rid = run.recipe_id(Some(r), keep.first().copied());
     let render = |rep: &Value, k: usize, attempt: u32| {
         mp::pod(&run.input(
             nodes[k],
             Some(rep),
-            &rhash,
+            &rid,
             i,
             k as u32,
             ranks as u32,
@@ -2507,6 +2564,13 @@ fn multi(
         .iter()
         .enumerate()
         .any(|(k, p)| p.is_some_and(|p| stale(k, p)));
+    if !hash_changed {
+        for (k, p) in by_rank.iter().enumerate() {
+            if let Some(p) = p {
+                record_recipe(out, p, &render(r, k, attempts));
+            }
+        }
+    }
     // A spec update restarts a healthy replica only once every rank's loader lists its weights.
     let gaps = run.gaps_for(assigned, Some(r));
     let cordoned = run.cordoned(assigned);
@@ -3049,6 +3113,10 @@ async fn execute(ctx: &Context, model: &Value, out: Out) -> anyhow::Result<()> {
     for (pod, force) in out.delete {
         ctx.delete("Pod", &pod, force).await?;
     }
+    for (pod, uid, record) in out.record {
+        let meta = json!({"uid": uid, "annotations": {mp::ANN_RECIPE: record}});
+        ctx.patch("Pod", &pod, json!({"metadata": meta})).await?;
+    }
     for pod in out.create {
         ctx.apply(model, pod).await?;
     }
@@ -3120,7 +3188,7 @@ mod tests {
         let head = r.node(nodes_of[0].as_str().unwrap()).unwrap()["status"]["address"]
             .as_str()
             .unwrap();
-        let rhash = r.recipe_hash(None);
+        let rhash = r.recipe_id(None, None);
         let mut p = mp::pod(&r.input(
             node, None, &rhash, replica, rank, ranks, attempt, peer, head,
         ));
@@ -3142,6 +3210,55 @@ mod tests {
         );
         let m = model(json!({"recipe": {"toml": recipe}}));
         assert_eq!(validate(&m, &cluster(), &nodes(), &Value::Null).err(), None);
+    }
+
+    #[test]
+    fn json_recipes_validate_alone_or_beside_toml() {
+        let (c, ns) = (cluster(), nodes());
+        let v = |spec: Value| validate(&model(spec), &c, &ns, &Value::Null).err();
+        let json = r#"{"schema":"2.0.1","kind":"model","model":{"id":"demo"},"variants":[
+            {"name":"k","weights":{"hf":"kindlingai/demo@0123456789abcdef0123456789abcdef01234567"}}]}"#;
+        // A recipe needs `json` or `toml`.
+        assert_eq!(v(json!({"recipe": {}})), Some("invalid_recipe"));
+        assert_eq!(
+            v(json!({"recipe": {"toml": "", "json": ""}})),
+            Some("invalid_recipe")
+        );
+        // Each alone, or both, with a profile only the TOML can have.
+        assert_eq!(v(json!({"recipe": {"json": json}})), None);
+        assert_eq!(
+            v(json!({"recipe": {"json": json}, "profile": "fast"})),
+            None
+        );
+        assert_eq!(v(json!({"recipe": {"toml": RECIPE, "json": json}})), None);
+        // A bad JSON is no excuse beside a good TOML.
+        assert_eq!(
+            v(json!({"recipe": {"toml": RECIPE, "json": "{\"kind\":\"model\"}"}})),
+            Some("invalid_recipe")
+        );
+        assert_eq!(v(json!({"recipe": {"json": "{"}})), Some("invalid_recipe"));
+        // JSON alone needs an engine that keeps the KV it states: known older tags are refused.
+        let on = |image: &str| v(json!({"recipe": {"json": json}, "image": image}));
+        assert_eq!(on("tessera:0.8.19"), Some("invalid_recipe"));
+        assert_eq!(on("tessera:0.8.20"), None);
+        assert_eq!(on("tessera@sha256:0123"), None);
+        assert_eq!(
+            v(json!({"recipe": {"toml": RECIPE, "json": json}, "image": "tessera:0.8.19"})),
+            None
+        );
+        // Variants take the same recipes.
+        let portal = |recipe: Value| {
+            let mut m = model(json!({"placement": {"mode": "Auto"}, "memoryBytes": 1,
+                "recipe": {"toml": RECIPE}, "image": "tessera:0.8.19",
+                "variants": [{"name": "a", "memoryBytes": 1, "recipe": recipe}]}));
+            m["metadata"]["labels"] = json!({LABEL_OWNER: OWNER_PORTAL, LABEL_DEPLOYMENT_ID: "d"});
+            m["metadata"]["ownerReferences"] = json!([{"controller": true, "uid": "cluster"}]);
+            let desired = json!({"deployments": [{"deployment_id": "d"}]});
+            validate(&m, &c, &ns, &desired).err()
+        };
+        assert_eq!(portal(json!({"toml": RECIPE, "json": json})), None);
+        assert_eq!(portal(json!({"json": json})), Some("invalid_recipe"));
+        assert_eq!(portal(json!({})), Some("invalid_recipe"));
     }
 
     #[test]
@@ -4619,7 +4736,7 @@ mod tests {
         ok: bool,
     ) -> Value {
         let node = r.node(node_name).unwrap();
-        let rhash = r.recipe_hash(None);
+        let rhash = r.recipe_id(None, None);
         let mut p = mp::pod_named(
             &r.input(node, None, &rhash, replica, 0, 1, 0, 0, ""),
             pod_name,
@@ -5196,7 +5313,7 @@ mod tests {
             "ranks": [{"rank": 0, "node": "a"}, {"rank": 1, "node": "b"}]
         }]});
         let r0 = run(&multi_auto, &c, &ns, NOW);
-        let rhash = r0.recipe_hash(None);
+        let rhash = r0.recipe_id(None, None);
         let head = {
             let mut p = mp::pod(&r0.input(&ns[0], None, &rhash, 0, 0, 2, 0, 29500, "10.0.0.1"));
             p["status"] = json!({"phase": "Running", "podIP": "10.1.1.1",
@@ -6311,7 +6428,7 @@ mod tests {
         });
         let r0 = run(&m, &c, &ns, NOW);
         let mk_live = |r: &Run, idx: u32, node_i: usize, rep_status: &Value| {
-            let rhash = r.recipe_hash(Some(rep_status));
+            let rhash = r.recipe_id(Some(rep_status), None);
             let mut p =
                 mp::pod(&r.input(&ns[node_i], Some(rep_status), &rhash, idx, 0, 1, 0, 0, ""));
             p["metadata"]["creationTimestamp"] = json!(ts(NOW - 100));
@@ -6328,6 +6445,156 @@ mod tests {
         assert_eq!(out.delete, vec![("clef-1-0".to_string(), false)]);
         assert_eq!(out.replicas[0]["state"], "running");
         assert_eq!(out.replicas[0]["variant"], "clef-spark");
+    }
+
+    /// The pod after the operator patched in what `out.record` asks for.
+    fn recorded(pod: &Value, out: &Out) -> Value {
+        let mut pod = pod.clone();
+        if let Some((_, _, a)) = out.record.iter().find(|(n, ..)| n == name(&pod)) {
+            pod["metadata"]["annotations"][mp::ANN_RECIPE] = json!(a);
+        }
+        pod
+    }
+
+    fn untouched(out: &Out) {
+        assert!(out.create.is_empty() && out.delete.is_empty() && out.record.is_empty());
+    }
+
+    /// The same recipe as TOML, as TOML with JSON, then as JSON alone: the running pod keeps its
+    /// place, and every real change still replaces it.
+    #[test]
+    fn sending_the_recipe_as_json_never_rolls_a_running_pod() {
+        let (c, ns) = (cluster(), nodes());
+        let json_of = |hf: &str| format!("{{\"model\":{{\"id\":\"demo\"}},\"hf\":\"{hf}\"}}");
+        let with = |recipe: Value| model(json!({"recipe": recipe, "profile": "fast"}));
+        let old = with(json!({"toml": RECIPE}));
+        let pod = live(
+            &run(&old, &c, &ns, NOW),
+            0,
+            0,
+            1,
+            0,
+            0,
+            "Running",
+            true,
+            100,
+        );
+        let adv_on = |m: &Value, pod: &Value| {
+            adv(
+                &run(m, &c, &ns, NOW),
+                std::slice::from_ref(pod),
+                &HashMap::new(),
+            )
+        };
+
+        // (a) The operator upgrade alone.
+        untouched(&adv_on(&old, &pod));
+
+        // (b) Portal adds the JSON: nothing rolls, and the pod learns the JSON hash.
+        let both = with(json!({"toml": RECIPE, "json": json_of("a")}));
+        let out = adv_on(&both, &pod);
+        assert!(out.create.is_empty() && out.delete.is_empty());
+        assert_eq!(out.record.len(), 1);
+        let pod = recorded(&pod, &out);
+        untouched(&adv_on(&both, &pod));
+
+        // (c) Portal stops sending the TOML, and the `profile` that JSON has applied already.
+        let only = model(json!({"recipe": {"json": json_of("a")}}));
+        untouched(&adv_on(&only, &pod));
+
+        // Real changes roll in each state.
+        let changed_toml = format!("{RECIPE}[serve]\nslots = 2\n");
+        for m in [
+            with(json!({"toml": changed_toml})),
+            with(json!({"toml": changed_toml, "json": json_of("b")})),
+            model(json!({"recipe": {"json": json_of("b")}})),
+        ] {
+            assert_eq!(adv_on(&m, &pod).delete.len(), 1, "{}", m["spec"]["recipe"]);
+        }
+    }
+
+    #[test]
+    fn a_pod_started_from_json_alone_keeps_its_place_and_rolls_on_change() {
+        let (c, ns) = (cluster(), nodes());
+        let only = |hf: &str| model(json!({"recipe": {"json": format!("{{\"hf\":\"{hf}\"}}")}}));
+        let (m, changed) = (only("a"), only("b"));
+        let pod = live(&run(&m, &c, &ns, NOW), 0, 0, 1, 0, 0, "Running", true, 100);
+        assert!(pod["metadata"]["annotations"][mp::ANN_RECIPE].is_string());
+        untouched(&adv(
+            &run(&m, &c, &ns, NOW),
+            std::slice::from_ref(&pod),
+            &HashMap::new(),
+        ));
+        let out = adv(&run(&changed, &c, &ns, NOW), &[pod], &HashMap::new());
+        assert_eq!(out.delete.len(), 1);
+    }
+
+    #[test]
+    fn variants_follow_the_recipe_to_json_without_rolling() {
+        let (c, ns) = (cluster(), nodes());
+        let (a, b, b2) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let toml = |hf: &str| format!("name = \"clef\"\n[weights]\nhf = \"org/{hf}@{hf}\"\n");
+        let json = |hf: &str| format!("{{\"hf\":\"org/{hf}\"}}");
+        let spec = |with_toml: bool, with_json: bool, strix: &str| {
+            let recipe = |hf: &str| {
+                let mut r = json!({});
+                if with_toml {
+                    r["toml"] = json!(toml(hf));
+                }
+                if with_json {
+                    r["json"] = json!(json(hf));
+                }
+                r
+            };
+            json!({
+                "metadata": {"name": "clef", "namespace": "ns", "labels": {}},
+                "spec": {
+                    "recipe": recipe(&a), "memoryBytes": 20_000_000_000u64, "replicas": 2,
+                    "placement": {"mode": "Auto"},
+                    "variants": [
+                        {"name": "clef-spark", "recipe": recipe(&a), "memoryBytes": 20_000_000_000u64},
+                        {"name": "clef-strix", "recipe": recipe(strix), "memoryBytes": 25_000_000_000u64},
+                    ]
+                },
+                "status": {"replicas": [
+                    {"index": 0, "startSeq": 1, "state": "running", "variant": "clef-spark",
+                     "ranks": [{"rank": 0, "node": "a", "pod": "clef-0-0", "instanceId": "id0"}]},
+                    {"index": 1, "startSeq": 1, "state": "running", "variant": "clef-strix",
+                     "ranks": [{"rank": 0, "node": "b", "pod": "clef-1-0", "instanceId": "id1"}]},
+                ]}
+            })
+        };
+        let pods = |m: &Value| -> Vec<Value> {
+            let r = run(m, &c, &ns, NOW);
+            (0..2)
+                .map(|i| {
+                    let rep = &m["status"]["replicas"][i];
+                    let id = r.recipe_id(Some(rep), None);
+                    let mut p = mp::pod(&r.input(&ns[i], Some(rep), &id, i as u32, 0, 1, 0, 0, ""));
+                    p["metadata"]["creationTimestamp"] = json!(ts(NOW - 100));
+                    p["status"] = json!({"phase": "Running", "podIP": "10.1.1.1",
+                        "conditions": [{"type": "Ready", "status": "True"}]});
+                    p
+                })
+                .collect()
+        };
+        let adv_on = |m: &Value, pods: &[Value]| adv(&run(m, &c, &ns, NOW), pods, &HashMap::new());
+        let old = pods(&spec(true, false, &b));
+
+        let out = adv_on(&spec(true, true, &b), &old);
+        assert!(out.create.is_empty() && out.delete.is_empty());
+        assert_eq!(out.record.len(), 2);
+        let old: Vec<Value> = old.iter().map(|p| recorded(p, &out)).collect();
+        untouched(&adv_on(&spec(true, true, &b), &old));
+        untouched(&adv_on(&spec(false, true, &b), &old));
+
+        // Only the variant whose recipe changed rolls, in either state.
+        for m in [spec(true, true, &b2), spec(false, true, &b2)] {
+            assert_eq!(
+                adv_on(&m, &old).delete,
+                vec![("clef-1-0".to_string(), false)]
+            );
+        }
     }
 
     #[test]
@@ -6370,7 +6637,7 @@ mod tests {
             }
         });
         let r0 = run(&m, &c, &ns, NOW);
-        let old_hash = r0.recipe_hash(Some(&m["status"]["replicas"][0]));
+        let old_hash = r0.recipe_id(Some(&m["status"]["replicas"][0]), None);
         let mut old_pod = mp::pod(&r0.input(
             &ns[0],
             Some(&m["status"]["replicas"][0]),
@@ -6385,7 +6652,7 @@ mod tests {
         old_pod["status"] = json!({"phase": "Running", "podIP": "10.1.1.1",
             "conditions": [{"type": "Ready", "status": "True"}]});
 
-        let succ_hash = r0.recipe_hash(Some(&m["status"]["replicas"][0]["next"]));
+        let succ_hash = r0.recipe_id(Some(&m["status"]["replicas"][0]["next"]), None);
         let mut succ_pod = mp::pod_named(
             &r0.input(
                 &ns[1],

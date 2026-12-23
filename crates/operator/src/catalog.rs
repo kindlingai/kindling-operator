@@ -2,7 +2,7 @@ use crate::downloads::{self, LABEL_PIN};
 use crate::infra::{CATALOG_CONFIGMAP, SELECTION_CONFIGMAP};
 use crate::{Context, array, condition, models, name, nodes::matches};
 use anyhow::Result;
-use kindling_api::resolve_weights;
+use kindling_core::recipe::{is_json_recipe, parse_recipe, resolve_weights};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -236,8 +236,8 @@ fn active_profiles<'a>(recipe: &'a toml::Table, profile: Option<&'a str>) -> Vec
     vec![default]
 }
 
-fn recipe_has_p2p_only(toml: &str, profile: Option<&str>) -> bool {
-    let Ok(recipe) = toml.parse::<toml::Table>() else {
+fn recipe_has_p2p_only(text: &str, profile: Option<&str>) -> bool {
+    let Ok(recipe) = parse_recipe(text) else {
         return false;
     };
     active_profiles(&recipe, profile).into_iter().any(|p| {
@@ -256,12 +256,12 @@ pub fn p2p_error(model: &Value, cluster: &Value) -> Option<&'static str> {
     let variants = array(&model["spec"]["variants"]);
     let has_p2p_only = if variants.is_empty() {
         let base = crate::model_pod::variant_of(model, None);
-        recipe_has_p2p_only(base.toml(), base.profile)
+        recipe_has_p2p_only(base.text(), base.profile)
     } else {
         variants.iter().any(|var| {
             let rep = json!({"variant": var["name"]});
             let v = crate::model_pod::variant_of(model, Some(&rep));
-            recipe_has_p2p_only(v.toml(), v.profile)
+            recipe_has_p2p_only(v.text(), v.profile)
         })
     };
     has_p2p_only.then_some(P2P_DISABLED_MSG)
@@ -271,12 +271,12 @@ pub fn p2p_error(model: &Value, cluster: &Value) -> Option<&'static str> {
 /// without one, every profile's weights stay so tesserax can pick any at start. When `p2p` is
 /// `false`, `magnet` is stripped from dual-source pins and P2P-only pins are omitted.
 fn needed_pins_of(
-    toml: &str,
+    text: &str,
     profile: Option<&str>,
     all: Vec<(String, String)>,
     p2p: bool,
 ) -> Vec<RecipePin> {
-    let Some(recipe) = toml.parse::<toml::Table>().ok() else {
+    let Some(recipe) = parse_recipe(text).ok() else {
         return all
             .into_iter()
             .map(|(repo, revision)| RecipePin {
@@ -318,8 +318,8 @@ fn pin_entry(pin: RecipePin, id: &str) -> Option<(Key, Value)> {
 
 const TTS_TOKENIZER: &str = "Qwen/Qwen3-TTS-Tokenizer-12Hz";
 
-fn dependency_error_of(toml: &str, profile: Option<&str>) -> Option<String> {
-    let recipe = toml.parse::<toml::Table>().ok()?;
+fn dependency_error_of(text: &str, profile: Option<&str>) -> Option<String> {
+    let recipe = parse_recipe(text).ok()?;
     let profile = profile.filter(|p| !p.is_empty());
     let mut sets = vec![(profile, "[weights]".to_string())];
     if profile.is_none() {
@@ -368,13 +368,13 @@ fn dependency_error_of(toml: &str, profile: Option<&str>) -> Option<String> {
 /// since any of them may be picked at start. Other models are not affected.
 pub fn dependency_error(model: &Value) -> Option<String> {
     let base = crate::model_pod::variant_of(model, None);
-    if let Some(err) = dependency_error_of(base.toml(), base.profile) {
+    if let Some(err) = dependency_error_of(base.text(), base.profile) {
         return Some(err);
     }
     for var in array(&model["spec"]["variants"]) {
         let rep = json!({"variant": var["name"]});
         let v = crate::model_pod::variant_of(model, Some(&rep));
-        if let Some(err) = dependency_error_of(v.toml(), v.profile) {
+        if let Some(err) = dependency_error_of(v.text(), v.profile) {
             return Some(err);
         }
     }
@@ -389,12 +389,12 @@ fn variant_entries(
 ) -> Vec<(Key, Value)> {
     let v = crate::model_pod::variant_of(model, replica);
     let all = all.unwrap_or_else(|| {
-        kindling_core::recipe::validate_recipe(v.toml())
+        kindling_core::recipe::validate_recipe(v.text())
             .ok()
             .map(|r| r.pinned_repos)
             .unwrap_or_default()
     });
-    needed_pins_of(v.toml(), v.profile, all, p2p)
+    needed_pins_of(v.text(), v.profile, all, p2p)
         .into_iter()
         .filter_map(|pin| pin_entry(pin, name(model)))
         .collect()
@@ -633,28 +633,36 @@ pub fn consumers(
     out
 }
 
+/// The text of a portal item's recipe, as for `KindlingModel`: see [`kindling_api::recipe_text`].
+fn portal_recipe(item: &Value) -> Option<&str> {
+    let field = |k: &str| item[k].as_str().unwrap_or_default();
+    Some(kindling_api::recipe_text(
+        field("recipe_toml"),
+        field("recipe_json"),
+    ))
+    .filter(|t| !t.is_empty())
+}
+
 fn prewarm_recipe_entries(
     id: &str,
-    toml: &str,
+    text: &str,
     profile: Option<&str>,
     p2p: bool,
 ) -> Option<Vec<(Key, Value)>> {
-    let all = kindling_core::recipe::validate_recipe(toml)
+    let all = kindling_core::recipe::validate_recipe(text)
         .ok()?
         .pinned_repos;
     let profile = profile.filter(|s| !s.is_empty());
-    if let Some(profile) = profile {
-        toml.parse::<toml::Table>()
-            .ok()?
-            .get("profile")?
-            .get(profile)?;
+    // A JSON recipe has its profile applied already.
+    if let Some(profile) = profile.filter(|_| !is_json_recipe(text)) {
+        parse_recipe(text).ok()?.get("profile")?.get(profile)?;
     }
-    if dependency_error_of(toml, profile).is_some() || (!p2p && recipe_has_p2p_only(toml, profile))
+    if dependency_error_of(text, profile).is_some() || (!p2p && recipe_has_p2p_only(text, profile))
     {
         return None;
     }
     Some(
-        needed_pins_of(toml, profile, all, p2p)
+        needed_pins_of(text, profile, all, p2p)
             .into_iter()
             .filter_map(|pin| pin_entry(pin, id))
             .collect(),
@@ -664,8 +672,8 @@ fn prewarm_recipe_entries(
 /// Catalog entries of one portal `prewarm` item, or `None` when its recipe is not one the
 /// operator would run: invalid, an undefined profile, or a missing Qwen3-TTS codec pin.
 fn prewarm_entries(p: &Value, p2p: bool) -> Option<Vec<(Key, Value)>> {
-    let (id, toml) = (p["deployment_id"].as_str()?, p["recipe_toml"].as_str()?);
-    prewarm_recipe_entries(id, toml, p["profile"].as_str(), p2p)
+    let id = p["deployment_id"].as_str()?;
+    prewarm_recipe_entries(id, portal_recipe(p)?, p["profile"].as_str(), p2p)
 }
 
 fn prewarm_entries_for_node(
@@ -686,7 +694,7 @@ fn prewarm_entries_for_node(
             v["min_tesserax"].as_str(),
         )
     })?;
-    prewarm_recipe_entries(id, v["recipe_toml"].as_str()?, v["profile"].as_str(), p2p)
+    prewarm_recipe_entries(id, portal_recipe(v)?, v["profile"].as_str(), p2p)
 }
 
 fn add_prewarm_entries(
@@ -1109,6 +1117,56 @@ mod tests {
             p[0].hash,
             kindling_api::catalog_pin_hash("org--w", &"a".repeat(40), "huggingface", "org/w")
         );
+    }
+
+    #[test]
+    fn a_json_recipe_alone_needs_the_same_weights_as_its_toml() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let toml = format!(
+            "name = \"m\"\n[weights]\nhf = \"org/a@{a}\"\n[weights.extra]\ndraft = \"org/b@{b}\"\n"
+        );
+        let json = format!(
+            r#"{{"schema":"2.0.1","kind":"model","model":{{"id":"m"}},"variants":[{{"name":"k",
+            "weights":{{"hf":"org/a@{a}","extra":{{"draft":"org/b@{b}"}}}}}}]}}"#
+        );
+        let pins = |recipe: Value, profile: Value| {
+            let model = json!({"metadata":{"name":"m"},"spec":{"recipe":recipe,"profile":profile}});
+            let all = validate_recipe(recipe_of(&model)).unwrap().pinned_repos;
+            let mut p: Vec<_> = model_entries(&model, all, true)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            p.sort();
+            p
+        };
+        fn recipe_of(model: &Value) -> &str {
+            kindling_api::recipe_text(
+                model["spec"]["recipe"]["toml"].as_str().unwrap_or_default(),
+                model["spec"]["recipe"]["json"].as_str().unwrap_or_default(),
+            )
+        }
+        let want = pins(json!({"toml": toml}), json!(null));
+        assert_eq!(want.len(), 2);
+        assert_eq!(pins(json!({"json": json}), json!(null)), want);
+        // A profile on JSON is applied already.
+        assert_eq!(pins(json!({"json": json}), json!("fast")), want);
+        assert_eq!(pins(json!({"toml": toml, "json": json}), json!(null)), want);
+
+        let prewarm_pins = |item: Value| prewarm_entries(&item, true).map(|e| e.len());
+        let item = |extra: Value| {
+            let mut d = json!({"deployment_id": "d", "nodes": ["a"]});
+            d.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            d
+        };
+        assert_eq!(prewarm_pins(item(json!({"recipe_toml": toml}))), Some(2));
+        assert_eq!(prewarm_pins(item(json!({"recipe_json": json}))), Some(2));
+        assert_eq!(
+            prewarm_pins(item(json!({"recipe_json": json, "profile": "fast"}))),
+            Some(2)
+        );
+        assert_eq!(prewarm_pins(item(json!({}))), None);
     }
 
     #[test]

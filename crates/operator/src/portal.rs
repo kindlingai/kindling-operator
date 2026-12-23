@@ -761,6 +761,7 @@ fn sync_body(
         "cache_control": true,
         "live_workload": true,
         "float_control": true,
+        "recipe_json": true,
         "execution_control": {
             "allow_portal_compaction": cluster["spec"]["engine"]["allowPortalCompaction"] == true,
             // The portal requires the key. Reservation is the default and always allowed.
@@ -1451,6 +1452,18 @@ fn parse_host_memory_bytes(obj: &Value, prefix: &str) -> Result<Option<u64>, Str
     Ok(None)
 }
 
+/// `recipe` of a model or variant: the recipe texts the portal sent, either alone or both.
+fn render_recipe(v: &Value) -> Option<Value> {
+    let recipe: Map<String, Value> = [("json", "recipe_json"), ("toml", "recipe_toml")]
+        .into_iter()
+        .filter_map(|(key, field)| {
+            let text = v[field].as_str().filter(|t| !t.is_empty())?;
+            Some((key.into(), json!(text)))
+        })
+        .collect();
+    (!recipe.is_empty()).then_some(Value::Object(recipe))
+}
+
 fn render_variants(d: &Value) -> Result<Option<Vec<Value>>, String> {
     let raw = &d["variants"];
     if raw.is_null() {
@@ -1469,11 +1482,10 @@ fn render_variants(d: &Value) -> Result<Option<Vec<Value>>, String> {
             return Err(format!("variants[{idx}] must be an object"));
         }
         let cid = v["catalog_id"].as_str().filter(|s| !s.is_empty());
-        let recipe = v["recipe_toml"].as_str().filter(|r| !r.is_empty());
         let budget = v["budget_bytes"].as_u64().filter(|b| *b > 0);
-        let (Some(cid), Some(recipe), Some(budget)) = (cid, recipe, budget) else {
+        let (Some(cid), Some(recipe), Some(budget)) = (cid, render_recipe(v), budget) else {
             return Err(format!(
-                "variants[{idx}] lacks catalog_id, recipe_toml or budget_bytes"
+                "variants[{idx}] lacks catalog_id, recipe_json or recipe_toml, or budget_bytes"
             ));
         };
         if !crate::model_pod::valid_variant_name(cid) {
@@ -1484,7 +1496,7 @@ fn render_variants(d: &Value) -> Result<Option<Vec<Value>>, String> {
         }
         let mut item = json!({
             "name": cid,
-            "recipe": {"toml": recipe},
+            "recipe": recipe,
             "memoryBytes": budget,
         });
         if let Some(host_bytes) = parse_host_memory_bytes(v, &format!("variants[{idx}]."))? {
@@ -1523,13 +1535,14 @@ fn render_variants(d: &Value) -> Result<Option<Vec<Value>>, String> {
 /// The `KindlingModel` for one desired deployment.
 fn render(d: &Value) -> Result<Value, String> {
     let id = d["deployment_id"].as_str().filter(|i| !i.is_empty());
-    let recipe = d["recipe_toml"].as_str().filter(|r| !r.is_empty());
     let budget = d["budget_bytes"].as_u64().filter(|b| *b > 0);
-    let (Some(id), Some(recipe), Some(budget)) = (id, recipe, budget) else {
-        return Err("deployment lacks deployment_id, recipe_toml or budget_bytes".into());
+    let (Some(id), Some(recipe), Some(budget)) = (id, render_recipe(d), budget) else {
+        return Err(
+            "deployment lacks deployment_id, recipe_json or recipe_toml, or budget_bytes".into(),
+        );
     };
     let mut spec = json!({
-        "recipe": {"toml": recipe},
+        "recipe": recipe,
         "workload": d["workload"].as_str().unwrap_or("llm"),
         "memoryBytes": budget,
         "memoryPolicy": "Reservation",
@@ -3147,6 +3160,7 @@ mod tests {
             now,
         );
         assert_eq!(body["float_control"], true);
+        assert_eq!(body["recipe_json"], true);
         let reps = body["replicas"].as_array().unwrap();
         assert_eq!(reps.len(), 3);
         assert_eq!(reps[0]["catalog_id"], "clef-spark");
@@ -3155,6 +3169,73 @@ mod tests {
         assert_eq!(reps[1]["next"]["node"], "strix-1");
         assert_eq!(reps[1]["next"]["trigger"], "move");
         assert!(reps[2].get("catalog_id").is_none());
+    }
+
+    #[test]
+    fn render_maps_recipe_json_beside_or_instead_of_recipe_toml() {
+        let deployment = |recipe: Value, variant: Value| {
+            let mut d = json!({"deployment_id": "d", "name": "a", "budget_bytes": 1000,
+                "variants": [{"catalog_id": "v", "budget_bytes": 10}]});
+            d.as_object_mut()
+                .unwrap()
+                .extend(recipe.as_object().unwrap().clone());
+            d["variants"][0]
+                .as_object_mut()
+                .unwrap()
+                .extend(variant.as_object().unwrap().clone());
+            render(&d)
+        };
+        let want = deployment(json!({"recipe_toml": "t"}), json!({"recipe_toml": "v"})).unwrap();
+        // The TOML alone renders as it always did.
+        assert_eq!(want["spec"]["recipe"], json!({"toml": "t"}));
+        assert_eq!(want["spec"]["variants"][0]["recipe"], json!({"toml": "v"}));
+        let want = deployment(
+            json!({"recipe_toml": "t", "recipe_json": "{}"}),
+            json!({"recipe_toml": "v", "recipe_json": "{\"v\":1}"}),
+        )
+        .unwrap();
+        assert_eq!(want["spec"]["recipe"], json!({"toml": "t", "json": "{}"}));
+        assert_eq!(
+            want["spec"]["variants"][0]["recipe"],
+            json!({"toml": "v", "json": "{\"v\":1}"})
+        );
+        let want = deployment(
+            json!({"recipe_toml": "", "recipe_json": "{}"}),
+            json!({"recipe_json": "{\"v\":1}"}),
+        )
+        .unwrap();
+        assert_eq!(want["spec"]["recipe"], json!({"json": "{}"}));
+        assert_eq!(
+            want["spec"]["variants"][0]["recipe"],
+            json!({"json": "{\"v\":1}"})
+        );
+        assert!(deployment(json!({}), json!({"recipe_json": "{}"})).is_err());
+        assert!(deployment(json!({"recipe_json": "{}"}), json!({})).is_err());
+    }
+
+    #[test]
+    fn a_recipe_sent_as_json_is_a_change_only_when_the_texts_change() {
+        let d = |extra: Value| {
+            let mut d = json!({"deployment_id": "d", "name": "a", "budget_bytes": 1000,
+                "recipe_toml": "t"});
+            d.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            d
+        };
+        let live = render(&d(json!({}))).unwrap();
+        assert!(!differs(&live, &render(&d(json!({}))).unwrap()));
+        assert!(differs(
+            &live,
+            &render(&d(json!({"recipe_json": "{}"}))).unwrap()
+        ));
+        let both = render(&d(json!({"recipe_json": "{}"}))).unwrap();
+        assert!(!differs(
+            &both,
+            &render(&d(json!({"recipe_json": "{}"}))).unwrap()
+        ));
+        let json_only = render(&d(json!({"recipe_toml": "", "recipe_json": "{}"}))).unwrap();
+        assert!(differs(&both, &json_only));
     }
 
     #[test]

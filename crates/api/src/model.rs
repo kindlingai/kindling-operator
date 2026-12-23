@@ -125,9 +125,32 @@ pub struct VariantMatch {
     pub shares_host_memory: Option<bool>,
 }
 
+/// One of `json` and `toml` is required; the operator rejects a model with neither.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 pub struct Recipe {
-    pub toml: String,
+    /// A schema v2 `model.json` with exactly one variant and nothing left to resolve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<String>,
+    /// The old format, still accepted. An older operator reads only this field, so keep it while
+    /// `json` is set until every operator reads `json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toml: Option<String>,
+}
+
+impl Recipe {
+    /// The one text to parse, validate and read weights from.
+    pub fn text(&self) -> &str {
+        recipe_text(
+            self.toml.as_deref().unwrap_or_default(),
+            self.json.as_deref().unwrap_or_default(),
+        )
+    }
+}
+
+/// The text to parse of a recipe with `toml` and `json`: the TOML while there is one, else the
+/// JSON. Both serve the same settings, and the TOML is what pods in the field were hashed with.
+pub fn recipe_text<'a>(toml: &'a str, json: &'a str) -> &'a str {
+    if toml.is_empty() { json } else { toml }
 }
 
 /// Open workload identifier (`^[a-z][a-z0-9_-]{0,31}$`, default `llm`).
@@ -428,6 +451,28 @@ mod tests {
         assert_eq!(
             (v["guided"].as_bool(), v["realtime"].as_bool()),
             (Some(true), Some(true))
+        );
+    }
+
+    #[test]
+    fn recipe_reads_either_text_and_keeps_both_while_both_are_set() {
+        let both: Recipe = serde_json::from_str(r#"{"toml":"t","json":"{}"}"#).unwrap();
+        assert_eq!(both.text(), "t");
+        let json_only: Recipe = serde_json::from_str(r#"{"json":"{}"}"#).unwrap();
+        assert_eq!(json_only.text(), "{}");
+        assert_eq!(
+            serde_json::to_value(&json_only).unwrap(),
+            serde_json::json!({"json": "{}"})
+        );
+        // While both are set, an older operator reads the `toml`.
+        assert_eq!(
+            serde_json::to_value(&both).unwrap(),
+            serde_json::json!({"json": "{}", "toml": "t"})
+        );
+        let toml_only: Recipe = serde_json::from_str(r#"{"toml":"t"}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(&toml_only).unwrap(),
+            serde_json::json!({"toml": "t"})
         );
     }
 
