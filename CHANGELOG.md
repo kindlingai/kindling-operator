@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.39](https://github.com/kindlingai/kindling-operator/compare/v0.3.38...v0.3.39) (2026-12-23)
+
+
+### Features
+
+* **operator:** use memoryBytes for placement only by default ([#123](https://github.com/kindlingai/kindling-operator/issues/123)) ([9d30bf4](https://github.com/kindlingai/kindling-operator/commit/9d30bf4429c599cbd8c7ad6fb27f3ab5b49ddacb))
+
 ## [0.3.38](https://github.com/kindlingai/kindling-operator/compare/v0.3.37...v0.3.38) (2026-12-22)
 
 
