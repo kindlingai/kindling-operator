@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::catalog::{self, Pin};
 use crate::model_pod::{self as mp, PodIn};
-use crate::{Context, array, class, condition, hash, name, owned, ready};
+use crate::{Context, array, class, condition, name, owned, ready};
 
 const MAX_RANKS: u64 = 16;
 const MAX_THINKING_BUDGET: u64 = i32::MAX as u64;
@@ -1228,7 +1228,7 @@ impl Run<'_> {
         let id = mp::RecipeId::of(self.model, &v);
         let kept = pod.and_then(mp::RecipeRecord::of_pod);
         match kept {
-            Some(k) if v.toml().is_empty() && k.json == hash(&v.recipe["json"]) => k.id,
+            Some(k) if v.toml().is_empty() && k.json == mp::json_hash(v.json()) => k.id,
             _ => id,
         }
     }
@@ -6511,6 +6511,69 @@ mod tests {
         ] {
             assert_eq!(adv_on(&m, &pod).delete.len(), 1, "{}", m["spec"]["recipe"]);
         }
+    }
+
+    /// Portal writes the JSON at send time: its bytes may change with no change to the recipe.
+    #[test]
+    fn json_only_recipes_are_compared_by_what_they_say_not_their_bytes() {
+        let (c, ns) = (cluster(), nodes());
+        let hf = "kindlingai/demo@0123456789abcdef0123456789abcdef01234567";
+        let plain = |slots: u32| {
+            format!(
+                r#"{{"schema":"2.0.1","kind":"model","model":{{"id":"demo","title":"demo"}},
+                "variants":[{{"name":"k","weights":{{"hf":"{hf}"}},"serve":{{"slots":{slots}}}}}]}}"#
+            )
+        };
+        // Other key order, spacing, title and note; the same recipe.
+        let reformatted = |slots: u32| {
+            format!(
+                r#"{{ "variants": [ {{ "note": "n", "serve": {{ "slots": {slots} }}, "name": "k",
+                "weights": {{ "hf": "{hf}" }} }} ], "model": {{ "title": "Demo 2", "id": "demo" }},
+                "kind": "model", "schema": "2.0.1" }}"#
+            )
+        };
+        assert_ne!(plain(2), reformatted(2));
+        let only = |json: String| model(json!({"recipe": {"json": json}}));
+        let adv_on = |m: &Value, pod: &Value| {
+            adv(
+                &run(m, &c, &ns, NOW),
+                std::slice::from_ref(pod),
+                &HashMap::new(),
+            )
+        };
+
+        // A pod made from the TOML, which learned the JSON while both were sent, and one made
+        // from the JSON alone.
+        let toml_model = model(json!({}));
+        let from_toml = live(
+            &run(&toml_model, &c, &ns, NOW),
+            0,
+            0,
+            1,
+            0,
+            0,
+            "Running",
+            true,
+            100,
+        );
+        let both = model(json!({"recipe": {"toml": RECIPE, "json": plain(2)}}));
+        let from_toml = recorded(&from_toml, &adv_on(&both, &from_toml));
+        let m = only(plain(2));
+        let from_json = live(&run(&m, &c, &ns, NOW), 0, 0, 1, 0, 0, "Running", true, 100);
+
+        for pod in [&from_toml, &from_json] {
+            untouched(&adv_on(&only(plain(2)), pod));
+            untouched(&adv_on(&only(reformatted(2)), pod));
+            assert_eq!(adv_on(&only(plain(3)), pod).delete.len(), 1);
+            assert_eq!(adv_on(&only(reformatted(3)), pod).delete.len(), 1);
+        }
+        // Beside the TOML, the JSON's bytes are recorded without rolling anything.
+        let reformatted_both = model(json!({"recipe": {"toml": RECIPE, "json": reformatted(2)}}));
+        let out = adv_on(&reformatted_both, &from_toml);
+        assert!(out.create.is_empty() && out.delete.is_empty());
+        let json_hash = mp::json_hash(&plain(2));
+        assert_eq!(json_hash, mp::json_hash(&reformatted(2)));
+        assert_ne!(json_hash, mp::json_hash(&plain(3)));
     }
 
     #[test]

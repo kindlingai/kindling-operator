@@ -4,7 +4,8 @@
 use kindling_core::guard::{CGROUP_EXTRA_BYTES, knob_args, mentat_cluster_args};
 use kindling_core::proto::InstanceKnobs;
 use kindling_core::recipe::{
-    MIN_TESSERAX_JSON_RECIPE, engine_at_least, is_json_recipe, pick_recipe, recipe_file_name,
+    MIN_TESSERAX_JSON_RECIPE, engine_at_least, is_json_recipe, parse_recipe, pick_recipe,
+    recipe_file_name,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -123,6 +124,19 @@ impl<'a> EffectiveVariant<'a> {
     }
 }
 
+/// Hash of a JSON recipe over what it says, not its bytes: Portal writes the text at send time, so
+/// key order, a title or a note may change with no change to the recipe. Falls back to the text
+/// when it does not parse. The tables are sorted maps (no `preserve_order`), so key order is gone.
+pub fn json_hash(text: &str) -> String {
+    match parse_recipe(text)
+        .ok()
+        .and_then(|t| serde_json::to_value(t).ok())
+    {
+        Some(parsed) => hash(&parsed),
+        None => hash(&json!(text)),
+    }
+}
+
 /// The parts of a pod's hash that come from its recipe. Pods are never rolled for a change of
 /// recipe format, so this is what the hash sees while a recipe is sent as TOML, as TOML with
 /// JSON, or as JSON alone.
@@ -139,9 +153,12 @@ impl RecipeId {
     pub fn of(model: &Value, v: &EffectiveVariant) -> Self {
         let (toml, json) = texts(&model["spec"]["recipe"]);
         let top_text = kindling_api::recipe_text(toml, json);
-        let src = if v.toml().is_empty() { "json" } else { "toml" };
         RecipeId {
-            hash: hash(&v.recipe[src]),
+            // The TOML is hashed as text, as pods in the field carry it.
+            hash: match v.toml().is_empty() {
+                true => json_hash(v.json()),
+                false => hash(&v.recipe["toml"]),
+            },
             profile: v.profile.map(String::from),
             key: v
                 .name
@@ -162,7 +179,7 @@ pub struct RecipeRecord {
 impl RecipeRecord {
     pub fn of(v: &EffectiveVariant, id: &RecipeId) -> Option<Self> {
         (!v.json().is_empty()).then(|| RecipeRecord {
-            json: hash(&v.recipe["json"]),
+            json: json_hash(v.json()),
             id: id.clone(),
         })
     }
