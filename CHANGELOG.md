@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.41](https://github.com/kindlingai/kindling-operator/compare/v0.3.40...v0.3.41) (2026-12-23)
+
+
+### Bug Fixes
+
+* **operator:** keep reference voices of live models across restarts ([#128](https://github.com/kindlingai/kindling-operator/issues/128)) ([50543b4](https://github.com/kindlingai/kindling-operator/commit/50543b42702dd6ac819b4240554d66c8a47ecb19))
+
 ## [0.3.40](https://github.com/kindlingai/kindling-operator/compare/v0.3.39...v0.3.40) (2026-12-23)
 
 
