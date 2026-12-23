@@ -53,14 +53,14 @@ Status: `mode` (`Portal` or `Offline`), `portal` (`clusterId`, `generation`, `ap
 
 ## Persistent model data
 
-Set `cluster.storage.modelData` in Helm (`spec.storage.modelData` on the cluster). Keep weights in `modelStore`. The following gives speech deployments a 1 GiB claim each and reuses an existing claim for one deployment:
+Set `cluster.storage.modelData` in Helm (`spec.storage.modelData` on the cluster). Keep weights in `modelStore`. The following gives speech and live deployments a 1 GiB claim each and reuses an existing claim for one deployment:
 
 ```yaml
 cluster:
   storage:
     modelData:
       enabled: true
-      workloads: [speech]
+      workloads: [speech, live]
       size: 1Gi
       accessModes: [ReadWriteMany]
       retentionPolicy: Retain
@@ -69,7 +69,7 @@ cluster:
           existingClaim: my-speech-data
 ```
 
-- `workloads` defaults to `[speech]`. Set `[]` to mount only explicit bindings. A binding works for any workload. The engine mounts the filesystem at `/model-data`; speech also sets `TESSERA_VOICES_DIR` to that path.
+- `workloads` defaults to `[speech, live]`. Set `[]` to mount only explicit bindings. A binding works for any workload. The engine mounts the filesystem at `/model-data`; speech and live also set `TESSERA_VOICES_DIR` to that path, so uploaded reference voices survive restarts.
 - Use `portal-<deployment ID>` for portal deployments and `model-<UID>` for manual models. Find both with `kubectl get kindlingmodels -n <namespace> -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,DEPLOYMENT:.metadata.labels.kindlingai\.dev/deployment-id'`. Stop and Start keep the portal ID. Deleting and recreating a deployment or manual model gives it a new identity, even with the same name.
 - Supply an existing filesystem claim in the release namespace or let the operator create `kindling-data-<key>`. Each binding must name a different claim. A missing supplied claim blocks startup instead of creating an empty store. Back up and copy any node-local files first. Remove conflicting environment overrides and exclude these pods from any admission rule adding the same mount before switching.
 - Omit `storageClassName` to use the default class. Choose a class that supports `ReadWriteMany` across nodes. `ReadWriteOnce` requires one replica and one rank. A pending claim may need a pod before it can bind. Check PVC events if it stays pending.

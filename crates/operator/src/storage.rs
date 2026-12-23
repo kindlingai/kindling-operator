@@ -1,7 +1,7 @@
 //! Cluster administrators choose the claims. Recipes and portal requests never name volumes.
 use anyhow::{Context as _, Result, ensure};
 use kindling_api::{
-    LABEL_DEPLOYMENT_ID, LABEL_MANAGED_BY, LABEL_OWNER, MANAGED_BY_OPERATOR, OWNER_PORTAL,
+    LABEL_DEPLOYMENT_ID, LABEL_MANAGED_BY, LABEL_OWNER, MANAGED_BY_OPERATOR, OWNER_PORTAL, Workload,
 };
 use serde_json::{Value, json};
 
@@ -84,6 +84,14 @@ pub async fn seed(ctx: &Context, seed: &mut Value) -> Result<()> {
     Ok(())
 }
 
+/// Workloads that synthesize speech and so read uploaded reference voices.
+pub fn reads_voices(model: &Value) -> bool {
+    matches!(
+        model["spec"]["workload"].as_str(),
+        Some(Workload::SPEECH | Workload::LIVE)
+    )
+}
+
 struct Claim {
     key: String,
     name: String,
@@ -143,7 +151,7 @@ fn select(config: &Value, model: &Value) -> Result<Option<Claim>> {
         "invalid model data claim name"
     );
     ensure!(
-        spec["workload"] != "speech"
+        !reads_voices(model)
             || !array(&spec["env"])
                 .iter()
                 .any(|e| e["name"] == "TESSERA_VOICES_DIR"),
@@ -460,8 +468,19 @@ mod tests {
         c["accessModes"] = json!(["ReadWriteMany"]);
         validate(&provision(&cluster, &c, &claim), &cluster, &m, &claim).unwrap();
         m["spec"]["env"] = json!([{"name":"TESSERA_VOICES_DIR","value":"/cache"}]);
-        assert!(select(&c, &m).is_err());
+        for workload in ["speech", "live"] {
+            m["spec"]["workload"] = json!(workload);
+            assert!(select(&c, &m).is_err());
+        }
         assert!(select(&Value::Null, &m).unwrap().is_none());
+    }
+
+    #[test]
+    fn live_models_get_a_claim_by_default() {
+        let mut m = model();
+        m["spec"]["workload"] = json!("live");
+        let claim = select(&config(), &m).unwrap().unwrap();
+        assert_eq!(claim.name, "kindling-data-portal-abc123def456");
     }
 
     #[test]
