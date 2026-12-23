@@ -183,6 +183,10 @@ impl Workload {
     pub fn speech() -> Self {
         Self(Self::SPEECH.into())
     }
+
+    pub fn live() -> Self {
+        Self(Self::LIVE.into())
+    }
 }
 
 impl Default for Workload {

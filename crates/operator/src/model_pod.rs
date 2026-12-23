@@ -520,7 +520,7 @@ pub fn pod_named(i: &PodIn, name_override: Option<&str>) -> Value {
     if let Some(claim) = str_at(i.model, "/modelDataClaim") {
         volumes.push(json!({"name":"model-data","persistentVolumeClaim":{"claimName":claim}}));
         mounts.push(json!({"name":"model-data","mountPath":"/model-data"}));
-        if i.model["spec"]["workload"] == "speech" {
+        if crate::storage::reads_voices(i.model) {
             env.push(json!({"name":"TESSERA_VOICES_DIR","value":"/model-data"}));
         }
     }
@@ -783,14 +783,15 @@ mod tests {
     }
 
     #[test]
-    fn model_data_follows_the_replica_and_only_speech_sets_the_voice_path() {
+    fn model_data_follows_the_replica_and_speech_and_live_set_the_voice_path() {
         let c = cluster();
         let gpu = class(json!({}));
-        let mut m = json!({"metadata":{"name":"reader"},"spec":{"workload":"speech"}});
+        let mut m = json!({"metadata":{"name":"reader"},"spec":{}});
         let render = |m: &Value, n: &str| pod(&input(m, &c, &gpu, &node(n, true), 0, 1));
         let before = render(&m, "a");
         m["modelDataClaim"] = json!("data-reader");
-        for n in ["a", "b"] {
+        for (workload, n) in [("speech", "a"), ("speech", "b"), ("live", "a")] {
+            m["spec"]["workload"] = json!(workload);
             let p = render(&m, n);
             let container = &p["spec"]["containers"][0];
             assert!(

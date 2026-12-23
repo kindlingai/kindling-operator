@@ -1282,6 +1282,7 @@ spec:
                       workloads:
                         default:
                         - speech
+                        - live
                         description: Workloads that get a claim automatically. An explicit binding also enables a model.
                         items:
                           description: |-

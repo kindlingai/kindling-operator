@@ -97,7 +97,7 @@ cluster:
   storage:
     modelData:
       enabled: false
-      workloads: [speech]
+      workloads: [speech, live]
       # storageClassName: nfs-csi-retain
       size: 1Gi
       accessModes: [ReadWriteMany]
