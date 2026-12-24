@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.42](https://github.com/kindlingai/kindling-operator/compare/v0.3.41...v0.3.42) (2026-12-24)
+
+
+### Features
+
+* **node-agent:** get the GPU from the NVIDIA NRI plugin ([#130](https://github.com/kindlingai/kindling-operator/issues/130)) ([8656e21](https://github.com/kindlingai/kindling-operator/commit/8656e217731fa0003ab803e6aeb4f73689d10ac4))
+
 ## [0.3.41](https://github.com/kindlingai/kindling-operator/compare/v0.3.40...v0.3.41) (2026-12-23)
 
 
