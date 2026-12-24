@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.43](https://github.com/kindlingai/kindling-operator/compare/v0.3.42...v0.3.43) (2026-12-24)
+
+
+### Bug Fixes
+
+* **node-agent:** keep NVIDIA settings off AMD nodes ([#132](https://github.com/kindlingai/kindling-operator/issues/132)) ([24a118d](https://github.com/kindlingai/kindling-operator/commit/24a118d2909cac5082504d7b56d7c492c437cc39))
+
 ## [0.3.42](https://github.com/kindlingai/kindling-operator/compare/v0.3.41...v0.3.42) (2026-12-24)
 
 
