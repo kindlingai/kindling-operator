@@ -119,6 +119,16 @@ Chosen per class with `gpu.access`.
 
 The node agent always runs privileged, with `hostNetwork` and `hostPID`, because `tesserax machine` must see the host's GPU, memory and network and the agent matches GPU processes to their owners. It has no memory limit so it reports host memory, not a cgroup cap.
 
+**NVIDIA GPU Operator with the NRI plugin** (`cdi.nriPluginEnabled: true`). The GPU Operator deletes the `nvidia` RuntimeClass, so leave `runtimeClassName` unset and use `Resource`. The node agent then asks the plugin for the GPU with the `nvidia.cdi.k8s.io/container.node-agent` annotation, which the plugin honors only in allowed namespaces. Add Kindling's namespace in the GPU Operator values:
+
+```yaml
+toolkit:
+  env:
+    - {name: NRI_MANAGEMENT_CDI_DEVICE_NAMESPACES, value: kindling-system}
+```
+
+Without it the node agent restarts with `the NVIDIA NRI plugin injected no GPU`. Clusters without the plugin need no change: nothing reads the annotation, and it is not set on classes with a `runtimeClassName`.
+
 ## Memory on unified-memory boxes
 
 A model pod requests `1Gi` and has no memory limit. `memoryBytes` only counts against the node for placement. When a `KindlingModel` sets `memoryPolicy: Enforced` and the node's GPU shares host memory (GB10, Strix Halo), the pod gets `requests.memory = memoryBytes` and `limits.memory = memoryBytes + 2 GiB`. If the engine is OOM-killed under that limit, go back to `Reservation`.

@@ -393,16 +393,26 @@ fn node_agent(spec: &Value, class: &Value, ns: &str) -> Value {
             ]),
         ),
     ]);
-    if !no_gpu && let Some(rc) = str_at(class, "/gpu/runtimeClassName") {
+    let runtime = (!no_gpu)
+        .then(|| str_at(class, "/gpu/runtimeClassName"))
+        .flatten();
+    if let Some(rc) = runtime {
         pod.insert("runtimeClassName".into(), json!(rc));
     }
-    daemon_set(
+    let mut ds = daemon_set(
         ns,
         AGENT_NAME,
         json!({NAME_LABEL: AGENT_NAME}),
         "RollingUpdate",
         Value::Object(pod),
-    )
+    );
+    // Only the GPU Operator's NRI plugin reads this. A runtime class injects the GPU itself, so
+    // never ask for both.
+    if !no_gpu && runtime.is_none() {
+        ds["spec"]["template"]["metadata"]["annotations"] =
+            json!({"nvidia.cdi.k8s.io/container.node-agent": "management.nvidia.com/gpu=all"});
+    }
+    ds
 }
 
 fn p2p_enabled(spec: &Value) -> bool {
@@ -1298,6 +1308,28 @@ mod tests {
             !env.iter()
                 .any(|e| e["name"] == "NVIDIA_DRIVER_CAPABILITIES")
         );
+    }
+
+    #[test]
+    fn node_agent_asks_the_nri_plugin_only_without_a_runtime_class() {
+        let spec = json!({"nodeClasses": [
+            {"name": "nri", "gpu": {"resourceName": "nvidia.com/gpu"}},
+            {"name": "runtime", "gpu": {"runtimeClassName": "nvidia"}},
+            {"name": "cpu", "gpu": {"access": "None"}},
+        ]});
+        let objs = render(&spec, "ns", &[], &[], &Default::default());
+        let template = |class| &daemon(&objs, AGENT_NAME, class)["spec"]["template"];
+        let nri = template("nri");
+        // The annotation key names the container; a mismatch would silently inject nothing.
+        let container = nri["spec"]["containers"][0]["name"].as_str().unwrap();
+        assert_eq!(
+            nri["metadata"]["annotations"],
+            json!({format!("nvidia.cdi.k8s.io/container.{container}"): "management.nvidia.com/gpu=all"})
+        );
+        for class in ["runtime", "cpu"] {
+            assert!(template(class)["metadata"]["annotations"].is_null());
+        }
+        assert_eq!(template("runtime")["spec"]["runtimeClassName"], "nvidia");
     }
 
     #[test]

@@ -43,6 +43,20 @@ async fn probe(node: &str) -> Result<MachineProbe> {
     parse_machine_json(&String::from_utf8_lossy(&out.stdout), node.to_owned())
 }
 
+/// True when the NVIDIA GPU Operator's toolkit runs on this host with its NRI plugin on. The
+/// agent has `hostPID`, so `/proc` lists the host's processes.
+fn nri_toolkit_running(proc: &Path) -> bool {
+    std::fs::read_dir(proc)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|p| std::fs::read(p.path().join("environ")).ok())
+        .any(|env| {
+            env.split(|b| *b == 0)
+                .any(|v| v == b"ENABLE_NRI_PLUGIN=true")
+        })
+}
+
 /// `tesserax --version` prints `tesserax <semver>`.
 async fn tesserax_version() -> String {
     let mut cmd = Command::new("tesserax");
@@ -100,9 +114,18 @@ async fn main() -> Result<()> {
         }
         let live = match probe(&node).await {
             Ok(p) => {
-                if gate.is_none()
-                    && kindling_core::machine::is_supported_gpu_backend(&p.inventory.backend)
-                {
+                let gpu = kindling_core::machine::is_supported_gpu_backend(&p.inventory.backend);
+                // At node boot this container can start before the NRI plugin, which injects the
+                // GPU only when a container is created. Exit so the kubelet creates a new one.
+                // The operator sets NVIDIA_VISIBLE_DEVICES only on classes with a GPU.
+                anyhow::ensure!(
+                    gpu || gate.is_some()
+                        || std::env::var_os("NVIDIA_VISIBLE_DEVICES").is_none()
+                        || !nri_toolkit_running(Path::new("/proc")),
+                    "the NVIDIA NRI plugin injected no GPU: it was not ready yet, or its \
+                     NRI_MANAGEMENT_CDI_DEVICE_NAMESPACES does not list this namespace"
+                );
+                if gate.is_none() && gpu {
                     gate = Some(tokio::spawn(donate::run(
                         p.clone(),
                         nodes.clone(),
@@ -164,4 +187,28 @@ async fn main() -> Result<()> {
         let _ = tokio::time::timeout(Duration::from_secs(5), g).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_only_a_toolkit_with_the_nri_plugin_on() {
+        let proc = std::env::temp_dir().join(format!("nri-proc-{}", std::process::id()));
+        let process = |pid: &str, env: &[u8]| {
+            std::fs::create_dir_all(proc.join(pid)).unwrap();
+            std::fs::write(proc.join(pid).join("environ"), env).unwrap();
+        };
+        assert!(!nri_toolkit_running(&proc)); // unreadable
+        process("1", b"PATH=/bin\0");
+        process("2", b"ENABLE_NRI_PLUGIN=false\0ROOT=/x\0");
+        assert!(!nri_toolkit_running(&proc));
+        process(
+            "3",
+            b"ROOT=/x\0ENABLE_NRI_PLUGIN=true\0RUNTIME=containerd\0",
+        );
+        assert!(nri_toolkit_running(&proc));
+        std::fs::remove_dir_all(&proc).unwrap();
+    }
 }
