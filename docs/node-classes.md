@@ -96,7 +96,7 @@ cluster:
 
 Each enrolled worker still runs one node agent, one local loader and, if enabled, one Mentat. Classes share DaemonSets when their pod settings agree:
 
-- Node agents split by GPU access (`None` vs GPU), runtime class, state path and store path.
+- Node agents split by GPU access (`None` vs GPU), AMD resource names, runtime class, state path and store path.
 - Loaders split by store path and effective disk limits. The optional seed remains a separate Deployment.
 - The bundled Mentat reads interface tags by node from `kindling-mentat-interfaces`. Custom images keep their entrypoint and use separate sets for different tags.
 - Standard NVIDIA and AMD `Exists` / `NoSchedule` GPU tolerations can share a set. Different custom tolerations stay separate.
@@ -127,7 +127,7 @@ toolkit:
     - {name: NRI_MANAGEMENT_CDI_DEVICE_NAMESPACES, value: kindling-system}
 ```
 
-Without it the node agent restarts with `the NVIDIA NRI plugin injected no GPU`. Clusters without the plugin need no change: nothing reads the annotation, and it is not set on classes with a `runtimeClassName`.
+Without it the node agent restarts with `the NVIDIA NRI plugin injected no GPU`. Clusters without the plugin need no change: nothing reads the annotation, and it is not set on AMD classes or classes with a `runtimeClassName`.
 
 ## Memory on unified-memory boxes
 
