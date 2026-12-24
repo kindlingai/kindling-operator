@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 const PROFILES: [&str; 4] = ["dgx-spark", "amd-strix-halo", "nvidia", "amd"];
-const AMD_RESOURCES: [&str; 2] = ["squat.ai/amdgpu", "amd.com/gpu"];
+pub const AMD_RESOURCES: [&str; 2] = ["squat.ai/amdgpu", "amd.com/gpu"];
 
 fn validate(d: &Value) -> Result<()> {
     for field in ["inferenceSelector", "donationSelector", "excludeSelector"] {

@@ -64,11 +64,12 @@ pub fn render(
             let runtime = (!no_gpu)
                 .then(|| str_at(c, "/gpu/runtimeClassName"))
                 .flatten();
+            let amd = is_amd(c);
             // Cosmetic; the hash keeps names unique. Must stay a short, valid label fragment.
             let tag = if no_gpu {
                 "cpu"
             } else {
-                runtime.map_or("default", |r| {
+                runtime.map_or(if amd { "amd" } else { "default" }, |r| {
                     let ok = r.len() <= 20
                         && r.bytes()
                             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -77,10 +78,12 @@ pub fn render(
                     if ok { r } else { "custom" }
                 })
             };
-            // Keep existing GPU classes' variant key unchanged so upgrades do not rename GPU
-            // DaemonSets; isolate `GpuAccess::None` classes into their own node-agent DaemonSet.
+            // Keep NVIDIA classes' variant key unchanged so upgrades do not rename their
+            // DaemonSets; isolate `GpuAccess::None` and AMD classes, which get no NVIDIA settings.
             let variant = if no_gpu {
                 json!([store_path(c), state_path(c), runtime, "none"])
+            } else if amd {
+                json!([store_path(c), state_path(c), runtime, "amd"])
             } else {
                 json!([store_path(c), state_path(c), runtime])
             };
@@ -199,6 +202,12 @@ fn store_path(class: &Value) -> &str {
 
 fn state_path(class: &Value) -> &str {
     str_at(class, "/stateHostPath").unwrap_or("/var/lib/kindling")
+}
+
+/// Partitioned AMD GPUs have other `amd.com/` resource names.
+fn is_amd(class: &Value) -> bool {
+    str_at(class, "/gpu/resourceName")
+        .is_some_and(|r| crate::discovery::AMD_RESOURCES.contains(&r) || r.starts_with("amd.com/"))
 }
 
 /// Tolerations every GPU class carries that DaemonSets may share; any other splits groups.
@@ -332,6 +341,7 @@ fn node_agent(spec: &Value, class: &Value, ns: &str) -> Value {
     let store = store_path(class);
     let state = state_path(class);
     let no_gpu = str_at(class, "/gpu/access") == Some("None");
+    let nvidia = !no_gpu && !is_amd(class);
     let image = str_at(spec, "/nodeAgent/image")
         .map(String::from)
         .unwrap_or_else(|| format!("ghcr.io/kindlingai/kindling-node-agent:{OWN_VERSION}"));
@@ -342,7 +352,7 @@ fn node_agent(spec: &Value, class: &Value, ns: &str) -> Value {
         json!({"name": "ENGINE_CLI_JSON", "value": "/engine/cli.json"}),
     ];
     let engine = str_at(spec, "/engine/image").unwrap_or(kindling_api::DEFAULT_ENGINE_IMAGE);
-    if !no_gpu {
+    if nvidia {
         env.push(json!({"name": "NVIDIA_VISIBLE_DEVICES", "value": "all"}));
         env.push(json!({"name": "NVIDIA_DRIVER_CAPABILITIES", "value": "compute,utility"}));
     }
@@ -408,7 +418,7 @@ fn node_agent(spec: &Value, class: &Value, ns: &str) -> Value {
     );
     // Only the GPU Operator's NRI plugin reads this. A runtime class injects the GPU itself, so
     // never ask for both.
-    if !no_gpu && runtime.is_none() {
+    if nvidia && runtime.is_none() {
         ds["spec"]["template"]["metadata"]["annotations"] =
             json!({"nvidia.cdi.k8s.io/container.node-agent": "management.nvidia.com/gpu=all"});
     }
@@ -1330,6 +1340,34 @@ mod tests {
             assert!(template(class)["metadata"]["annotations"].is_null());
         }
         assert_eq!(template("runtime")["spec"]["runtimeClassName"], "nvidia");
+    }
+
+    #[test]
+    fn amd_node_agents_get_no_nvidia_settings_and_never_share_with_nvidia() {
+        let nvidia = json!({"name": "nvidia", "gpu": {"resourceName": "nvidia.com/gpu"}});
+        let alone = render(
+            &json!({"nodeClasses": [nvidia]}),
+            "ns",
+            &[],
+            &[],
+            &Default::default(),
+        );
+        for resource in ["squat.ai/amdgpu", "amd.com/gpu", "amd.com/cpx_nps4"] {
+            let amd = json!({"name": "amd", "gpu": {"resourceName": resource}});
+            for classes in [json!([amd, nvidia]), json!([nvidia, amd])] {
+                let spec = json!({"nodeClasses": classes});
+                let objs = render(&spec, "ns", &[], &[], &Default::default());
+                let ds = daemon(&objs, AGENT_NAME, "amd");
+                assert_eq!(ds["metadata"]["annotations"][CLASSES_ANNOTATION], "amd");
+                let template = ds["spec"]["template"].to_string();
+                assert!(!template.to_lowercase().contains("nvidia"), "{template}");
+                // Adding an AMD class neither renames nor changes the NVIDIA DaemonSet.
+                assert_eq!(
+                    daemon(&objs, AGENT_NAME, "nvidia"),
+                    daemon(&alone, AGENT_NAME, "nvidia")
+                );
+            }
+        }
     }
 
     #[test]

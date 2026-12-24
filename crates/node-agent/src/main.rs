@@ -117,7 +117,7 @@ async fn main() -> Result<()> {
                 let gpu = kindling_core::machine::is_supported_gpu_backend(&p.inventory.backend);
                 // At node boot this container can start before the NRI plugin, which injects the
                 // GPU only when a container is created. Exit so the kubelet creates a new one.
-                // The operator sets NVIDIA_VISIBLE_DEVICES only on classes with a GPU.
+                // The operator sets NVIDIA_VISIBLE_DEVICES only on classes with an NVIDIA GPU.
                 anyhow::ensure!(
                     gpu || gate.is_some()
                         || std::env::var_os("NVIDIA_VISIBLE_DEVICES").is_none()
