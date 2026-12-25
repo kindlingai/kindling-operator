@@ -4,7 +4,8 @@
 //! contribution (`desired.contributions`); a contribution wins over donate. Per node the operator
 //! owns, all named after the node slug:
 //!
-//! - Secret `kindling-encoder-key-<node>`: the node's Campfire key (minted by the portal once).
+//! - Secret `kindling-encoder-key-<node>`: the node's Campfire key, minted by the portal and replaced
+//!   when Campfire no longer accepts it.
 //! - ConfigMap `kindling-encoder-pause-<node>`: the `--pause-config` file (`pause.json`).
 //! - Deployment `kindling-encoder-<node>`: one replica, `Recreate`, pinned to the node.
 //!
@@ -41,6 +42,8 @@ const DONATE_VRAM_MB: u64 = 4096;
 const DEFAULT_CACHE_GB: u64 = 20;
 const KEY_RETRY_ERROR: Duration = Duration::from_secs(30);
 const KEY_RETRY_DENIED: Duration = Duration::from_secs(600);
+/// How often a node's key is checked against Campfire. Keys do not expire, but can be revoked.
+const KEY_CHECK: Duration = Duration::from_secs(60);
 /// A sample gap longer than this (operator stall) is not counted as encoding time.
 const MAX_SAMPLE_GAP: u64 = 30;
 
@@ -526,6 +529,8 @@ struct State {
     sampled: HashMap<String, Instant>,
     /// Earliest next key request per node.
     key_retry: HashMap<String, Instant>,
+    /// When Campfire last did not reject a node's key.
+    key_checked: HashMap<String, Instant>,
     /// Last observed encoder state for the next portal sync.
     view: HashMap<String, Value>,
     swept: bool,
@@ -592,6 +597,17 @@ fn accrue(st: &mut State, node: &str, id: &str, saved: u64, active: bool, now: I
         entry.1 += ((ms + 500) / 1000).min(MAX_SAMPLE_GAP);
     }
     entry.1
+}
+
+/// Only a 401 means the key is gone. An unreachable or failing Campfire says nothing about it.
+async fn key_revoked(http: &reqwest::Client, campfire: &str, key: &str) -> bool {
+    http.get(format!("{campfire}/api/claims"))
+        .header("X-Protocol-Version", "2")
+        .bearer_auth(key)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .is_ok_and(|r| r.status() == reqwest::StatusCode::UNAUTHORIZED)
 }
 
 async fn release(http: &reqwest::Client, campfire: &str, node: &str, key: &str) {
@@ -841,6 +857,33 @@ pub async fn reconcile(
         st.sampled.remove(&node);
     }
 
+    // Find revoked keys here, before an encoder runs into one.
+    let revoked: HashSet<String> = join_all(secrets.iter().map(|s| (node_of(s), name(s))).map(
+        |(node, secret)| {
+            let campfire = &campfire;
+            let due = plan.wants.contains_key(&node)
+                && state()
+                    .key_checked
+                    .get(&node)
+                    .is_none_or(|at| at.elapsed() >= KEY_CHECK);
+            async move {
+                if !due {
+                    return None;
+                }
+                let key = ctx.secret(secret, "key").await.ok()?;
+                if key_revoked(&ctx.http, campfire, &key).await {
+                    return Some(node);
+                }
+                state().key_checked.insert(node, Instant::now());
+                None
+            }
+        },
+    ))
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
+
     // Wanted nodes.
     let mut live: Vec<String> = vec![];
     let mut states: Vec<(String, Kind, Option<String>, Option<String>)> = vec![];
@@ -888,9 +931,10 @@ pub async fn reconcile(
             }
         }
 
-        // The node's Campfire key, minted by the portal once.
+        // The node's Campfire key. A revoked one stays in place until the portal mints its replacement.
         let mut have_key = secrets.iter().any(|s| name(s) == key_name(&slug));
-        if !have_key {
+        let replace = revoked.contains(&want.node);
+        if !have_key || replace {
             let due = state()
                 .key_retry
                 .get(&want.node)
@@ -902,6 +946,13 @@ pub async fn reconcile(
                             .await?;
                         state().key_retry.remove(&want.node);
                         have_key = true;
+                        if replace {
+                            info!(node = want.node, "replaced a revoked encoder key");
+                            // The encoder reads its key only at startup.
+                            for p in encoder_pods(pods, &want.node) {
+                                ctx.delete("Pod", name(p), false).await?;
+                            }
+                        }
                     }
                     Ok(None) => {
                         state()
@@ -1656,6 +1707,32 @@ mod tests {
         assert_eq!(report(&n)["active_s_total"], 9);
         state().view.remove("contributor");
         assert!(report(&n).is_null());
+    }
+
+    #[tokio::test]
+    async fn only_a_401_marks_a_key_revoked() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for status in ["200 OK", "401 Unauthorized", "403 Forbidden", "503 Busy"] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                assert!(req.starts_with("get /api/claims "), "{req}");
+                assert!(req.contains("authorization: bearer sekret"), "{req}");
+                let head =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                sock.write_all(head.as_bytes()).await.unwrap();
+            }
+        });
+        let http = reqwest::Client::new();
+        for revoked in [false, true, false, false] {
+            assert_eq!(key_revoked(&http, &url, "sekret").await, revoked);
+        }
+        server.await.unwrap();
+        assert!(!key_revoked(&http, &url, "sekret").await, "unreachable");
     }
 
     #[tokio::test]
