@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.45](https://github.com/kindlingai/kindling-operator/compare/v0.3.44...v0.3.45) (2026-12-25)
+
+
+### Bug Fixes
+
+* **operator:** replace revoked encoder keys ([#136](https://github.com/kindlingai/kindling-operator/issues/136)) ([b460b02](https://github.com/kindlingai/kindling-operator/commit/b460b02ac7ae70bc6835646744ee7188b67a3c34))
+
 ## [0.3.44](https://github.com/kindlingai/kindling-operator/compare/v0.3.43...v0.3.44) (2026-12-25)
 
 
