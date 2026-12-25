@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.44](https://github.com/kindlingai/kindling-operator/compare/v0.3.43...v0.3.44) (2026-12-25)
+
+
+### Bug Fixes
+
+* **operator:** report the cluster channel to the portal ([#134](https://github.com/kindlingai/kindling-operator/issues/134)) ([2ffda6d](https://github.com/kindlingai/kindling-operator/commit/2ffda6dd39ed00ace1f35395882b197cface958b))
+
 ## [0.3.43](https://github.com/kindlingai/kindling-operator/compare/v0.3.42...v0.3.43) (2026-12-24)
 
 
