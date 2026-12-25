@@ -104,7 +104,7 @@ fn effective_engine_channel(spec: &Value) -> Option<&str> {
     }
 }
 
-fn effective_cluster_channel(spec: &Value) -> Option<&str> {
+pub(crate) fn effective_cluster_channel(spec: &Value) -> Option<&str> {
     match cluster_channel(spec) {
         "pinned" => None,
         ch => Some(ch),
