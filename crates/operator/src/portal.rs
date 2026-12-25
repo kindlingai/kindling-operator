@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 use tracing::{info, warn};
 
 use crate::downloads;
+use crate::engine::effective_cluster_channel;
 use crate::infra::MENTAT_SECRET;
 use crate::maintenance::{self, Effective, PendingVersions};
 use crate::nodes::Reports;
@@ -762,6 +763,8 @@ fn sync_body(
         "live_workload": true,
         "float_control": true,
         "recipe_json": true,
+        // Selects `encoder_version`. The cluster has no encoder image to pin, so `pinned` follows stable.
+        "channel": effective_cluster_channel(&cluster["spec"]).unwrap_or("stable"),
         "execution_control": {
             "allow_portal_compaction": cluster["spec"]["engine"]["allowPortalCompaction"] == true,
             // The portal requires the key. Reservation is the default and always allowed.
@@ -2768,6 +2771,7 @@ mod tests {
             &pending,
             now,
         );
+        assert_eq!(body["channel"], "stable");
         let rc = &body["rollout_control"];
         assert_eq!(rc["ha"], json!({"source": "none", "default": false}));
         assert_eq!(rc["maintenance"]["source"], "portal");
@@ -2784,6 +2788,7 @@ mod tests {
 
         // When spec.maintenance is set, it wins over desired.rollout.maintenance.
         let mut with_spec = c.clone();
+        with_spec["spec"]["channel"] = json!("canary");
         with_spec["spec"]["maintenance"] = json!({
             "windows": [{"start": "11:00", "durationMinutes": 120}]
         });
@@ -2807,8 +2812,28 @@ mod tests {
             &PendingVersions::default(),
             now,
         );
+        assert_eq!(body["channel"], "canary");
         assert_eq!(body["rollout_control"]["maintenance"]["source"], "cluster");
         assert_eq!(body["rollout_control"]["maintenance"]["state"], "open");
+        with_spec["spec"]["channel"] = json!("pinned");
+        let body = sync_body(
+            &with_spec,
+            &[],
+            &[],
+            &[],
+            &mut HashMap::new(),
+            &desired,
+            &HashMap::new(),
+            "v1.34.1",
+            1,
+            false,
+            json!([]),
+            vec![],
+            &eff,
+            &PendingVersions::default(),
+            now,
+        );
+        assert_eq!(body["channel"], "stable");
 
         // An invalid portal schedule is reported in status.portal.error without being applied.
         let bad_desired = json!({

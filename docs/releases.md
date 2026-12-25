@@ -51,7 +51,7 @@ Upgrading 0.1.0 to 0.2.0 is a `helm upgrade`; nothing in a 0.1.0 install has to 
 | model-loader | `0.3.2` | Reports stored revisions and supports removal of unpinned copies. |
 | mentatd | `0.29.0` | |
 | Tessera (engine) | `0.8.3` | Supports `--api-key-file` when `apiKeySecretRef` is set (tags through `0.7.2` fall back to the legacy `--api-key` flag). |
-| exlr8enc | `<commit>` from the portal | The ROCm image uses the `-rocm` suffix. Private images require an image pull secret. |
+| exlr8enc | `<commit>` from the portal | The portal picks the build from the cluster's channel. `pinned` clusters follow `stable`. The ROCm image uses the `-rocm` suffix. Private images require an image pull secret. |
 | `kindling` crate | `kindlingai/cli` revision in `Cargo.toml` | Development builds can pin a commit. Releases require a published tag. |
 
 Change a pin deliberately, one box at a time for mentat (see the rollout rule in [install.md](install.md)).
