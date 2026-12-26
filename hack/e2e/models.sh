@@ -67,6 +67,7 @@ head_uid=$(pod_uid e2e-multi-0-0) follower_uid=$(pod_uid e2e-multi-0-1)
 k delete pod e2e-multi-0-1 --wait=false >/dev/null
 wait_for 240 "both rank pods recreated" \
   "[[ \$(pod_uid e2e-multi-0-0) != '' && \$(pod_uid e2e-multi-0-0) != $head_uid && \$(pod_uid e2e-multi-0-1) != '' && \$(pod_uid e2e-multi-0-1) != $follower_uid ]]"
+wait_for 60 "rank logs kept" "[[ -n \$(k get configmap e2e-multi-0-logs -o jsonpath='{.data.rank-0\\.log}') ]]"
 wait_for 60 "attempts == 1" "[[ \$(mq e2e-multi '.status.replicas[0].attempts') == 1 ]]"
 wait_for 300 "e2e-multi running again" "[[ \$(mq e2e-multi '.status.replicas[0].state') == running ]]"
 

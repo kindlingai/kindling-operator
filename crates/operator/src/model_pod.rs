@@ -359,6 +359,26 @@ pub fn recipe_configmap(model: &Value, ns: &str) -> Value {
     })
 }
 
+pub fn rank_logs_name(model: &str, replica: u32) -> String {
+    format!("{model}-{replica}-logs")
+}
+
+/// Last logs of each rank of a replica that lost a rank, one `rank-<n>.log` key per rank.
+pub fn rank_logs_configmap(
+    model: &Value,
+    ns: &str,
+    replica: u32,
+    data: Map<String, Value>,
+) -> Value {
+    let m = name(model);
+    json!({
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": rank_logs_name(m, replica), "namespace": ns,
+                     "labels": {LABEL_MODEL: m, MANAGED_BY: MANAGED_BY_OPERATOR}},
+        "data": Value::Object(data),
+    })
+}
+
 pub fn service(model: &Value, ns: &str) -> Value {
     let m = name(model);
     let session_affinity = if crate::models::sticky_sessions_enabled(model) {
