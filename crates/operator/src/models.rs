@@ -37,6 +37,9 @@ const SETTLE_SECS: i64 = 15;
 const PULL_FAIL_SECS: i64 = 600;
 /// First engine release with `--task live`.
 const LIVE_MIN_ENGINE: semver::Version = semver::Version::new(0, 8, 0);
+/// Log lines and bytes kept per rank. 16 ranks stay well below the 1 MiB ConfigMap limit.
+const RANK_LOG_LINES: i64 = 200;
+const RANK_LOG_BYTES: usize = 32 * 1024;
 const BUSY: [&str; 3] = ["fetching", "armed", "loading"];
 /// Replica reason while a rank's loader has not listed a weights pin the replica needs.
 const WAITING: &str = "waiting_for_catalog";
@@ -844,13 +847,30 @@ fn terminated(p: &Value) -> Option<&Value> {
         .find_map(|ptr| c.pointer(ptr).filter(|t| t.is_object()))
 }
 
-/// Last non-empty line the engine logged before it exited with an error.
 /// Older engines take the API key as an argument, so a line that names the flag is left out.
+fn names_api_key(line: &str) -> bool {
+    line.replace("--api-key-file", "").contains("--api-key")
+}
+
+/// The newest whole lines of `log` that fit in `max` bytes, without lines that name the API key.
+fn log_tail(log: &str, max: usize) -> String {
+    let mut lines = vec![];
+    let mut size = 0;
+    for line in log.lines().rev().filter(|l| !names_api_key(l)) {
+        size += line.len() + 1;
+        if size > max {
+            break;
+        }
+        lines.push(line);
+    }
+    lines.reverse();
+    lines.join("\n")
+}
+
+/// Last non-empty line the engine logged before it exited with an error.
 fn last_line(terminated: &Value) -> Option<&str> {
     let mut lines = terminated["message"].as_str()?.lines().map(str::trim);
-    lines
-        .rfind(|l| !l.is_empty())
-        .filter(|l| !l.replace("--api-key-file", "").contains("--api-key"))
+    lines.rfind(|l| !l.is_empty()).filter(|l| !names_api_key(l))
 }
 
 fn termination_line(p: &Value) -> Option<&str> {
@@ -1146,6 +1166,8 @@ struct Out {
     delete: Vec<(String, bool)>,
     /// `(pod, uid, annotation)`: a running pod learns the JSON of the recipe it runs.
     record: Vec<(String, Value, String)>,
+    /// `(replica, ranks)`: replicas whose rank logs are kept before their pods are deleted.
+    logs: Vec<(u32, u32)>,
 }
 
 /// A pod that is current for a recipe sent with JSON keeps its hash and records that JSON, so
@@ -2603,6 +2625,7 @@ fn multi(
             .iter()
             .any(|k| parse_ts(k, "/nodeNotReadySince").is_some_and(|t| now - t >= run.failover()));
     if lost && !keep.is_empty() {
+        out.logs.push((i, ranks as u32));
         // The first rank to exit has the cause; the others only report a lost peer.
         let ended = by_rank.iter().flatten().filter_map(|p| terminated(p));
         let line = ended
@@ -3109,7 +3132,31 @@ async fn apply_model(
     Ok((replicas, out))
 }
 
+/// Keeps the logs of each rank in a ConfigMap. A failure here never holds up the restart.
+async fn keep_logs(ctx: &Context, model: &Value, replica: u32, ranks: u32) {
+    let reads = (0..ranks).map(|rank| async move {
+        let pod = mp::pod_name(name(model), replica, rank);
+        let log = ctx.pod_log(&pod, "tessera", RANK_LOG_LINES).await;
+        log_tail(&log.unwrap_or_default(), RANK_LOG_BYTES)
+    });
+    let tails = futures::future::join_all(reads).await;
+    if tails.iter().all(String::is_empty) {
+        return;
+    }
+    // Every rank gets a key, so a rank without a log never shows one from an earlier failure.
+    let keys = tails.into_iter().enumerate();
+    let data = keys.map(|(k, tail)| (format!("rank-{k}.log"), json!(tail)));
+    let data = data.collect();
+    let cm = mp::rank_logs_configmap(model, &ctx.ns, replica, data);
+    if let Err(e) = ctx.apply(model, cm).await {
+        tracing::warn!(model = name(model), replica, error = %e, "could not keep the rank logs");
+    }
+}
+
 async fn execute(ctx: &Context, model: &Value, out: Out) -> anyhow::Result<()> {
+    for (replica, ranks) in &out.logs {
+        keep_logs(ctx, model, *replica, *ranks).await;
+    }
     for (pod, force) in out.delete {
         ctx.delete("Pod", &pod, force).await?;
     }
@@ -3729,6 +3776,17 @@ mod tests {
     }
 
     #[test]
+    fn log_tail_keeps_the_newest_whole_lines_without_api_keys() {
+        assert_eq!(log_tail("one\ntwo\nthree\n", 10), "two\nthree");
+        assert_eq!(log_tail("a\nserve --api-key abc\n\nb\n", 100), "a\n\nb");
+        assert_eq!(
+            log_tail("serve --api-key-file /k\n", 100),
+            "serve --api-key-file /k"
+        );
+        assert_eq!(log_tail("", 100), "");
+    }
+
+    #[test]
     fn multi_box_gives_up_after_five_attempts_and_resets_when_healthy() {
         let (c, ns, mut m) = (cluster(), nodes(), multi_model());
         // Retrying after a lost rank reports the rank that exited first.
@@ -3778,6 +3836,8 @@ mod tests {
         );
         assert_eq!(out.delete.len(), 2);
         assert_eq!(rep["failedNodes"], json!(["a", "b"]));
+        // The logs of every rank are kept, including the head that was still running.
+        assert_eq!(out.logs, [(0, 2)]);
 
         follower["status"]["containerStatuses"] = json!([{"name": "tessera",
             "state": {"terminated": {"exitCode": 1,
@@ -3797,7 +3857,7 @@ mod tests {
             live(&r, 0, 1, 2, 2, 29500, "Running", true, 700),
         ];
         let out = adv(&r, &pods, &HashMap::new());
-        assert!(out.delete.is_empty() && out.create.is_empty());
+        assert!(out.delete.is_empty() && out.create.is_empty() && out.logs.is_empty());
         assert_eq!(out.replicas[0]["attempts"], 0);
         assert_eq!(out.replicas[0]["state"], "running");
         assert_eq!(out.replicas[0]["endpoint"], "10.1.1.1:29600");

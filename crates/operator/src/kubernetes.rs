@@ -144,6 +144,21 @@ impl Context {
             .find(|l| !l.is_empty())
             .map(str::to_owned)
     }
+    /// The last `lines` log lines of `container` in `pod`. `None` when they cannot be read in 2 s.
+    pub async fn pod_log(&self, pod: &str, container: &str, lines: i64) -> Option<String> {
+        let api: Api<k8s_openapi::api::core::v1::Pod> =
+            Api::namespaced(self.client.clone(), &self.ns);
+        let params = kube::api::LogParams {
+            container: Some(container.to_string()),
+            tail_lines: Some(lines),
+            limit_bytes: Some(1 << 20),
+            ..Default::default()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), api.logs(pod, &params))
+            .await
+            .ok()?
+            .ok()
+    }
     pub async fn apply(&self, owner: &Value, mut obj: Value) -> Result<()> {
         let kind = obj["kind"].as_str().context("missing kind")?.to_owned();
         let api = self.api(&kind);
