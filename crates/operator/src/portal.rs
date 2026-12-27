@@ -1119,6 +1119,21 @@ fn next_report(next: &Value, default_seq: u64, has_variants: bool) -> Value {
     obj
 }
 
+/// The engine a replica fell back to and the one that failed to start. `None` when nothing holds
+/// the replica back. Only versions are sent, since an image name can point to a private registry.
+fn engine_report(model: &Value, replica: &Value, wanted: &str) -> Option<Value> {
+    let blocked = crate::model_pod::rollout_blocked(model, wanted)?;
+    let good = replica["goodImage"].as_str().filter(|g| *g != wanted)?;
+    let version = |image| crate::model_pod::engine_version(image).map(|v| v.to_string());
+    Some(json!({
+        "version": version(good),
+        "blocked": {
+            "version": version(wanted),
+            "message": truncate_detail(text(blocked, "message")),
+        },
+    }))
+}
+
 /// Rank states of the portal-managed replicas, as the portal sync expects them.
 fn replicas_report(
     cluster: &Value,
@@ -1161,6 +1176,7 @@ fn replicas_report(
             continue;
         }
         let has_variants = !array(&m["spec"]["variants"]).is_empty();
+        let wanted = crate::model_pod::image(m, cluster);
         for r in array(&status["replicas"]) {
             let state = r["state"].as_str().unwrap_or("pending");
             let rep_seq = r["startSeq"].as_u64().unwrap_or(seq);
@@ -1218,6 +1234,9 @@ fn replicas_report(
                 && let Some(detail) = r["message"].as_str().filter(|s| !s.is_empty())
             {
                 rep["detail"] = json!(truncate_detail(detail));
+            }
+            if let Some(engine) = engine_report(m, r, &wanted) {
+                rep["engine"] = engine;
             }
             if r["next"].is_object() {
                 rep["next"] = next_report(&r["next"], rep_seq, has_variants);
@@ -2419,6 +2438,54 @@ mod tests {
         let report = replicas_report(&c, &[m], &desired, &HashMap::new());
         assert_eq!(report[0]["ranks"][0]["reason"], "catalog_missing");
         assert!(!json!(report).to_string().contains("private"));
+    }
+
+    #[test]
+    fn replicas_report_the_engine_they_fell_back_to() {
+        let mut c = cluster();
+        c["spec"]["engine"]["image"] = json!("ghcr.io/kindlingai/tessera:0.8.24");
+        let desired = json!({"deployments": [deployment("d1", "qwen")]});
+        let mut m = portal_model("d1", "qwen", "c1");
+        let seq = m["spec"]["startSeq"].as_u64().unwrap_or(1);
+        let (good, bad) = (
+            "ghcr.io/kindlingai/tessera:0.8.23",
+            "ghcr.io/kindlingai/tessera:0.8.24",
+        );
+        m["status"] = json!({"replicas": [
+            {"index": 0, "startSeq": seq, "state": "running", "goodImage": good,
+                "blocked": {"image": bad, "message": "the engine keeps crashing: boom"}},
+            {"index": 1, "startSeq": seq, "state": "running", "goodImage": good},
+            {"index": 2, "startSeq": seq, "state": "running", "goodImage": bad},
+            {"index": 3, "startSeq": seq, "state": "pending"}]});
+        let report = |c: &Value, m: &Value| {
+            replicas_report(c, std::slice::from_ref(m), &desired, &HashMap::new())
+        };
+
+        let r = report(&c, &m);
+        let engine = json!({"version": "0.8.23", "blocked": {"version": "0.8.24",
+            "message": "the engine keeps crashing: boom"}});
+        assert_eq!(r[0]["engine"], engine);
+        // Only the replica that failed records the block. It holds its siblings back too.
+        assert_eq!(r[1]["engine"], engine);
+        // This replica runs the new image, and the last one has no image to fall back to.
+        assert!(r[2].get("engine").is_none() && r[3].get("engine").is_none());
+
+        // A replica that is still starting the working image reports it as well.
+        m["status"]["replicas"][0]["state"] = json!("loading");
+        assert_eq!(report(&c, &m)[0]["engine"], engine);
+
+        // A tag without a release has no version to show.
+        m["status"]["replicas"][0]["goodImage"] = json!("registry.local/tessera@sha256:abc");
+        let r = report(&c, &m);
+        assert!(r[0]["engine"]["version"].is_null());
+        assert_eq!(r[0]["engine"]["blocked"]["version"], "0.8.24");
+
+        // A new target or a new start tries again, so the old block no longer applies.
+        let mut restarted = m.clone();
+        restarted["spec"]["startSeq"] = json!(seq + 1);
+        assert!(report(&c, &restarted)[0].get("engine").is_none());
+        c["spec"]["engine"]["image"] = json!("ghcr.io/kindlingai/tessera:0.8.25");
+        assert!(report(&c, &m)[0].get("engine").is_none());
     }
 
     #[test]
