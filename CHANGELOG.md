@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.46](https://github.com/kindlingai/kindling-operator/compare/v0.3.45...v0.3.46) (2026-12-27)
+
+
+### Bug Fixes
+
+* **operator:** report the engine a replica fell back to ([#140](https://github.com/kindlingai/kindling-operator/issues/140)) ([ea9c204](https://github.com/kindlingai/kindling-operator/commit/ea9c20461b28c0a595d1b28dd77e5fc514d2d579))
+
 ## [0.3.45](https://github.com/kindlingai/kindling-operator/compare/v0.3.44...v0.3.45) (2026-12-25)
 
 
