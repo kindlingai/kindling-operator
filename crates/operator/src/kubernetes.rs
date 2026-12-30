@@ -3,7 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use kindling_api::{DonationDefault, LABEL_MANAGED_BY, MANAGER_DONATION_DEFAULT, MANAGER_OPERATOR};
 use kube::{
-    Api, Client,
+    Api, Client, Config,
     api::{
         ApiResource, DeleteParams, DynamicObject, GroupVersionKind, ListParams, Patch, PatchParams,
         PostParams,
@@ -11,6 +11,30 @@ use kube::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::Duration;
+
+const KUBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const KUBE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const KUBE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bounds non-watch API calls so a half-open connection during a control-plane outage cannot wedge
+/// the reconcile loop forever. Watch streams stay on a separate client with `read_timeout: None`
+/// so `kube-runtime::watcher` manages idle watch reconnects without dropping quiet streams early.
+pub fn request_config(mut config: Config) -> Config {
+    config.connect_timeout = Some(KUBE_CONNECT_TIMEOUT);
+    config.read_timeout = Some(KUBE_READ_TIMEOUT);
+    config.write_timeout = Some(KUBE_WRITE_TIMEOUT);
+    config.reset_reader_on_write = true;
+    config
+}
+
+/// Returns `(request_client, watch_client)` backed by the inferred cluster config.
+pub async fn clients() -> Result<(Client, Client)> {
+    let watch_config = Config::infer().await?;
+    let request_client = Client::try_from(request_config(watch_config.clone()))?;
+    let watch_client = Client::try_from(watch_config)?;
+    Ok((request_client, watch_client))
+}
 
 pub struct Context {
     pub client: Client,
@@ -87,13 +111,19 @@ fn scoped(kind: &str) -> bool {
 }
 
 impl Context {
-    pub fn api(&self, kind: &str) -> Api<DynamicObject> {
+    fn api_with(client: &Client, ns: &str, kind: &str) -> Api<DynamicObject> {
         let ar = resource(kind);
         if scoped(kind) {
-            Api::namespaced_with(self.client.clone(), &self.ns, &ar)
+            Api::namespaced_with(client.clone(), ns, &ar)
         } else {
-            Api::all_with(self.client.clone(), &ar)
+            Api::all_with(client.clone(), &ar)
         }
+    }
+    pub fn api(&self, kind: &str) -> Api<DynamicObject> {
+        Self::api_with(&self.client, &self.ns, kind)
+    }
+    pub fn watch_api(&self, client: &Client, kind: &str) -> Api<DynamicObject> {
+        Self::api_with(client, &self.ns, kind)
     }
     pub async fn list(&self, kind: &str) -> Result<Vec<Value>> {
         Self::items(self.api(kind), kind).await
@@ -259,5 +289,23 @@ impl Context {
         )?
         .trim()
         .to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_config_bounds_timeouts_without_touching_watch_config() {
+        let watch = Config::new("https://kubernetes.default.svc".parse().unwrap());
+        assert_eq!(watch.read_timeout, None);
+
+        let req = request_config(watch.clone());
+        assert_eq!(req.connect_timeout, Some(KUBE_CONNECT_TIMEOUT));
+        assert_eq!(req.read_timeout, Some(KUBE_READ_TIMEOUT));
+        assert_eq!(req.write_timeout, Some(KUBE_WRITE_TIMEOUT));
+        assert!(req.reset_reader_on_write);
+        assert_eq!(watch.read_timeout, None);
     }
 }
