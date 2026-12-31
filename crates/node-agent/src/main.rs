@@ -24,6 +24,17 @@ const FIELD_MANAGER: &str = "kindling-node-agent";
 const STORE_DEFAULT: &str = "/store";
 const INTERVAL: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const KUBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const KUBE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const KUBE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn kube_config(mut config: kube::Config) -> kube::Config {
+    config.connect_timeout = Some(KUBE_CONNECT_TIMEOUT);
+    config.read_timeout = Some(KUBE_READ_TIMEOUT);
+    config.write_timeout = Some(KUBE_WRITE_TIMEOUT);
+    config.reset_reader_on_write = true;
+    config
+}
 
 /// `tesserax machine` with the pod's own environment (GPU variables, `FAKE_MACHINE` in e2e).
 async fn probe(node: &str) -> Result<MachineProbe> {
@@ -80,7 +91,7 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let node = std::env::var("NODE_NAME").context("NODE_NAME is not set")?;
-    let client = kube::Client::try_default().await?;
+    let client = kube::Client::try_from(kube_config(kube::Config::infer().await?))?;
     let gvk = GroupVersionKind::gvk("kindlingai.dev", "v1alpha1", "KindlingNode");
     let nodes: Api<DynamicObject> = Api::all_with(
         client,
@@ -210,5 +221,16 @@ mod tests {
         );
         assert!(nri_toolkit_running(&proc));
         std::fs::remove_dir_all(&proc).unwrap();
+    }
+
+    #[test]
+    fn kube_config_sets_bounded_timeouts() {
+        let cfg = kube_config(kube::Config::new(
+            "https://kubernetes.default.svc".parse().unwrap(),
+        ));
+        assert_eq!(cfg.connect_timeout, Some(KUBE_CONNECT_TIMEOUT));
+        assert_eq!(cfg.read_timeout, Some(KUBE_READ_TIMEOUT));
+        assert_eq!(cfg.write_timeout, Some(KUBE_WRITE_TIMEOUT));
+        assert!(cfg.reset_reader_on_write);
     }
 }

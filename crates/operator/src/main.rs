@@ -17,16 +17,158 @@ mod portal;
 mod storage;
 mod usage;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{StreamExt, TryStreamExt};
 use kindling_api::{ClusterSpec, ModelSpec};
 use kube::runtime::{WatchStreamExt, watcher};
 use kubernetes::*;
 use serde_json::{Value, json};
-use std::{collections::HashSet, time::Duration};
-use tokio::sync::mpsc;
+use std::{
+    collections::HashSet,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    signal::unix::{SignalKind, signal},
+    sync::mpsc,
+};
 use tracing::{info, warn};
+
+const HEALTHZ_PORT: u16 = 8081;
+const RECONCILE_TIMEOUT: Duration = Duration::from_secs(120);
+const HEALTHZ_STALE_AFTER: Duration = Duration::from_secs(180);
+const HEALTHZ_CONN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Monotonic heartbeat updated whenever a reconcile pass completes (whether `Ok` or `Err`).
+/// A pass that hits `RECONCILE_TIMEOUT` does not update the heartbeat, so repeated stalls flip
+/// `/healthz` to 503 for the kubelet liveness probe.
+#[derive(Clone)]
+struct Heartbeat {
+    started: Instant,
+    last_ms: Arc<AtomicU64>,
+    stale_after: Duration,
+}
+
+impl Heartbeat {
+    fn new(stale_after: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            last_ms: Arc::new(AtomicU64::new(0)),
+            stale_after,
+        }
+    }
+
+    fn beat(&self) {
+        self.beat_at(Instant::now());
+    }
+
+    fn beat_at(&self, now: Instant) {
+        let ms = u64::try_from(now.saturating_duration_since(self.started).as_millis())
+            .unwrap_or(u64::MAX);
+        self.last_ms.store(ms, Ordering::Relaxed);
+    }
+
+    fn healthy(&self) -> bool {
+        self.healthy_at(Instant::now())
+    }
+
+    fn healthy_at(&self, now: Instant) -> bool {
+        let elapsed_ms = u64::try_from(now.saturating_duration_since(self.started).as_millis())
+            .unwrap_or(u64::MAX);
+        let last_ms = self.last_ms.load(Ordering::Relaxed);
+        let limit_ms = u64::try_from(self.stale_after.as_millis()).unwrap_or(u64::MAX);
+        elapsed_ms.saturating_sub(last_ms) <= limit_ms
+    }
+}
+
+async fn handle_healthz(mut stream: TcpStream, heartbeat: &Heartbeat) {
+    let mut buf = [0u8; 1024];
+    let mut read = 0;
+    let deadline = tokio::time::Instant::now() + HEALTHZ_CONN_TIMEOUT;
+    while read < buf.len() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        match tokio::time::timeout(remaining, stream.read(&mut buf[read..])).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                read += n;
+                if buf[..read].contains(&b'\n') {
+                    break;
+                }
+            }
+            Ok(Err(_)) | Err(_) => return,
+        }
+    }
+    let line = std::str::from_utf8(&buf[..read])
+        .ok()
+        .and_then(|s| s.lines().next())
+        .unwrap_or_default();
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let path = parts
+        .next()
+        .and_then(|p| p.split('?').next())
+        .unwrap_or_default();
+    let (status, body) = match (method, path) {
+        ("GET" | "HEAD", "/healthz") if heartbeat.healthy() => ("200 OK", "ok"),
+        ("GET" | "HEAD", "/healthz") => ("503 Service Unavailable", "reconcile stale"),
+        _ => ("404 Not Found", "not found"),
+    };
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = tokio::time::timeout(HEALTHZ_CONN_TIMEOUT, async {
+        stream.write_all(head.as_bytes()).await?;
+        if method != "HEAD" {
+            stream.write_all(body.as_bytes()).await?;
+        }
+        stream.shutdown().await
+    })
+    .await;
+}
+
+async fn serve_healthz(listener: TcpListener, heartbeat: Heartbeat) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let heartbeat = heartbeat.clone();
+                tokio::spawn(async move {
+                    handle_healthz(stream, &heartbeat).await;
+                });
+            }
+            Err(e) => {
+                warn!("healthz accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+async fn run_reconcile_pass<F>(timeout: Duration, heartbeat: &Heartbeat, fut: F)
+where
+    F: Future<Output = Result<()>>,
+{
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(())) => heartbeat.beat(),
+        Ok(Err(e)) => {
+            warn!("reconcile: {e:#}");
+            heartbeat.beat();
+        }
+        Err(_) => {
+            warn!(timeout_secs = timeout.as_secs(), "reconcile pass timed out");
+        }
+    }
+}
 
 async fn infrastructure(
     ctx: &Context,
@@ -359,8 +501,16 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    let heartbeat = Heartbeat::new(HEALTHZ_STALE_AFTER);
+    let healthz_addr =
+        std::env::var("HEALTHZ_ADDR").unwrap_or_else(|_| format!("0.0.0.0:{HEALTHZ_PORT}"));
+    let healthz_listener = TcpListener::bind(&healthz_addr)
+        .await
+        .with_context(|| format!("bind healthz listener on {healthz_addr}"))?;
+    tokio::spawn(serve_healthz(healthz_listener, heartbeat.clone()));
+    let (client, watch_client) = kubernetes::clients().await?;
     let ctx = Context {
-        client: kube::Client::try_default().await?,
+        client,
         ns: std::env::var("NAMESPACE")?,
         http: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -387,7 +537,7 @@ async fn main() -> Result<()> {
         "Service",
         "Secret",
     ] {
-        let api = ctx.api(kind);
+        let api = ctx.watch_api(&watch_client, kind);
         let tx = tx.clone();
         tokio::spawn(async move {
             let stream = watcher(api, watcher::Config::default())
@@ -409,14 +559,35 @@ async fn main() -> Result<()> {
     let mut portal = portal::Portal::default();
     let mut updates = engine::Updates::default();
     let mut tunnels = lend::Tunnels::new();
+    let mut term = signal(SignalKind::terminate())?;
     info!(namespace = ctx.ns, "starting reconciliation");
     loop {
-        if let Err(e) = reconcile(&ctx, &mut reports, &mut portal, &mut updates, &mut tunnels).await
-        {
-            warn!("reconcile: {e:#}");
+        tokio::select! {
+            _ = run_reconcile_pass(
+                RECONCILE_TIMEOUT,
+                &heartbeat,
+                reconcile(&ctx, &mut reports, &mut portal, &mut updates, &mut tunnels),
+            ) => {}
+            _ = term.recv() => break,
+            _ = tokio::signal::ctrl_c() => break,
         }
-        tokio::select! {_=rx.recv()=>tokio::time::sleep(Duration::from_secs(1)).await,_=tokio::time::sleep(Duration::from_secs(5))=>()}
+        tokio::select! {
+            _ = rx.recv() => {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    _ = term.recv() => break,
+                    _ = tokio::signal::ctrl_c() => break,
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            _ = term.recv() => break,
+            _ = tokio::signal::ctrl_c() => break,
+        }
     }
+    for (_, task) in std::mem::take(&mut tunnels).into_values() {
+        task.abort();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -458,5 +629,92 @@ mod tests {
         }
         assert_eq!(models[4]["haEligible"], json!(true));
         assert!(models[5].get("haEligible").is_none());
+    }
+
+    #[test]
+    fn heartbeat_tracks_freshness_and_staleness() {
+        let hb = Heartbeat::new(Duration::from_secs(180));
+        assert!(hb.healthy_at(hb.started));
+        assert!(hb.healthy_at(hb.started + Duration::from_secs(180)));
+        assert!(!hb.healthy_at(hb.started + Duration::from_millis(180_001)));
+
+        hb.beat_at(hb.started + Duration::from_secs(200));
+        assert!(hb.healthy_at(hb.started + Duration::from_secs(200)));
+        assert!(hb.healthy_at(hb.started + Duration::from_secs(380)));
+        assert!(!hb.healthy_at(hb.started + Duration::from_millis(380_001)));
+    }
+
+    #[tokio::test]
+    async fn reconcile_pass_updates_heartbeat_on_ok_and_err_but_not_timeout() {
+        let hb = Heartbeat::new(Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        run_reconcile_pass(Duration::from_secs(1), &hb, async { Ok(()) }).await;
+        let after_ok = hb.last_ms.load(Ordering::Relaxed);
+        assert!(after_ok > 0);
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        run_reconcile_pass(Duration::from_secs(1), &hb, async {
+            Err(anyhow::anyhow!("apiserver down"))
+        })
+        .await;
+        let after_err = hb.last_ms.load(Ordering::Relaxed);
+        assert!(after_err > after_ok);
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        run_reconcile_pass(
+            Duration::from_millis(20),
+            &hb,
+            std::future::pending::<Result<()>>(),
+        )
+        .await;
+        assert_eq!(hb.last_ms.load(Ordering::Relaxed), after_err);
+    }
+
+    #[tokio::test]
+    async fn healthz_endpoint_reflects_heartbeat_state() {
+        async fn send(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            resp
+        }
+
+        let hb = Heartbeat::new(Duration::from_millis(50));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_healthz(listener, hb.clone()));
+
+        let ok = send(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
+        assert!(ok.ends_with("\r\n\r\nok"), "{ok}");
+
+        let head = send(
+            addr,
+            "HEAD /healthz?verbose HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.ends_with("\r\n\r\n"), "{head}");
+
+        let missing = send(addr, "GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(
+            missing.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{missing}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        let stale = send(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(
+            stale.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{stale}"
+        );
+        assert!(stale.ends_with("\r\n\r\nreconcile stale"), "{stale}");
+
+        hb.beat();
+        let recovered = send(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(recovered.starts_with("HTTP/1.1 200 OK\r\n"), "{recovered}");
+
+        server.abort();
     }
 }

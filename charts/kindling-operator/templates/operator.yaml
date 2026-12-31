@@ -145,6 +145,17 @@ spec:
               value: {{ .Chart.AppVersion | quote }}
             - name: RUST_LOG
               value: {{ .Values.operator.logLevel | quote }}
+          ports:
+            - name: healthz
+              containerPort: 8081
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 2
+            failureThreshold: 3
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
