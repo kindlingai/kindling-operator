@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.47](https://github.com/kindlingai/kindling-operator/compare/v0.3.46...v0.3.47) (2026-12-31)
+
+
+### Bug Fixes
+
+* **operator:** bound Kubernetes API timeouts and add liveness probe ([#142](https://github.com/kindlingai/kindling-operator/issues/142)) ([8a12fac](https://github.com/kindlingai/kindling-operator/commit/8a12faceac9a50da24762a86bf5bf3ab7b6265bc))
+
 ## [0.3.46](https://github.com/kindlingai/kindling-operator/compare/v0.3.45...v0.3.46) (2026-12-27)
 
 
